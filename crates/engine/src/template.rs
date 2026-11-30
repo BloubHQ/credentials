@@ -830,10 +830,18 @@ fn is_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
 }
 
-fn lex(src: &str) -> core::result::Result<Vec<Tok>, usize> {
+/// The tokens of an expression and the byte where each starts.
+type Lexed = (Vec<Tok>, Vec<usize>);
+
+/// The tokens of an expression; or the byte where lexing stopped, and why.
+fn lex(src: &str) -> core::result::Result<Lexed, (usize, &'static str)> {
     let mut toks = Vec::new();
+    let mut starts = Vec::new();
     let mut chars = src.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
+        if !c.is_whitespace() {
+            starts.push(at);
+        }
         match c {
             c if c.is_whitespace() => {}
             '(' => toks.push(Tok::LParen),
@@ -843,18 +851,25 @@ fn lex(src: &str) -> core::result::Result<Vec<Tok>, usize> {
             '"' => {
                 let mut s = String::new();
                 loop {
-                    let (_, c) = chars.next().ok_or(at)?;
+                    let (_, c) = chars.next().ok_or((at, "a string is not closed"))?;
                     match c {
                         '"' => break,
-                        '\\' => s.push(match chars.next().ok_or(at)?.1 {
-                            'n' => '\n',
-                            'r' => '\r',
-                            't' => '\t',
-                            '0' => '\0',
-                            '"' => '"',
-                            '\\' => '\\',
-                            _ => return Err(at),
-                        }),
+                        '\\' => s.push(
+                            match chars.next().ok_or((at, "a string is not closed"))?.1 {
+                                'n' => '\n',
+                                'r' => '\r',
+                                't' => '\t',
+                                '0' => '\0',
+                                '"' => '"',
+                                '\\' => '\\',
+                                _ => {
+                                    return Err((
+                                        at,
+                                        "a string escape is not one of \\n \\r \\t \\0 \\\" \\\\",
+                                    ));
+                                }
+                            },
+                        ),
                         other => s.push(other),
                     }
                 }
@@ -879,19 +894,43 @@ fn lex(src: &str) -> core::result::Result<Vec<Tok>, usize> {
                     Tok::Ident(name)
                 });
             }
-            _ => return Err(at),
+            _ => return Err((at, "a character that starts no token")),
         }
     }
-    Ok(toks)
+    Ok((toks, starts))
 }
 
 struct Parser {
     toks: Vec<Tok>,
+    /// The byte where each token starts, in the expression.
+    starts: Vec<usize>,
     pos: usize,
     nodes: usize,
+    /// Where and why parsing failed first.
+    failure: Option<(usize, String)>,
 }
 
 impl Parser {
+    /// Records why parsing failed at token `index` (the end of the expression past the last
+    /// token), unless an inner failure was recorded first; always `None`.
+    fn fail<T>(&mut self, index: usize, why: impl Into<String>) -> Option<T> {
+        if self.failure.is_none() {
+            let end = self.starts.last().map_or(0, |s| s.saturating_add(1));
+            let at = self.starts.get(index).copied().unwrap_or(end);
+            self.failure = Some((at, why.into()));
+        }
+        None
+    }
+
+    /// The next token, which must be `)`.
+    fn close(&mut self) -> Option<()> {
+        let at = self.pos;
+        match self.next() {
+            Some(Tok::RParen) => Some(()),
+            _ => self.fail(at, "expected `)`"),
+        }
+    }
+
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
     }
@@ -917,35 +956,53 @@ impl Parser {
 
     fn term(&mut self, depth: usize) -> Option<Expr> {
         self.nodes += 1;
+        let at = self.pos;
         if depth > MAX_DEPTH || self.nodes > MAX_NODES {
-            return None;
+            return self.fail(
+                at,
+                "the expression is nested too deep or has too many parts",
+            );
         }
-        match self.next()? {
+        let Some(tok) = self.next() else {
+            return self.fail(at, "expected a value");
+        };
+        match tok {
             Tok::Str(s) => Some(Expr::Lit(s)),
             Tok::Var(name) if self.peek() == Some(&Tok::LParen) => {
                 // A request component named by a literal, so the analysis knows exactly which
                 // header or parameter a template reads.
                 self.pos += 1;
-                let Some(Tok::Str(arg)) = self.next() else {
-                    return None;
+                let what = match name.as_str() {
+                    "header" => "a header name",
+                    "query_param" => "a query parameter name of 1 to 256 bytes",
+                    _ => return self.fail(at, format!("`${name}` takes no argument")),
                 };
-                if self.next()? != Tok::RParen {
-                    return None;
-                }
-                let arg = String::from_utf8(arg).ok()?;
-                match name.as_str() {
-                    "header" if crate::policy::is_token(&arg) => {
+                let arg_at = self.pos;
+                let Some(Tok::Str(arg)) = self.next() else {
+                    return self.fail(arg_at, format!("`${name}` takes {what}, as a string"));
+                };
+                self.close()?;
+                let arg = String::from_utf8(arg).ok();
+                match (name.as_str(), arg) {
+                    ("header", Some(arg)) if crate::policy::is_token(&arg) => {
                         Some(Expr::Header(arg.to_ascii_lowercase()))
                     }
-                    "query_param" if !arg.is_empty() && arg.len() <= MAX_COMPONENT_NAME => {
+                    ("query_param", Some(arg))
+                        if !arg.is_empty() && arg.len() <= MAX_COMPONENT_NAME =>
+                    {
                         Some(Expr::QueryParam(arg))
                     }
-                    _ => None,
+                    _ => self.fail(arg_at, format!("`${name}` takes {what}")),
                 }
             }
-            Tok::Var(name) => Var::parse(&name).map(Expr::Var),
+            Tok::Var(name) => match Var::parse(&name) {
+                Some(var) => Some(Expr::Var(var)),
+                None => self.fail(at, format!("unknown variable `${name}`")),
+            },
             Tok::Ident(name) if self.peek() == Some(&Tok::LParen) => {
-                let func = Func::parse(&name)?;
+                let Some(func) = Func::parse(&name) else {
+                    return self.fail(at, format!("unknown function `{name}`"));
+                };
                 self.pos += 1;
                 let mut args = Vec::new();
                 if self.peek() != Some(&Tok::RParen) {
@@ -955,16 +1012,24 @@ impl Parser {
                         args.push(self.expr(depth + 1)?);
                     }
                 }
-                if self.next()? != Tok::RParen {
-                    return None;
-                }
+                self.close()?;
                 let (min, max) = func.arity();
-                (min..=max)
-                    .contains(&args.len())
-                    .then_some(Expr::Call(func, args))
+                if (min..=max).contains(&args.len()) {
+                    return Some(Expr::Call(func, args));
+                }
+                let takes = match (min, max) {
+                    (1, 1) => "1 argument".to_string(),
+                    (min, max) if min == max => format!("{min} arguments"),
+                    (min, max) => format!("{min} to {max} arguments"),
+                };
+                self.fail(at, format!("`{name}` takes {takes}, {} given", args.len()))
             }
             Tok::Ident(name) if crate::policy::is_token(&name) => Some(Expr::Name(name)),
-            _ => None,
+            Tok::Ident(name) => self.fail(at, format!("`{name}` is not a name")),
+            Tok::LParen => self.fail(at, "unexpected `(`"),
+            Tok::RParen => self.fail(at, "unexpected `)`"),
+            Tok::Comma => self.fail(at, "unexpected `,`"),
+            Tok::Plus => self.fail(at, "unexpected `+`"),
         }
     }
 }
@@ -1324,12 +1389,28 @@ fn srp_pgp_info(func: Func, args: &[Info]) -> Option<core::result::Result<Info, 
     })
 }
 
+/// Up to 40 bytes of `text` around `offset` (10 before it), on character boundaries, for an
+/// error message: the place parsing stopped is easy to find in a long template.
+pub(crate) fn near(text: &str, offset: usize) -> &str {
+    let floor = |mut i: usize| {
+        i = i.min(text.len());
+        while !text.is_char_boundary(i) {
+            i = i.saturating_sub(1);
+        }
+        i
+    };
+    let start = floor(offset.saturating_sub(10));
+    let end = floor(start.saturating_add(40));
+    text.get(start..end).unwrap_or("")
+}
+
 impl Template {
     /// Parses a template.
     pub fn parse(text: &str) -> Result<Self> {
         if text.len() > MAX_TEMPLATE {
             return Err(Error::TemplateSyntax {
                 offset: MAX_TEMPLATE,
+                detail: format!("a template is at most {MAX_TEMPLATE} bytes"),
             });
         }
         let mut segments = Vec::new();
@@ -1337,29 +1418,42 @@ impl Template {
         let mut nodes = 0;
         while let Some(open) = rest.find("{{") {
             let offset = text.len() - rest.len() + open;
-            let syntax = |at: usize| Error::TemplateSyntax {
+            let syntax = |at: usize, detail: String| Error::TemplateSyntax {
                 offset: offset + at,
+                detail,
             };
+            let unclosed = || syntax(0, "`{{` is not closed by `}}`".into());
             let (before, after) = rest.split_at(open);
             if !before.is_empty() {
                 segments.push(Segment::Text(before.as_bytes().to_vec()));
             }
-            let after = after.get(2..).ok_or(syntax(0))?;
-            let close = after.find("}}").ok_or(syntax(0))?;
+            let after = after.get(2..).ok_or_else(unclosed)?;
+            let close = after.find("}}").ok_or_else(unclosed)?;
             let (inner, tail) = after.split_at(close);
-            let toks = lex(inner).map_err(|at| syntax(at + 2))?;
+            let (toks, starts) = lex(inner).map_err(|(at, why)| syntax(at + 2, why.into()))?;
             let mut parser = Parser {
                 toks,
+                starts,
                 pos: 0,
                 nodes,
+                failure: None,
             };
-            let expr = parser.expr(0).ok_or(syntax(2))?;
+            let Some(expr) = parser.expr(0) else {
+                let (at, why) = parser
+                    .failure
+                    .unwrap_or((0, "expected an expression".into()));
+                return Err(syntax(at + 2, why));
+            };
             if parser.pos != parser.toks.len() {
-                return Err(syntax(2));
+                let at = parser.starts.get(parser.pos).copied().unwrap_or(0);
+                return Err(syntax(
+                    at + 2,
+                    "more after the expression: join parts with `+`".into(),
+                ));
             }
             nodes = parser.nodes;
             segments.push(Segment::Expr(expr));
-            rest = tail.get(2..).ok_or(syntax(0))?;
+            rest = tail.get(2..).ok_or_else(unclosed)?;
         }
         if !rest.is_empty() {
             segments.push(Segment::Text(rest.as_bytes().to_vec()));
@@ -1822,6 +1916,39 @@ mod tests {
         ] {
             assert!(
                 matches!(Template::parse(text), Err(Error::TemplateSyntax { .. })),
+                "{text}"
+            );
+        }
+        // The message says where parsing stopped and why.
+        for (text, offset, detail) in [
+            ("ab{{ hex(sha257(k)) }}", 9, "unknown function `sha257`"),
+            (
+                "{{ hex(hmac_sha256(k)) }}",
+                7,
+                "`hmac_sha256` takes 2 arguments, 1 given",
+            ),
+            ("{{ b64() }}", 3, "`b64` takes 1 argument, 0 given"),
+            ("x{{ hex(k) ", 1, "`{{` is not closed by `}}`"),
+            ("{{ $nope }}", 3, "unknown variable `$nope`"),
+            ("{{ hex(k }}", 8, "expected `)`"),
+            (
+                "{{ a b }}",
+                5,
+                "more after the expression: join parts with `+`",
+            ),
+            ("{{ \"x }}", 3, "a string is not closed"),
+            (
+                "{{ $header(1) }}",
+                11,
+                "`$header` takes a header name, as a string",
+            ),
+        ] {
+            assert_eq!(
+                Template::parse(text).err(),
+                Some(Error::TemplateSyntax {
+                    offset,
+                    detail: detail.into()
+                }),
                 "{text}"
             );
         }
