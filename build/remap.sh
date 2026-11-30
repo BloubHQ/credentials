@@ -26,7 +26,8 @@ REMAP_PATHS=(
   "$(remap_native "${RUSTUP_HOME:-$HOME/.rustup}")"
 )
 remap_sep=$(printf '\037')
-CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${REMAP_PATHS[0]}=/src${remap_sep}--remap-path-prefix=${REMAP_PATHS[1]}=/cargo${remap_sep}--remap-path-prefix=${REMAP_PATHS[2]}=/rustup"
+# Flags already in CARGO_ENCODED_RUSTFLAGS are kept, first.
+CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$remap_sep}--remap-path-prefix=${REMAP_PATHS[0]}=/src${remap_sep}--remap-path-prefix=${REMAP_PATHS[1]}=/cargo${remap_sep}--remap-path-prefix=${REMAP_PATHS[2]}=/rustup"
 # Cargo takes CARGO_ENCODED_RUSTFLAGS over RUSTFLAGS: flags set there are carried over.
 for remap_flag in ${RUSTFLAGS:-}; do
   CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS$remap_sep$remap_flag"
