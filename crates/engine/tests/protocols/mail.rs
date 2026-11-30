@@ -118,6 +118,10 @@ fn the_ehlo_name_is_the_policys() {
         ("-a.example", false),
         ("a..example", false),
         ("[300.1.1.1]", false),
+        // An address must be a literal: a bare one is refused.
+        ("192.0.2.1", false),
+        ("mx.example.123", false),
+        ("123.example", true),
         ("[2001:db8::1]", false),
         ("mx\r\nRSET", false),
     ] {

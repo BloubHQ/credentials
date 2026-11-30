@@ -479,8 +479,10 @@ fn literal_ok(text: &str, max: usize) -> bool {
     !text.is_empty() && text.len() <= max && text.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// An SMTP `EHLO` name (RFC 5321 section 4.1.2): a domain of letter, digit and hyphen labels,
-/// or an address literal, `[IPv4]` or `[IPv6:...]`.
+/// An SMTP `EHLO` name (RFC 5321 section 4.1.2): a domain of letter, digit and hyphen labels
+/// whose last label is not all digits (no top-level domain is, so a bare `192.0.2.1` is an
+/// address that must be written `[192.0.2.1]`), or an address literal, `[IPv4]` or
+/// `[IPv6:...]`.
 pub fn ehlo_ok(text: &str) -> bool {
     if let Some(inner) = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
         return match inner.strip_prefix("IPv6:") {
@@ -488,8 +490,13 @@ pub fn ehlo_ok(text: &str) -> bool {
             None => inner.parse::<core::net::Ipv4Addr>().is_ok(),
         };
     }
+    let numeric_last = text
+        .rsplit('.')
+        .next()
+        .is_some_and(|last| !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()));
     !text.is_empty()
         && text.len() <= 253
+        && !numeric_last
         && text.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
