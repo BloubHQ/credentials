@@ -7,6 +7,13 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- A call is checked against the caller's signature before the policy's (#140): whoever holds
+  a record but not its caller key gets `caller_invalid` in the same time, whether the node
+  knows the owner or not, and whatever the owner's grant or record state. Before, an owner
+  the node knew no device of answered `policy_signature`, at once. A policy that lists the
+  sender's own key fails `policy_signature` in the same time with or without a known device
+  (a decoy check stands in for a missing one). A call whose caller does not verify no longer
+  drops an expired grant: the owner's caller is still told `grant_expired` first.
 - Minimum Rust 1.89 (was 1.88), for `dimpl` 0.9 (was 0.8), the DTLS stack: it moves to
   `rand` 0.10, so `getrandom` 0.3 and `rand_core` 0.9 (and `rand_chacha`, `ppv-lite86`,
   `r-efi`, `wasip2`, `wit-bindgen`) leave the dependency tree; the enclave tree keeps one
