@@ -122,6 +122,11 @@ case "$platform" in
     ;;
 
   ios)
+    # The SDK headers ring's C code includes are under Xcode's developer directory, which
+    # names the Xcode version (/Applications/Xcode_26.6.app/...): mapped like the other build
+    # paths, or the static libraries carry it (measured on #123).
+    CFLAGS="$CFLAGS -ffile-prefix-map=$(xcode-select -p)=/xcode"
+    export CFLAGS
     for triple in aarch64-apple-ios aarch64-apple-ios-sim; do
       build "$triple"
     done
