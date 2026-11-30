@@ -11,7 +11,9 @@ before 1.0, minor versions may break formats and APIs.
   its AVX-512 backend, published 2026-11-29); it comes in through `ed25519-dalek` and
   `spake2`. Our builds did not use that backend: the crate picks it only when the target
   features include `avx512ifma` and `avx512vl` at build time, which none of our x86_64 targets
-  or `RUSTFLAGS` set; a release build on x86_64 Windows chose `simd`.
+  or `RUSTFLAGS` set; a release build on x86_64 Windows chose `simd`. A binary built from
+  source with `RUSTFLAGS="-C target-cpu=native"` on a CPU with AVX-512 IFMA (Ice Lake or Zen 4
+  and later) gets that backend, so such self-built binaries should be rebuilt with this update.
 - Web client: a secret key returned to JavaScript (`generateKey`, `importKey`,
   `generateBackupKey`, `unwrapKeys`, `TransferReceiver.open`) is decoded from a borrow of the
   key in wasm memory, which is then wiped. Before, the returned `String` was freed from wasm
