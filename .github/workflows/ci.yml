@@ -380,6 +380,8 @@ jobs:
           test "$(wc -l <"$RUNNER_TEMP/fuzz/targets")" -eq "$(find fuzz_targets -name '*.rs' | wc -l)"
           while read -r target; do
             cp "target/x86_64-unknown-linux-gnu/release/$target" "$RUNNER_TEMP/fuzz/"
+            # Line tables, for file:line in the stack trace of a crash.
+            readelf -S "$RUNNER_TEMP/fuzz/$target" | grep -q '\.debug_line'
           done <"$RUNNER_TEMP/fuzz/targets"
           # A tar keeps the executable bits, which the artifact zip does not; zstd, since the
           # binaries (with their debug info, for the stack traces of a crash) are about 2.5 GB.
