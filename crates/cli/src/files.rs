@@ -23,6 +23,8 @@ pub mod exit {
     pub const RATE_LIMITED: u8 = 4;
     /// Connection, transport, log or file I/O failure.
     pub const IO: u8 = 5;
+    /// The operation waits for the owner: a challenge to answer or a summary to approve.
+    pub const PENDING: u8 = 6;
 }
 
 /// Why a command failed: a message for the user and the exit code.

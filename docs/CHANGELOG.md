@@ -14,6 +14,41 @@ before 1.0, minor versions may break formats and APIs.
   room, the body is read and dropped and the request is answered 503. `http::read_request`
   takes the budget and returns the `Held` bytes with the request. Measured: 64 connections
   each holding a 4 MiB body, 274 MiB working set and 522 MiB committed before, 47-48 MiB now.
+- CLI: an operation that waits for the owner can be finished from the command line (#88).
+  `call` exits 6 with the next command on stderr. `credentials answer` seals a challenge's
+  code from `@file` or `env:VAR`, never from the command line. `credentials approve` takes
+  two steps: without `--hash` it prints the summary's lines (`ApprovalSummary::lines`, now in
+  `engine` and used by `client::approval_lines` too) and its hash, and signs nothing (exit 6);
+  with `--hash` it signs only the summary that has that hash. A pending reply whose id is not
+  its summary's, or a malformed summary, is refused. `credentials call resume` goes on, and
+  `call describe` asks for a typed item's public view. `grant --valid` takes `s`, `m`, `h`
+  or `d` (a bare number is minutes) and refuses 0; `policy check --device-key <file>` checks the
+  signature against the public key of a device key file.
+- DTLS 1.3 is tested against a second implementation (#121): the `dtls-interop` job builds
+  wolfSSL's example server (v5.9.4-stable, pinned by commit) and makes a handshake and a
+  record each way with each DTLS 1.3 suite, a HelloRetryRequest (a server that takes P-256
+  only), and a certificate for another name. `transport::dtls::dtls13_suites` lists the
+  suites offered, so the test covers each one.
+- 32-bit platforms answer as 64-bit ones do (#139). `slice` takes a start or length past what
+  the platform can index as out of range, not as "not a number". An RLP input's item pointer
+  takes indexes below 65536, so a policy a 64-bit node accepts is not refused by a 32-bit
+  client. A new CI job runs the `engine` and `client` tests on armv7 under qemu-user.
+- Per-call CPU (#77): a node keeps the policies it verified, keyed by the SHA-256 of their
+  signed bytes and signature, with the devices that verified them. A call with a policy seen
+  before skips the signature checks and the rules, as long as the owner still has those
+  devices (4,096 policies at most). Patterns are compiled once and shared (64 of each kind
+  at most), in the rules and at run time. Release build, median of 2,001: a call 179-181 us
+  before, 134-136 us now; a derive with an input pattern 303-310 us before, 111-113 us now;
+  `Policy::validate` with three regex captures 49-52 us before, 6.2-6.3 us now.
+- An owner has at most 8 devices on a node (`node::MAX_DEVICES`); a policy that verifies
+  under none is padded to 8 checks, so a forged policy costs the same whatever the node
+  knows of the owner (#140). The cap applies to new endorsements: an owner with more than 8
+  devices before it keeps them on restore, and the time of a forged policy for that owner
+  grows with its device count. A call naming a delegation the node never held, or one revoked,
+  is answered as a wrong signature (`caller_invalid`) unless the delegate signed it: only the
+  delegate learns `delegation_unknown`, from a tombstone kept until the delegation would have
+  ended. A delegated call is checked against the delegate's signature before anything of the
+  delegated policy is told.
 - A call is checked against the caller's signature before the policy's (#140): whoever holds
   a record but not its caller key gets `caller_invalid` in the same time, whether the node
   knows the owner or not, and whatever the owner's grant or record state. Before, an owner
