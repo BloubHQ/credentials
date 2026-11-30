@@ -7,6 +7,10 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- 32-bit platforms answer as 64-bit ones do (#139). `slice` takes a start or length past what
+  the platform can index as out of range, not as "not a number". An RLP input's item pointer
+  takes indexes below 65536, so a policy a 64-bit node accepts is not refused by a 32-bit
+  client. A new CI job runs the `engine` and `client` tests on armv7 under qemu-user.
 - Minimum Rust 1.89 (was 1.88), for `dimpl` 0.9 (was 0.8), the DTLS stack: it moves to
   `rand` 0.10, so `getrandom` 0.3 and `rand_core` 0.9 (and `rand_chacha`, `ppv-lite86`,
   `r-efi`, `wasip2`, `wit-bindgen`) leave the dependency tree; the enclave tree keeps one
