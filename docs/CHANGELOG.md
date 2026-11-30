@@ -8,7 +8,7 @@ before 1.0, minor versions may break formats and APIs.
 ### Changed
 
 - **Breaking: log entries v3** (#56). An entry is now a public part (`log::Public`: seq,
-  prev, time, a blinded owner tag, a retention class and the SHA-256 of its body), which the
+  prev, time, an owner tag, a retention class and the SHA-256 of its body), which the
   node signs and the chain runs over, and a body (`log::Body`): the owner, record, caller,
   event and `owner_prev`, sealed under a random log key of the owner (ChaCha20-Poly1305, a key
   per entry derived from it), or open for the node's own hand-over and continue entries, which
@@ -17,10 +17,13 @@ before 1.0, minor versions may break formats and APIs.
   `credentials serve` writes them to `<log>.keys.jsonl`, and the relay sends them to the host
   as `LogMessage::Key`). Deleting an owner's key record erases that owner's entries in every
   copy while the chain still verifies; a deleted body (`SignedEntry::erased`) is counted by
-  `ChainVerifier::erased`, not a break. The blinded tag is the owner's key id encrypted under
-  a node key with the sequence number as nonce: entries of one owner do not look alike to
-  anyone without the node key. `Node::restore` and `Node::restore_anchored` take the key
-  records; an entry whose owner's key is gone is skipped. `log::owner_entries` is replaced by
+  `ChainVerifier::erased`, not a break. The tag of an owner's n-th entry is
+  HMAC-SHA256(T, n) cut to 16 bytes, T derived from the owner's log key: entries of one owner
+  do not look alike to anyone without that key, and a restart finds each entry's owner with
+  one lookup. `Node::restore` and `Node::restore_anchored` take the key records, and refuse a
+  log with an entry they cannot open (`Error::LogUnreadable`): until a logged erasure covers
+  it, a node that skipped it would forget the owner's floors. `Log::open_all` opens a log
+  from its first entry; `Log::key_id` names an owner's key record. `log::owner_entries` is replaced by
   `Log::owner_entries` and `Node::owner_entries`, which hand each entry with the key of its body
   only (`log::OwnerEntry`); `verify_owner_chain` and `credentials verify --owner` read those.
   `Node::logged` and `Node::open_log` give the operator's view. The signing domains are
