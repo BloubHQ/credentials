@@ -442,8 +442,12 @@ jobs:
             # What `cargo fuzz run` runs (cargo-fuzz 0.13.2): its ASAN_OPTIONS, the artifacts
             # and corpus directories of the target.
             mkdir -p "corpus/$target" "artifacts/$target"
+            # -malloc_limit_mb: one allocation over 64 MB from an input of at most 4 KB (the
+            # default -max_len) is an amplification, such as a count from a server reply
+            # trusted for a preallocation (#52), and fails the run.
             ASAN_OPTIONS=detect_odr_violation=0 "$bin/$target" \
-              -artifact_prefix="artifacts/$target/" -max_total_time="$FUZZ_SECONDS" "corpus/$target" </dev/null
+              -artifact_prefix="artifacts/$target/" -max_total_time="$FUZZ_SECONDS" \
+              -malloc_limit_mb=64 "corpus/$target" </dev/null
             echo "::endgroup::"
             ran=$((ran + 1))
           done <"$bin/targets"
