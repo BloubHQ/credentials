@@ -1381,7 +1381,7 @@ A JSON member has a `pointer` (RFC 6901, empty for the whole value) and optional
 `pattern`, `min`, `max` (as for query values: they read the text of a string, or a number,
 `true`, `false` or `null` as written), or `set` (`unix` or `unix_ms`) with an `offset`: the node
 writes its clock there, whatever the caller sent. An RLP item has a `pointer` of list indexes
-(`/3`, `/8/0`), `optional`, `equals` or `one_of` in hex, and `min` and `max` read as a
+(`/3`, `/8/0`; each below 65536), `optional`, `equals` or `one_of` in hex, and `min` and `max` read as a
 big-endian unsigned integer (no leading zero byte; the empty string is 0). At most 64 members
 or items, 32 levels deep.
 
