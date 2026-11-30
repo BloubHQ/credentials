@@ -423,8 +423,10 @@ jobs:
       #   default) in uniffi_bindgen, which only generates the Kotlin and Swift sources of the
       #   client packages (the `bindgen` feature); it reads askama's own template settings at
       #   compile time and ships in nothing. uniffi 0.33 still takes askama 0.16.
+      # - RUSTSEC-2024-0436, paste unmaintained (JavaScript engine module): a proc-macro of
+      #   boa_engine and boa_string, run at compile time; nothing of it is in js.wasm.
       - run: cargo audit --deny warnings --ignore RUSTSEC-2021-0127 --ignore RUSTSEC-2026-0374
-      - run: cargo audit --deny warnings --file crates/sandbox/js/Cargo.lock
+      - run: cargo audit --deny warnings --file crates/sandbox/js/Cargo.lock --ignore RUSTSEC-2024-0436
       - run: cargo audit --deny warnings --file crates/fuzz/Cargo.lock
       - run: cargo deny --config .github/deny.toml check
       - run: cargo deny --manifest-path crates/sandbox/js/Cargo.toml --config .github/deny.toml check
