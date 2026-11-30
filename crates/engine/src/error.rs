@@ -195,10 +195,13 @@ pub enum Error {
     #[error("rendered value invalid for its target")]
     SecretInvalid,
     /// A template does not parse; `offset` is the byte where parsing stopped.
-    #[error("template syntax error at byte {offset}")]
+    #[error("template syntax error at byte {offset}: {detail}")]
     TemplateSyntax {
         /// Byte offset in the template.
         offset: usize,
+        /// Why: an unknown function or variable, a wrong number of arguments, an unclosed
+        /// `{{`, ...
+        detail: String,
     },
     /// A template failed while rendering (bad input to a function, missing variable).
     #[error("template failed: {rule}")]

@@ -656,6 +656,18 @@ fn policy_errors_name_the_place_in_the_document() {
     );
     assert!(stderr.contains("template syntax"), "{stderr}");
     assert!(stderr.contains("byte 2"), "{stderr}");
+    assert!(stderr.contains("is not closed"), "{stderr}");
+    // An unknown function is named, with the template near it.
+    let stderr = check(
+        r#"{"fields": [{"name": "k", "secret": true}], "callers": [],
+            "operations": [{"name": "d", "steps": [{"do": "return",
+                                                    "template": "ab{{ hex(sha257(k)) }}"}]}]}"#,
+    );
+    assert!(
+        stderr.contains("byte 9: unknown function `sha257`"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("near"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
