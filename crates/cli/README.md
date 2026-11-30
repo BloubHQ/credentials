@@ -189,9 +189,12 @@ credentials call derive ... --send http://127.0.0.1:8700 > pending.json   # exit
 # On the owner's device, with the code from env:CODE or @file:
 credentials answer --device device.key --owner alice --node identity.json \
     --pending pending.json --code env:CODE --send http://127.0.0.1:8700
-# or, for an approval (the summary is printed to stderr first):
+# or, for an approval, in two steps so what is signed is what was read: the first prints
+# the summary's lines to stderr and its hash to stdout, signs nothing and exits 6; the
+# second signs only if the summary still has that hash.
+credentials approve --device device.key --node identity.json --pending pending.json
 credentials approve --device device.key --node identity.json \
-    --pending pending.json --send http://127.0.0.1:8700
+    --pending pending.json --hash <hash> --send http://127.0.0.1:8700
 # The caller, with the same operation:
 credentials call resume --caller-key caller.key --caller app --node identity.json \
     --record record.json --operation sign --pending pending.json --send http://127.0.0.1:8700
@@ -313,7 +316,7 @@ for `env:VAR` is set with `$env:HMAC_KEY = "..."`.
 | `call describe --caller-key F --caller N --node ID --record R [--out\|--send]` | `describe` on a typed record: public fields and masks, never a secret field. |
 | `call resume --caller-key F --caller N --node ID --record R --operation OP --pending P [--out\|--send]` | Goes on with an operation that waited, once the owner answered or approved. |
 | `answer --device F --owner O --node ID --pending P --code @path\|env:V [--out\|--send]` | Answers the challenge of a waiting operation (`POST /answer`), signed by the device and sealed to the node. |
-| `approve --device F --node ID --pending P [--out\|--send]` | Prints the summary of a waiting operation to stderr and approves it (`POST /approve`). |
+| `approve --device F --node ID --pending P [--hash H] [--out\|--send]` | Without `--hash`: prints the lines of the summary of a waiting operation (stderr) and its hash (stdout), signs nothing, exits 6. With the hash printed: approves it (`POST /approve`), or refuses if the summary is another. A pending reply whose id is not its summary's, or a malformed summary, is refused. |
 | `serve --key F --log L [--listen A] [--anchor H] [--threads N] [--max-connections N] [--max-body BYTES]` | The node server. |
 | `host --enclave-cid CID --log-dir D [--listen A] [--allow HOST:PORT...] [--http-port P] [--egress-port P] [--log-port P] [--max-connections N]` | The parent-instance side of a node in a Nitro Enclave (Linux only). |
 | `hand-over --from-cid CID --to-cid CID --statement S --bundle B` | Hands the state of a running enclave over to an enclave of a newer release (Linux parent instance only). Both enclaves check the signed successor statement (`successor.json` and its Sigstore bundle `successor.sigstore.json`) and each other's attestation; this command only carries the messages. |

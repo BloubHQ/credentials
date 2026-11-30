@@ -477,10 +477,14 @@ struct ApproveArgs {
     /// The node identity JSON.
     #[arg(long)]
     node: PathBuf,
-    /// The waiting operation: the reply `call --send` printed (or its `ok` member). Its
-    /// summary is printed to stderr before it is approved.
+    /// The waiting operation: the reply `call --send` printed (or its `ok` member). Without
+    /// --hash, its summary is printed with its hash and nothing is signed.
     #[arg(long, value_name = "FILE")]
     pending: PathBuf,
+    /// The hash a run without --hash printed: the summary is approved only if it is still the
+    /// one that was read.
+    #[arg(long, value_name = "HASH")]
+    hash: Option<String>,
     #[command(flatten)]
     deliver: Deliver,
 }
@@ -1011,7 +1015,23 @@ fn read_pending(path: &Path) -> Res<Pending> {
         Some(ok) => ok.clone(),
         None => value,
     };
-    files::from_json_value(path, value)
+    let pending: Pending = files::from_json_value(path, value)?;
+    if let Pending::ApprovalRequired { id, summary } = &pending {
+        // What `call resume` names must be what the device signs.
+        if *id != summary.id {
+            return Err(Failure::usage(format!(
+                "{}: the id of the operation is not the id of its summary",
+                path.display()
+            )));
+        }
+        summary.validate().map_err(|e| {
+            Failure::usage(format!(
+                "{}: the approval summary is malformed: {e}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(pending)
 }
 
 /// The kind and id of the operation a `/call` reply says waits, if it does.
@@ -1115,12 +1135,36 @@ fn approve(args: &ApproveArgs) -> Res<()> {
             args.node.display()
         )));
     }
-    let shown = serde_json::to_string_pretty(&summary)
-        .map_err(|e| format!("cannot encode the summary: {e}"))?;
-    eprintln!("approving:\n{shown}");
+    let hash = engine::encoding::to_b64(
+        &summary
+            .sha256()
+            .map_err(engine("cannot hash the summary"))?,
+    );
+    for line in summary.lines() {
+        eprintln!("  {line}");
+    }
     let now = now_ms();
     if now < summary.created_ms || now >= summary.expires_ms {
         return Err("the summary is not open now: it lapsed, or the clocks disagree".into());
+    }
+    // Two steps, so what is signed is what was read: the first prints, the second signs.
+    match &args.hash {
+        None => {
+            println!("{hash}");
+            return Err(Failure::new(
+                files::exit::PENDING,
+                format!(
+                    "nothing signed. Read the lines above; to approve them run `credentials approve` again with the same arguments and `--hash {hash}`"
+                ),
+            ));
+        }
+        Some(given) if *given != hash => {
+            return Err(Failure::usage(format!(
+                "{}: the summary is not the one read (hash {hash}, not {given}): nothing signed",
+                args.pending.display()
+            )));
+        }
+        Some(_) => eprintln!("approving the summary above (hash {hash})"),
     }
     let approval = device
         .approve(&summary, now)

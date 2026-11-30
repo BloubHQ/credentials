@@ -347,23 +347,53 @@ fn a_waiting_call_is_answered_or_approved_and_resumed() {
     let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(reply["ok"]["kind"], "approval_required", "{reply}");
     std::fs::write(path("pending.json"), &out.stdout).unwrap();
-    let approved = run(&[
-        "approve",
-        "--device",
-        s(&path("device.key")),
-        "--node",
-        s(&path("identity.json")),
-        "--pending",
-        s(&path("pending.json")),
-        "--send",
-        &url,
-    ]);
+    let (device_file, identity_file) = (path("device.key"), path("identity.json"));
+    let approve = |pending: &str, hash: Option<&str>| {
+        let mut args = vec![
+            "approve",
+            "--device",
+            s(&device_file),
+            "--node",
+            s(&identity_file),
+            "--pending",
+            pending,
+            "--send",
+            &url,
+        ];
+        if let Some(hash) = hash {
+            args.extend(["--hash", hash]);
+        }
+        run(&args)
+    };
+    // First the lines and the hash, and nothing signed (exit 6: it still waits).
+    let read = approve(s(&path("pending.json")), None);
+    let shown = String::from_utf8_lossy(&read.stderr).into_owned();
+    assert_eq!(read.status.code(), Some(6), "{shown}");
+    assert!(shown.contains("app asks to run approved"), "{shown}");
+    assert!(shown.contains("nothing signed"), "{shown}");
+    let hash = String::from_utf8_lossy(&read.stdout).trim().to_string();
+    assert_eq!(hash.len(), 43, "{hash}");
+    // Another hash: refused, nothing signed.
+    let other = approve(s(&path("pending.json")), Some(&"A".repeat(43)));
+    assert_eq!(other.status.code(), Some(2));
+    // A pending reply whose id is not its summary's: refused before anything is shown.
+    let mut mixed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    mixed["ok"]["id"] = Value::String("AAAAAAAAAAAAAAAAAAAAAA".into());
+    std::fs::write(path("mixed.json"), mixed.to_string()).unwrap();
+    let refused = approve(s(&path("mixed.json")), Some(&hash));
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("not the id of its summary"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    // The hash that was read: approved.
+    let approved = approve(s(&path("pending.json")), Some(&hash));
     assert!(
         approved.status.success(),
         "{}",
         String::from_utf8_lossy(&approved.stderr)
     );
-    assert!(String::from_utf8_lossy(&approved.stderr).contains("approving:"));
     let out = caller(
         "resume",
         "approved",
