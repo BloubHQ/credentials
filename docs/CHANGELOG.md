@@ -7,6 +7,11 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- Minimum Rust 1.89 (was 1.88), for `dimpl` 0.9 (was 0.8), the DTLS stack: it moves to
+  `rand` 0.10, so `getrandom` 0.3 and `rand_core` 0.9 (and `rand_chacha`, `ppv-lite86`,
+  `r-efi`, `wasip2`, `wit-bindgen`) leave the dependency tree; the enclave tree keeps one
+  `rand_core` and two `getrandom` (0.2 for `ring`) (#50). The pinned toolchain (1.97.1) is
+  unchanged.
 - `curve25519-dalek` 5.0.0 -> 5.1.0, for RUSTSEC-2026-0620 (a scalar multiplication bug in
   its AVX-512 backend, published 2026-11-29); it comes in through `ed25519-dalek` and
   `spake2`. Our builds did not use that backend: the crate picks it only when the target

@@ -416,8 +416,7 @@ the host relays only ciphertext. The candidates, from their crates.io metadata a
 
 | Crate | MSRV | DTLS | I/O | `unsafe` | License | Crypto | Verdict |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `dimpl` 0.8.0 | 1.85 | 1.2, 1.3 | Sans-IO, sync | none (`forbid`) | MIT OR Apache-2.0 | a `CryptoProvider` of traits; features `aws-lc-rs` (default) or `rust-crypto` (`p256` 0.13, `aes-gcm` 0.10, `sha2` 0.10, `hmac` 0.12), or neither | **taken, with no crypto feature** |
-| `dimpl` 0.9.0 | 1.89 | 1.2, 1.3 | Sans-IO, sync | none (`forbid`) | MIT OR Apache-2.0 | as 0.8 | MSRV above 1.88 |
+| `dimpl` 0.9.0 | 1.89 | 1.2, 1.3 | Sans-IO, sync | none (`forbid`) | MIT OR Apache-2.0 | a `CryptoProvider` of traits; features `aws-lc-rs` (default) or `rust-crypto`, or neither | **taken, with no crypto feature** (0.8.0 before #50: the same API, on `rand` 0.9) |
 | `dimpl13` 0.10.2 | 1.88 | 1.3 only | Sans-IO, sync | none (`forbid`) | MIT OR Apache-2.0 | as `dimpl` | a fork; no 1.2 |
 | `ps-dimpl` 0.8.1 | 1.85 | 1.2, 1.3 | Sans-IO, sync | none (`forbid`) | MIT OR Apache-2.0 | ChaCha20-Poly1305 only | a fork; one AEAD |
 | `rtci-dtls` 0.2.0 | 1.89 | 1.2, 1.3 | Sans-IO | none | MIT OR Apache-2.0 | ring, rustls, rcgen | MSRV above 1.88 |
@@ -427,7 +426,7 @@ the host relays only ciphertext. The candidates, from their crates.io metadata a
 | `brynja-dtls` 0.1.9 | 1.90 | | | | MIT OR Apache-2.0 | | MSRV above 1.88 |
 | `sipral-dtls` 1.3.2 | 1.95 | 1.2 only | | | AGPL-3.0-only | | license (`deny.toml`), MSRV |
 
-`dimpl` 0.8.0 is built with `default-features = false`: no `aws-lc-rs`, no `rust-crypto`,
+`dimpl` 0.9.0 is built with `default-features = false`: no `aws-lc-rs`, no `rust-crypto`,
 so none of the previous RustCrypto generation. Its `CryptoProvider` is filled by
 `transport::dtls::provider` from what the node already has: ring for ECDHE (X25519, P-256,
 P-384), AES-GCM and ChaCha20-Poly1305, SHA-256/384, HMAC and randomness; rustls-webpki

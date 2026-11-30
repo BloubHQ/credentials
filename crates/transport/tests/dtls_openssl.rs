@@ -5,8 +5,9 @@
 //! cargo test -p transport --test dtls_openssl -- --ignored
 //! ```
 //!
-//! (OpenSSL 3.0 speaks DTLS 1.2 only: the client offers 1.3 and takes 1.2. The in-process
-//! tests of `tests/dtls.rs` cover 1.3 against the server side of `dimpl` itself.)
+//! (The OpenSSL of CI, 3.5, answers with DTLS 1.2 also when the client offers 1.3, so this
+//! covers 1.2; the in-process tests of `tests/dtls.rs` cover 1.3 against the server side of
+//! `dimpl` itself.)
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
