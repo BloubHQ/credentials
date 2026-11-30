@@ -1030,7 +1030,10 @@ fn the_call_bodies_of_the_readme_parse() {
         kinds.push(value["kind"].as_str().unwrap().to_string());
     }
     for kind in ["http", "derive", "stream", "session", "socket"] {
-        assert!(kinds.iter().any(|k| k == kind), "no {kind} body in the README");
+        assert!(
+            kinds.iter().any(|k| k == kind),
+            "no {kind} body in the README"
+        );
     }
     // The shape the README warns about: headers as an object, the destination as a string.
     for wrong in [
