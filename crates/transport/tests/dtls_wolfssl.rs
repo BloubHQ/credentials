@@ -1,0 +1,228 @@
+//! DTLS 1.3 against another implementation: wolfSSL's example server, over UDP on loopback.
+//! Run by the `dtls-interop` job of CI, which builds wolfSSL with DTLS 1.3 and names the server
+//! in `WOLFSSL_SERVER`:
+//!
+//! ```sh
+//! WOLFSSL_SERVER=/path/to/wolfssl/examples/server/server \
+//!     cargo test -p transport --test dtls_wolfssl -- --ignored
+//! ```
+//!
+//! Each DTLS 1.3 suite the transport offers, with an ECDSA certificate: a handshake and a
+//! record each way; and a certificate for another name, refused. (OpenSSL, in
+//! `tests/dtls_openssl.rs`, answers with DTLS 1.2 only.)
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    missing_docs
+)]
+
+use std::io::Read;
+use std::net::{SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use engine::egress::{Arrived, Stream};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256,
+};
+use rustls::RootCertStore;
+use transport::dtls::{DtlsError, DtlsStream, Trust};
+use transport::udp::Udp;
+
+const HOST: &str = "dtls.test";
+/// What the example server answers to the first record it reads.
+const REPLY: &[u8] = b"I hear you fa shizzle!";
+
+struct Server {
+    child: Child,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A CA and a leaf for `HOST` (both P-256), written as PEM into `dir`.
+fn certificates(dir: &Path) -> Arc<RootCertStore> {
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let issuer = CertifiedIssuer::self_signed(
+        params,
+        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap(),
+    )
+    .unwrap();
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let leaf = CertificateParams::new(vec![HOST.to_string()])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    std::fs::write(dir.join("leaf.pem"), pem("CERTIFICATE", leaf.der())).unwrap();
+    std::fs::write(
+        dir.join("leaf-key.pem"),
+        pem("PRIVATE KEY", &key.serialize_der()),
+    )
+    .unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(issuer.der().clone()).unwrap();
+    Arc::new(roots)
+}
+
+/// `der` as PEM with the label `label`: standard base64, 64 characters a line.
+fn pem(label: &str, der: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for chunk in der.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                b64.push(char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize]));
+            } else {
+                b64.push('=');
+            }
+        }
+    }
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).unwrap());
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+fn server_path() -> PathBuf {
+    PathBuf::from(std::env::var("WOLFSSL_SERVER").expect("WOLFSSL_SERVER"))
+}
+
+/// The example server on `port`, DTLS 1.3 only, with the suites `suites` (`:`-separated);
+/// returns once it is listening (it writes its ready file then).
+fn serve(suites: &str, dir: &Path, port: u16) -> Server {
+    let ready = dir.join(format!("ready-{port}"));
+    let _ = std::fs::remove_file(&ready);
+    let child = Command::new(server_path())
+        .args(["-u", "-v", "4", "-d", "-l", suites, "-p"])
+        .arg(port.to_string())
+        .arg("-c")
+        .arg(dir.join("leaf.pem"))
+        .arg("-k")
+        .arg(dir.join("leaf-key.pem"))
+        .arg("-R")
+        .arg(&ready)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("wolfSSL example server");
+    let until = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(Instant::now() < until, "the server did not get ready");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Server { child }
+}
+
+fn connect(port: u16, roots: &Arc<RootCertStore>, host: &str) -> Result<DtlsStream, DtlsError> {
+    let address: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    DtlsStream::connect(
+        Box::new(Udp::connect(address).unwrap()),
+        Trust::new(Arc::clone(roots), host, &[], &[]),
+        Duration::from_secs(2),
+        Instant::now() + Duration::from_secs(10),
+    )
+}
+
+fn free_port() -> u16 {
+    UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn output(server: &mut Server) -> String {
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+    let mut printed = String::new();
+    if let Some(mut out) = server.child.stdout.take() {
+        out.read_to_string(&mut printed).unwrap();
+    }
+    if let Some(mut err) = server.child.stderr.take() {
+        err.read_to_string(&mut printed).unwrap();
+    }
+    printed
+}
+
+/// A handshake with the server allowing only `suite`, then a record each way.
+fn exchange(suite: &str, dir: &Path, roots: &Arc<RootCertStore>) {
+    let port = free_port();
+    let mut server = serve(suite, dir, port);
+    let started = Instant::now();
+    let mut stream = match connect(port, roots, HOST) {
+        Ok(stream) => stream,
+        Err(e) => panic!(
+            "{suite}: no DTLS with wolfSSL: {e}\n{}",
+            output(&mut server)
+        ),
+    };
+    let version = stream.version().unwrap();
+    eprintln!("{suite}: DTLS {version} in {:?}", started.elapsed());
+    assert_eq!(version, "1.3", "{suite}");
+    stream.write(b"ping-from-node").unwrap();
+    let mut got = Vec::new();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !got.windows(REPLY.len()).any(|w| w == REPLY) && Instant::now() < until {
+        match stream.read_some(1024, Duration::from_millis(500)).unwrap() {
+            Arrived::Bytes(bytes) => got.extend_from_slice(&bytes),
+            Arrived::End => break,
+            Arrived::Nothing => {}
+        }
+    }
+    assert!(
+        got.windows(REPLY.len()).any(|w| w == REPLY),
+        "{suite}: {got:?}"
+    );
+    let _ = stream.close();
+    drop(stream);
+    let printed = output(&mut server);
+    assert!(
+        printed.contains("Client message: ping-from-node"),
+        "{suite}: {printed}"
+    );
+}
+
+/// The DTLS 1.3 suites the transport offers, by wolfSSL's names.
+const SUITES: [&str; 3] = [
+    "TLS13-AES128-GCM-SHA256",
+    "TLS13-AES256-GCM-SHA384",
+    "TLS13-CHACHA20-POLY1305-SHA256",
+];
+
+#[test]
+#[ignore = "needs a wolfSSL example server built with DTLS 1.3; run by the dtls-interop job"]
+fn records_cross_both_ways_with_wolfssl_over_dtls13() {
+    let dir = std::env::temp_dir().join(format!("dtls-wolfssl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let roots = certificates(&dir);
+    for suite in SUITES {
+        exchange(suite, &dir, &roots);
+    }
+    // A certificate for another name is refused.
+    let port = free_port();
+    let _server = serve(&SUITES.join(":"), &dir, port);
+    let refused = connect(port, &roots, "other.test").map(|_| ());
+    assert_eq!(
+        refused,
+        Err(DtlsError::Certificate),
+        "dtls.test taken for other.test"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
