@@ -17,6 +17,7 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,6 +40,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             ext: .exe
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -151,6 +153,7 @@ jobs:
   release:
     needs: [build, enclave, client]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
       id-token: write
@@ -175,7 +178,7 @@ jobs:
           merge-multiple: true
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
-          tool: cargo-cyclonedx
+          tool: cargo-cyclonedx@0.5.10
       # One SBOM per shipped program, each with its whole dependency tree. cargo-cyclonedx
       # writes <package>/<package>.cdx.json for every workspace member; only the packages of
       # the shipped programs are kept: `cli` (the `credentials` binary, built for Linux, macOS
@@ -203,7 +206,8 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         if: github.repository == 'BloubHQ/credentials'
         with:
-          tool: cosign
+          # Pinned: cosign signs the successor statement.
+          tool: cosign@3.1.4
       - name: The successor statement
         if: github.repository == 'BloubHQ/credentials'
         env:
