@@ -14,6 +14,17 @@ before 1.0, minor versions may break formats and APIs.
   room, the body is read and dropped and the request is answered 503. `http::read_request`
   takes the budget and returns the `Held` bytes with the request. Measured: 64 connections
   each holding a 4 MiB body, 274 MiB working set and 522 MiB committed before, 47-48 MiB now.
+- A call is checked against the caller's signature before the policy's (#140): whoever holds
+  a record but not its caller key gets `caller_invalid` in the same time, whether the node
+  knows the owner or not, and whatever the owner's grant or record state. Before, an owner
+  the node knew no device of answered `policy_signature`, at once. A policy that lists the
+  sender's own key fails `policy_signature` in the same time with or without a known device
+  (a decoy check stands in for a missing one). A call whose caller does not verify no longer
+  drops an expired grant: the owner's caller is still told `grant_expired` first.
+- A PostgreSQL server that asks for MD5 or a cleartext password, and a MySQL server that
+  switches to `mysql_native_password`, `sha256_password`, `mysql_clear_password` or MariaDB's
+  `client_ed25519`, is refused with the cause and what to change on the server; docs/policy.md
+  lists the servers the node cannot sign in to (#81).
 - Error replies of the node server carry a stable `code` (`Error::code`, one per variant),
   the answering node's log key (`node`) and a request id (`request`: 64 random bits in hex,
   also in the server's log line, so a reply says nothing of the node's start time or traffic); a transport failure adds `{"kind", "sent"}` (#72). Transport errors read as text
