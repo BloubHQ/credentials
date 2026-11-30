@@ -91,7 +91,8 @@ fn clients_survive_noise_and_never_sign_in_to_it() {
                         smtp::DEFAULT_EHLO,
                         Mechanism::Plain,
                         b"u",
-                        b"pw",
+                        // Any password: the server is hostile bytes.
+                        &i.to_le_bytes(),
                     ) {
                         let _ = c.send("a@example.com", &["b@example.com".into()], b"x\r\n");
                     }

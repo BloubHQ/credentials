@@ -72,9 +72,16 @@ fuzz_target!(|data: &[u8]| {
             assert!(postgres::Client::connect(io, b"u", Some("d"), b"pw").is_err());
         }
         2 => {
-            if let Ok(mut c) =
-                smtp::Client::connect(io, false, smtp::DEFAULT_EHLO, Mechanism::Plain, b"u", b"pw")
-            {
+            // Any password: the server is the fuzzer's bytes.
+            let password = head.to_le_bytes();
+            if let Ok(mut c) = smtp::Client::connect(
+                io,
+                false,
+                smtp::DEFAULT_EHLO,
+                Mechanism::Plain,
+                b"u",
+                &password,
+            ) {
                 let _ = c.send("a@example.com", &["b@example.com".into()], b"hi\r\n");
             }
         }
