@@ -83,6 +83,11 @@ pub use wait::{
 
 const POLICY_DOMAIN: &[u8] = b"policy/v4\0";
 
+/// A device key no owner has, made at random once: [`SignedPolicy::verify_any`] checks against
+/// it when it has no device to check against.
+static DECOY_DEVICE: std::sync::LazyLock<DevicePublicKey> =
+    std::sync::LazyLock::new(|| DeviceKey::generate().public());
+
 /// Most operations of a policy.
 pub const MAX_OPERATIONS: usize = 16;
 /// Most callers of a policy.
@@ -3650,10 +3655,17 @@ impl SignedPolicy {
     /// Verifies the signature under one of `devices` and the rules of the policy.
     pub fn verify_any(&self, devices: &[DevicePublicKey]) -> Result<&Policy> {
         let message = canonical(POLICY_DOMAIN, &self.policy)?;
-        if !devices
-            .iter()
-            .any(|d| d.verify(&message, &self.signature).is_ok())
-        {
+        let verified = if devices.is_empty() {
+            // An owner the node knows no device of takes the time of one with a device: a
+            // forged policy does not tell whether the node knows its owner (#140).
+            let _ = DECOY_DEVICE.verify(&message, &self.signature);
+            false
+        } else {
+            devices
+                .iter()
+                .any(|d| d.verify(&message, &self.signature).is_ok())
+        };
+        if !verified {
             return Err(Error::PolicySignature);
         }
         // A custom kind is signed on its own too: a device of the same owner vouches for it.

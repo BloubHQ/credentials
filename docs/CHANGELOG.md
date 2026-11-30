@@ -7,6 +7,13 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- A call is checked against the caller's signature before the policy's (#140): whoever holds
+  a record but not its caller key gets `caller_invalid` in the same time, whether the node
+  knows the owner or not, and whatever the owner's grant or record state. Before, an owner
+  the node knew no device of answered `policy_signature`, at once. A policy that lists the
+  sender's own key fails `policy_signature` in the same time with or without a known device
+  (a decoy check stands in for a missing one). A call whose caller does not verify no longer
+  drops an expired grant: the owner's caller is still told `grant_expired` first.
 - A PostgreSQL server that asks for MD5 or a cleartext password, and a MySQL server that
   switches to `mysql_native_password`, `sha256_password`, `mysql_clear_password` or MariaDB's
   `client_ed25519`, is refused with the cause and what to change on the server; docs/policy.md
