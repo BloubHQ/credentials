@@ -9,10 +9,11 @@ updates:
     groups:
       cargo:
         update-types: [minor, patch]
-  # The JavaScript engine module (js.wasm, run by the enclave) and the fuzz targets have
-  # lockfiles of their own.
+  # The JavaScript engine module (js.wasm, run by the enclave) has a lockfile of its own. The
+  # fuzz targets' lockfile follows the workspace one (build/fuzz-lock.sh sync), so they fuzz
+  # the versions that ship.
   - package-ecosystem: cargo
-    directories: [/crates/sandbox/js, /crates/fuzz]
+    directory: /crates/sandbox/js
     schedule:
       interval: weekly
     cooldown:
