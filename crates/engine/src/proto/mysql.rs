@@ -72,6 +72,28 @@ fn untrusted(rule: &'static str) -> Error {
     Error::ServerUntrusted { rule }
 }
 
+/// Why an auth switch is refused, and what to change on the server.
+fn refused_plugin(plugin: &[u8], switched: bool) -> &'static str {
+    if switched {
+        return "the server switches the mechanism a second time";
+    }
+    match plugin {
+        b"mysql_native_password" => {
+            "the account signs in with mysql_native_password (MySQL 5.7, Aurora MySQL 2, MariaDB, or an account created with it); the node signs in with caching_sha2_password only: ALTER USER ... IDENTIFIED WITH caching_sha2_password BY '...' (MariaDB has no caching_sha2_password)"
+        }
+        b"client_ed25519" => {
+            "the account signs in with MariaDB's client_ed25519, which the node does not offer; the node signs in with caching_sha2_password only (MariaDB has no caching_sha2_password)"
+        }
+        b"mysql_clear_password" => {
+            "the server asks for the password in the clear (mysql_clear_password); the node signs in with caching_sha2_password only"
+        }
+        b"sha256_password" => {
+            "the account signs in with sha256_password; the node signs in with caching_sha2_password only: ALTER USER ... IDENTIFIED WITH caching_sha2_password BY '...'"
+        }
+        _ => "the server asks for another mechanism than caching_sha2_password",
+    }
+}
+
 /// A little-endian reader over one message.
 struct Le<'a>(&'a [u8]);
 
@@ -372,9 +394,7 @@ impl<'s> Client<'s> {
                     let mut p = Le(reply.get(1..).unwrap_or_default());
                     let plugin = p.cstring()?;
                     if plugin != PLUGIN.as_bytes() || switched {
-                        return Err(untrusted(
-                            "the server asks for another mechanism than caching_sha2_password",
-                        ));
+                        return Err(untrusted(refused_plugin(plugin, switched)));
                     }
                     switched = true;
                     let data = p.rest();
