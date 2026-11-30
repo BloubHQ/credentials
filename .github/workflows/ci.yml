@@ -108,16 +108,38 @@ jobs:
   # GnuPG for version 4 (RSA and EdDSA), OpenPGP.js for version 4 and version 6 (GnuPG does
   # not read version 6). The OpenPGP.js package is pinned by its npm integrity.
   dtls-interop:
-    # DTLS against OpenSSL's s_server (DTLS 1.2), over UDP on loopback.
+    # DTLS against OpenSSL's s_server (DTLS 1.2) and wolfSSL's example server (DTLS 1.3),
+    # over UDP on loopback.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # wolfSSL v5.9.4-stable, pinned by the commit its tag points to, built with DTLS 1.3.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wolfSSL/wolfssl
+          ref: 3c5eead44904df64e6a5a1f4ebdce377d35a849a
+          path: wolfssl
+          persist-credentials: false
+      - run: >-
+          command -v autoreconf libtoolize ||
+          sudo apt-get install -y autoconf automake libtool ||
+          { sudo apt-get update || true; sudo apt-get install -y autoconf automake libtool; }
+      - working-directory: wolfssl
+        run: |
+          ./autogen.sh
+          ./configure --enable-dtls --enable-dtls13 --enable-curve25519 --enable-chacha \
+            --enable-poly1305 --enable-aesgcm --enable-ecc --disable-shared --enable-static
+          make -j"$(nproc)" examples/server/server
+          ./examples/server/server -? 0 | grep -- '-v 4 for DTLSv1.3'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: openssl version
       - run: cargo test --locked -p transport --test dtls_openssl -- --ignored --nocapture
+      - run: cargo test --locked -p transport --test dtls_wolfssl -- --ignored --nocapture
+        env:
+          WOLFSSL_SERVER: ${{ github.workspace }}/wolfssl/examples/server/server
 
   openpgp-interop:
     runs-on: ubuntu-latest

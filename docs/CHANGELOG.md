@@ -17,6 +17,11 @@ before 1.0, minor versions may break formats and APIs.
   `call describe` asks for a typed item's public view. `grant --valid` takes `s`, `m`, `h`
   or `d` (a bare number is minutes) and refuses 0; `policy check --device-key <file>` checks the
   signature against the public key of a device key file.
+- DTLS 1.3 is tested against a second implementation (#121): the `dtls-interop` job builds
+  wolfSSL's example server (v5.9.4-stable, pinned by commit) and makes a handshake and a
+  record each way with each DTLS 1.3 suite, a HelloRetryRequest (a server that takes P-256
+  only), and a certificate for another name. `transport::dtls::dtls13_suites` lists the
+  suites offered, so the test covers each one.
 - 32-bit platforms answer as 64-bit ones do (#139). `slice` takes a start or length past what
   the platform can index as out of range, not as "not a number". An RLP input's item pointer
   takes indexes below 65536, so a policy a 64-bit node accepts is not refused by a 32-bit
