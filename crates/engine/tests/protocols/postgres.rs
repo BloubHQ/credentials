@@ -161,6 +161,17 @@ fn every_mechanism_weaker_than_scram_is_refused() {
             matches!(result, Err(engine::Error::ServerUntrusted { .. })),
             "downgrade refused"
         );
+        // The refusal says what to change on the server.
+        let text = result
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        match auth {
+            PgAuth::Md5 => assert!(text.contains("password_encryption"), "{text}"),
+            PgAuth::Cleartext => assert!(text.contains("scram-sha-256"), "{text}"),
+            _ => {}
+        }
         assert!(!holds(&fake.peer.received, PASSWORD), "password never sent");
         assert!(fake.peer.queries.is_empty(), "no query ran");
     }

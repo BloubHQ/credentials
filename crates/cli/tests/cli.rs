@@ -710,6 +710,20 @@ fn owner_node_and_caller_end_to_end() {
         reply["error"].as_str().unwrap().contains("caller"),
         "{reply}"
     );
+    // A stable code, the node that answered, and the id of the request.
+    assert_eq!(reply["code"], "caller_invalid", "{reply}");
+    assert_eq!(reply["node"], node_pub.trim(), "{reply}");
+    // 64 random bits: two requests do not count the node's traffic between them.
+    let id = |reply: &serde_json::Value| reply["request"].as_str().unwrap_or("").to_string();
+    let first = id(&reply);
+    assert!(
+        first.len() == 16 && first.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{reply}"
+    );
+    let (status, reply) = post(port, "/nowhere", b"{}");
+    assert_eq!(status, 404);
+    assert_ne!(id(&reply), first);
+    assert_eq!(reply["code"], "not_found", "{reply}");
     // A refused act appends nothing, so the checkpoint is not signed and written again.
     assert_eq!(std::fs::read(&head_file).unwrap(), head_before);
 
@@ -836,6 +850,7 @@ fn owner_node_and_caller_end_to_end() {
         reply["error"].as_str().unwrap().contains("no grant"),
         "{reply}"
     );
+    assert_eq!(reply["code"], "no_grant", "{reply}");
 
     // The checkpoint endpoint matches the file written next to the log.
     let (status, _) = post(port, "/checkpoint", b"");
@@ -925,6 +940,41 @@ fn policy_errors_name_the_place_in_the_document() {
     );
     assert!(stderr.contains("template syntax"), "{stderr}");
     assert!(stderr.contains("byte 2"), "{stderr}");
+    assert!(stderr.contains("is not closed"), "{stderr}");
+    // An unknown function is named, with the template near it.
+    let stderr = check(
+        r#"{"fields": [{"name": "k", "secret": true}], "callers": [],
+            "operations": [{"name": "d", "steps": [{"do": "return",
+                                                    "template": "ab{{ hex(sha257(k)) }}"}]}]}"#,
+    );
+    assert!(
+        stderr.contains("byte 9: unknown function `sha257`"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("near"), "{stderr}");
+    // Inside a step: the path goes on past `steps[N]`, into loops too.
+    let stderr = check(
+        r#"{"fields": [], "callers": [],
+            "operations": [{"name": "d", "steps": [
+                {"do": "open", "connection": "https", "destinations": [{"host": "a.example"}]},
+                {"do": "return"}]}]}"#,
+    );
+    assert!(
+        stderr.contains("operations[0].steps[0].destinations[0]: missing field `port`"),
+        "{stderr}"
+    );
+    let stderr = check(
+        r#"{"fields": [], "callers": [],
+            "operations": [{"name": "d", "steps": [
+                {"do": "open", "connection": "https", "destinations": [{"host": "a.example", "port": 443}]},
+                {"do": "repeat", "times": 2, "steps": [
+                    {"do": "send", "request": {"from": "fixed", "method": "GET", "path": "/"}, "nope": 1}]},
+                {"do": "return"}]}]}"#,
+    );
+    assert!(
+        stderr.contains("operations[0].steps[1].steps[0].nope: unknown field `nope`"),
+        "{stderr}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

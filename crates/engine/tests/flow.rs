@@ -2034,6 +2034,105 @@ fn a_clock_that_goes_back_keeps_the_chain_valid() {
     ));
 }
 
+/// Signs a call to `operation` on `record` with a caller key that is not the one the policy
+/// lists, as anyone who holds the record but not its caller key would.
+fn call_as_stranger(
+    node: &TestNode<'_>,
+    record: &Record,
+    request: &Request,
+    transport: &mut FakeTransport,
+) -> engine::Result<Response> {
+    let auth = CallerKey::from_bytes(&mut [6u8; 32])
+        .authorize(
+            "app",
+            &node.public_key(),
+            record,
+            "call",
+            &Payload::Http(Some(request)),
+            now(),
+        )
+        .unwrap();
+    node.http(record, "call", &auth, Some(request), transport)
+        .result
+}
+
+#[test]
+fn a_holder_without_the_caller_key_learns_nothing_of_the_owner() {
+    let clock = TestClock::at(NOW);
+    let policy = request_policy(
+        vec![secret("token")],
+        vec![header("Authorization", "Bearer {{token}}")],
+    );
+    let s = setup(&clock, policy.clone(), &[("token", TOKEN)]);
+    let mut transport = FakeTransport::default();
+    let refused = call_as_stranger(&s.node, &s.record, &get("/"), &mut transport);
+    assert!(
+        matches!(refused, Err(Error::CallerInvalid { .. })),
+        "{refused:?}"
+    );
+
+    // The same answer whatever the owner's state: an owner the node does not know, a record
+    // a newer generation replaced, a grant revoked, a grant expired.
+    let mut unknown_owner = s.record.clone();
+    unknown_owner.owner = "user-2".into();
+    assert_eq!(
+        call_as_stranger(&s.node, &unknown_owner, &get("/"), &mut transport),
+        refused
+    );
+    let newer = s
+        .record
+        .rewrap(
+            &user_key(),
+            s.device.sign_policy(with_caller(policy.clone())).unwrap(),
+        )
+        .unwrap();
+    s.node.pin(&s.device.pin(&newer).unwrap()).unwrap();
+    assert_eq!(
+        call_as_stranger(&s.node, &s.record, &get("/"), &mut transport),
+        refused
+    );
+    assert_eq!(
+        forward(&s.node, &s.record, &get("/"), &mut transport).map(|_| ()),
+        Err(Error::RecordStale { have: 1, need: 2 })
+    );
+    clock.set(NOW + DAY);
+    assert_eq!(
+        call_as_stranger(&s.node, &newer, &get("/"), &mut transport),
+        refused
+    );
+    assert_eq!(
+        forward(&s.node, &newer, &get("/"), &mut transport).map(|_| ()),
+        Err(Error::GrantExpired)
+    );
+    clock.set(NOW);
+    let s = setup(&clock, policy.clone(), &[("token", TOKEN)]);
+    let revocation = s
+        .device
+        .revoke(OWNER, &s.node.public_key(), issued())
+        .unwrap();
+    s.node.revoke(&revocation).unwrap();
+    assert_eq!(
+        call_as_stranger(&s.node, &s.record, &get("/"), &mut transport),
+        refused
+    );
+
+    // A policy that lists the stranger's own key passes the caller check and fails on its
+    // signature, whether or not the node knows a device of the owner.
+    let s = setup(&clock, policy, &[("token", TOKEN)]);
+    let mut forged = s.record.clone();
+    forged.policy.policy.callers[0].key = CallerKey::from_bytes(&mut [6u8; 32]).public();
+    assert_eq!(
+        call_as_stranger(&s.node, &forged, &get("/"), &mut transport),
+        Err(Error::PolicySignature)
+    );
+    forged.owner = "user-2".into();
+    assert_eq!(
+        call_as_stranger(&s.node, &forged, &get("/"), &mut transport),
+        Err(Error::PolicySignature)
+    );
+    assert!(transport.sent.is_empty());
+}
+
 #[test]
 fn a_capture_into_a_public_field_is_refused() {
     let mut step = Step {

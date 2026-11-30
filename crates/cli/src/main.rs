@@ -642,10 +642,45 @@ fn read_policy_file(path: &Path) -> Res<PolicyFile> {
         .as_object()
         .is_some_and(|o| o.contains_key("policy") && o.contains_key("signature"));
     if signed {
-        files::from_json_value(path, value).map(PolicyFile::Signed)
+        files::from_json_value_refined(path, value, inside_step).map(PolicyFile::Signed)
     } else {
-        files::from_json_value(path, value).map(PolicyFile::Unsigned)
+        files::from_json_value_refined(path, value, inside_step).map(PolicyFile::Unsigned)
     }
+}
+
+/// The error of the step at `at`, read again as its kind: serde stops at a step (an
+/// internally tagged enum), so `operations[0].steps[0]: missing field `port`` becomes
+/// `operations[0].steps[0].destinations[0]: missing field `port``. Loops and branches are
+/// followed down to the step inside them.
+fn inside_step(document: &Value, at: &str) -> Option<(String, String)> {
+    use engine::policy::{Await, Branch, Compute, Open, Receive, Repeat, Return, RunModule, Send};
+    fn check<T: serde::de::DeserializeOwned>(step: &Value) -> Option<(String, String)> {
+        serde_path_to_error::deserialize::<_, T>(step)
+            .err()
+            .map(|e| (e.path().to_string(), e.into_inner().to_string()))
+    }
+    let mut step = files::at_path(document, at)?.as_object()?.clone();
+    let kind = step.remove("do")?;
+    let step = Value::Object(step);
+    let (inner, message) = match kind.as_str()? {
+        "open" => check::<Open>(&step),
+        "send" => check::<Send>(&step),
+        "receive" => check::<Receive>(&step),
+        "compute" => check::<Compute>(&step),
+        "run" => check::<RunModule>(&step),
+        "return" => check::<Return>(&step),
+        "repeat" => check::<Repeat>(&step),
+        "if" => check::<Branch>(&step),
+        "await" => check::<Await>(&step),
+        _ => None,
+    }?;
+    let (inner, message) = inside_step(&step, &inner).unwrap_or((inner, message));
+    let at = if inner == "." {
+        at.to_string()
+    } else {
+        format!("{at}.{inner}")
+    };
+    Some((at, message))
 }
 
 /// An unsigned policy, validated; a signed one is refused with what to do instead.
