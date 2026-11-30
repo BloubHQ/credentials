@@ -7,6 +7,10 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- A PostgreSQL server that asks for MD5 or a cleartext password, and a MySQL server that
+  switches to `mysql_native_password`, `sha256_password`, `mysql_clear_password` or MariaDB's
+  `client_ed25519`, is refused with the cause and what to change on the server; docs/policy.md
+  lists the servers the node cannot sign in to (#81).
 - Minimum Rust 1.89 (was 1.88), for `dimpl` 0.9 (was 0.8), the DTLS stack: it moves to
   `rand` 0.10, so `getrandom` 0.3 and `rand_core` 0.9 (and `rand_chacha`, `ppv-lite86`,
   `r-efi`, `wasip2`, `wit-bindgen`) leave the dependency tree; the enclave tree keeps one

@@ -518,6 +518,14 @@ fn an_auth_switch_to_a_weaker_plugin_is_refused() {
             matches!(result, Err(engine::Error::ServerUntrusted { .. })),
             "{result:?}"
         );
+        let text = result
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        if matches!(misbehave, Misbehave::SwitchNative) {
+            assert!(text.contains("ALTER USER"), "{text}");
+        }
         assert!(
             fake.peer.cleartext.is_none(),
             "{misbehave:?}: nothing after the switch"
