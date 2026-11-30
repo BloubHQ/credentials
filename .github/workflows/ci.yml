@@ -368,14 +368,18 @@ jobs:
           while read -r target; do
             cp "target/x86_64-unknown-linux-gnu/release/$target" "$RUNNER_TEMP/fuzz/"
           done <"$RUNNER_TEMP/fuzz/targets"
-          # A tar keeps the executable bits, which the artifact zip does not.
-          tar -C "$RUNNER_TEMP/fuzz" -cf "$RUNNER_TEMP/fuzz-targets.tar" .
+          # A tar keeps the executable bits, which the artifact zip does not; zstd, since the
+          # binaries (with their debug info, for the stack traces of a crash) are about 2.5 GB.
+          tar -C "$RUNNER_TEMP/fuzz" -I 'zstd -T0 -3' -cf "$RUNNER_TEMP/fuzz-targets.tar.zst" .
           wc -l <"$RUNNER_TEMP/fuzz/targets"
-          ls -l "$RUNNER_TEMP/fuzz-targets.tar"
+          du -sb "$RUNNER_TEMP/fuzz"
+          ls -l "$RUNNER_TEMP/fuzz-targets.tar.zst"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-targets
-          path: ${{ runner.temp }}/fuzz-targets.tar
+          path: ${{ runner.temp }}/fuzz-targets.tar.zst
+          # Compressed already.
+          compression-level: 0
           retention-days: 1
           if-no-files-found: error
 
@@ -409,7 +413,7 @@ jobs:
         run: |
           bin="$RUNNER_TEMP/fuzz"
           mkdir "$bin"
-          tar -C "$bin" -xf "$RUNNER_TEMP/fuzz-targets.tar"
+          tar -C "$bin" -I zstd -xf "$RUNNER_TEMP/fuzz-targets.tar.zst"
           # Real attestation documents seed the parser target.
           mkdir -p corpus/attestation
           cp ../attest/tests/fixtures/*.cbor corpus/attestation/
