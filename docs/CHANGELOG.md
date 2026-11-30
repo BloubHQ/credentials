@@ -7,6 +7,10 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- A PostgreSQL server that asks for MD5 or a cleartext password, and a MySQL server that
+  switches to `mysql_native_password`, `sha256_password`, `mysql_clear_password` or MariaDB's
+  `client_ed25519`, is refused with the cause and what to change on the server; docs/policy.md
+  lists the servers the node cannot sign in to (#81).
 - Error replies of the node server carry a stable `code` (`Error::code`, one per variant),
   the answering node's log key (`node`) and a request id (`request`: 64 random bits in hex,
   also in the server's log line, so a reply says nothing of the node's start time or traffic); a transport failure adds `{"kind", "sent"}` (#72). Transport errors read as text
