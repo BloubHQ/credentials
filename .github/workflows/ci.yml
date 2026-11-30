@@ -479,11 +479,12 @@ jobs:
         shell: bash
         run: |
           . build/remap.sh "$PWD"
-          echo "RUSTFLAGS=$RUSTFLAGS"
+          printf 'CARGO_ENCODED_RUSTFLAGS=%s
+' "${CARGO_ENCODED_RUSTFLAGS//$''/ }"
           cargo build --release --locked -p cli
           binary=target/release/credentials.exe
           found=0
-          for path in $REMAP_PATHS; do
+          for path in "${REMAP_PATHS[@]}"; do
             for form in "$path" "$(cygpath -w "$path")"; do
               count=$(grep -a -c -F -- "$form" "$binary" || true)
               echo "$form: $count"

@@ -50,10 +50,17 @@ normalize() {
 }
 
 # Fails when a file under $work/client carries a path of the build machine: the checkout,
-# CARGO_HOME, RUSTUP_HOME (build/remap.sh) or the work directory.
+# CARGO_HOME, RUSTUP_HOME (build/remap.sh), the work directory, or the C toolchain the
+# libraries were compiled against (the Android NDK, the Xcode SDKs), which differs between
+# machines.
 no_build_paths() {
   local path found=0
-  for path in $REMAP_PATHS "$(remap_native "$work")"; do
+  local paths=("${REMAP_PATHS[@]}" "$(remap_native "$work")")
+  if [ -n "${ANDROID_NDK_HOME:-}" ]; then paths+=("$(remap_native "$ANDROID_NDK_HOME")"); fi
+  if [ "$platform" = ios ]; then
+    paths+=("$(xcrun --sdk iphoneos --show-sdk-path)" "$(xcrun --sdk iphonesimulator --show-sdk-path)")
+  fi
+  for path in "${paths[@]}"; do
     if grep -r -a -l -F -- "$path" "$work/client" >&2; then
       echo "the files above carry $path" >&2
       found=1
