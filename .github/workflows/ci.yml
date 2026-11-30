@@ -361,13 +361,15 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$NIGHTLY" --profile minimal
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-fuzz@0.13.2
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: crates/fuzz -> target
           key: fuzz-${{ env.NIGHTLY }}
+      # Built from its crates.io source (checked against the index checksums, with its own
+      # lockfile): the install-action manifest has no cargo-fuzz entry, and its fallback takes
+      # a prebuilt binary with no checksum of ours. The cache keeps ~/.cargo/bin, so this
+      # builds once per cache key.
+      - run: cargo install --locked cargo-fuzz@0.13.2
       - name: Run each fuzz target for FUZZ_SECONDS
         working-directory: crates/fuzz
         run: |
@@ -417,17 +419,12 @@ jobs:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.0
       # Every lockfile: the workspace, the JavaScript engine module (built into js.wasm, which
       # the enclave runs) and the fuzz targets. A warning (unmaintained, unsound, yanked) fails
-      # too. Taken, with their reasons:
-      # - RUSTSEC-2021-0127, serde_cbor unmaintained: see .github/deny.toml.
-      # - RUSTSEC-2026-0374, basic-toml unmaintained: askama (its `config` feature, on by
-      #   default) in uniffi_bindgen, which only generates the Kotlin and Swift sources of the
-      #   client packages (the `bindgen` feature); it reads askama's own template settings at
-      #   compile time and ships in nothing. uniffi 0.33 still takes askama 0.16.
-      # - RUSTSEC-2024-0436, paste unmaintained (JavaScript engine module): a proc-macro of
-      #   boa_engine and boa_string, run at compile time; nothing of it is in js.wasm.
-      - run: cargo audit --deny warnings --ignore RUSTSEC-2021-0127 --ignore RUSTSEC-2026-0374
-      - run: cargo audit --deny warnings --file crates/sandbox/js/Cargo.lock --ignore RUSTSEC-2024-0436
+      # too. The advisories taken, with their reasons, are in .cargo/audit.toml.
+      - run: cargo audit --deny warnings
+      - run: cargo audit --deny warnings --file crates/sandbox/js/Cargo.lock
       - run: cargo audit --deny warnings --file crates/fuzz/Cargo.lock
+      # Licences, bans and sources of what ships: the workspace and the JavaScript engine
+      # module. The fuzz targets ship in nothing, so only their advisories are checked.
       - run: cargo deny --config .github/deny.toml check
       - run: cargo deny --manifest-path crates/sandbox/js/Cargo.toml --config .github/deny.toml check
 
