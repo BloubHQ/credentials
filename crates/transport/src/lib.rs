@@ -185,6 +185,28 @@ fn fault(kind: TransportKind, sent: bool) -> Error {
     Error::transport(kind, sent)
 }
 
+/// The kind of a failed TLS handshake: the certificate's fault when rustls names it, else
+/// [`TransportKind::Tls`].
+fn handshake_kind(error: &io::Error) -> TransportKind {
+    use rustls::CertificateError as Cert;
+    let cause = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+    match cause {
+        Some(rustls::Error::InvalidCertificate(cert)) => match cert {
+            Cert::NotValidForName | Cert::NotValidForNameContext { .. } => {
+                TransportKind::CertificateName
+            }
+            Cert::Expired
+            | Cert::ExpiredContext { .. }
+            | Cert::NotValidYet
+            | Cert::NotValidYetContext { .. } => TransportKind::CertificateExpired,
+            _ => TransportKind::CertificateUntrusted,
+        },
+        _ => TransportKind::Tls,
+    }
+}
+
 /// The kind of an I/O error once bytes may have been written.
 fn io_kind(error: &io::Error) -> TransportKind {
     match error.kind() {
@@ -422,7 +444,7 @@ impl TlsTransport {
                 TransportKind::Io | TransportKind::Closed if !tls.is_handshaking() => {
                     fault(TransportKind::Io, false)
                 }
-                _ => fault(TransportKind::Tls, false),
+                _ => fault(handshake_kind(&e), false),
             })?;
         }
         Ok(StreamOwned::new(tls, tcp))

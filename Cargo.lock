@@ -2032,6 +2032,7 @@ name = "server"
 version = "0.1.0"
 dependencies = [
  "engine",
+ "getrandom 0.4.3",
  "rustix",
  "serde",
  "serde_json",
