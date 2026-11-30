@@ -12,8 +12,8 @@ cargo run -p transport --example <name>
 ```
 
 Secrets come from environment variables and are never printed. An example that needs the
-network prints its policy and what it would do, and sends nothing, until its variables are
-set.
+network and a secret prints its usage line and exits 2, sending nothing, until its variables
+are set. `jwt_derive` and `node_restore` need neither: they run offline as they are.
 
 | Example | What it shows | Environment | Network |
 | --- | --- | --- | --- |

@@ -177,7 +177,11 @@ credentials call derive --caller-key caller.key --caller app --node identity.jso
 
 The exit status is 0 when the node ran the call, 3 when it refused it, 4 when it rate
 limited it and 5 when the node could not be reached (see [Exit codes](#exit-codes)). An HTTP
-operation:
+operation needs a record of its own, sealed with a policy that has it. Here `github.json` is
+a record sealed as in step 3, with a token field and a signed policy whose operation `github`
+allows `GET https://api.github.com/user` (the policy of
+[`github_user`](../transport/examples/github_user.rs)); pin it and grant it as in steps 4
+and 5:
 
 ```sh
 credentials call http --caller-key caller.key --caller app --node identity.json \
@@ -289,6 +293,7 @@ for `env:VAR` is set with `$env:HMAC_KEY = "..."`.
 | `call http\|derive --caller-key F --caller N --node ID --record R --operation OP ... [--out\|--send]` | A signed call (`POST /call`). |
 | `serve --key F --log L [--listen A] [--anchor H] [--threads N] [--max-connections N] [--max-body BYTES]` | The node server. |
 | `host --enclave-cid CID --log-dir D [--listen A] [--allow HOST:PORT...] [--http-port P] [--egress-port P] [--log-port P] [--max-connections N]` | The parent-instance side of a node in a Nitro Enclave (Linux only). |
+| `hand-over --from-cid CID --to-cid CID --statement S --bundle B` | Hands the state of a running enclave over to an enclave of a newer release (Linux parent instance only). Both enclaves check the signed successor statement (`successor.json` and its Sigstore bundle `successor.sigstore.json`) and each other's attestation; this command only carries the messages. |
 | `node identity --key F \| --url U [--out ID]` | The node identity JSON. |
 | `verify LOG NODE_KEY [--head H] [--owner O] [--user-key F] [--json]` | Checks a node log offline (own exit codes 0, 1, 2). |
 
@@ -318,6 +323,12 @@ for `env:VAR` is set with `$env:HMAC_KEY = "..."`.
 | `POST /device/add` | `Endorsement` | same |
 | `POST /device/retire` | `Retirement` | same |
 | `POST /call` | `SignedCall` | `{"ok": <output>, "record": <Record or null>}` or `{"error": "...", "record": ...}` |
+| `POST /stream` | `SignedCall` | The framed messages of a WebSocket, a streamed response or an SSH shell, then an end frame with the `/call` reply; a call refused before anything streams answers as `/call` |
+| `POST /answer` | `SealedAnswer` | `{"ok": true}` or `{"error": "..."}` |
+| `POST /approve` | `Approval` | same |
+| `POST /limits` | `SpendingLimits` | same |
+| `POST /delegate` | `DelegationRequest` | same |
+| `POST /delegation/change` | `DelegationChange` | same |
 
 The output of a call is `{"kind": "http", "response": <Response>}`,
 `{"kind": "stream", "reads": [<base64url>...], "error": <string or null>}` or
