@@ -2125,6 +2125,10 @@ mod tests {
                 "slice out of range",
             ),
             (
+                r#"{{ slice("abc", "4294967296", "2") }}"#,
+                "slice out of range",
+            ),
+            (
                 r#"{{ between("abc", "x", "") }}"#,
                 "between delimiter not found",
             ),
