@@ -26,7 +26,7 @@ pub mod logfile;
 pub mod stream;
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -187,6 +187,9 @@ struct Shared<S: Sink, T> {
     streams: Pool<T>,
     open: Arc<AtomicUsize>,
     options: Options,
+    /// Request ids: when the server started (Unix ms, hex), then a counter.
+    started_ms: u64,
+    requests: AtomicU64,
 }
 
 impl<S, T> Server<S, T>
@@ -218,6 +221,8 @@ where
                 streams,
                 open: Arc::new(AtomicUsize::new(0)),
                 options,
+                started_ms: engine::node::now_ms(),
+                requests: AtomicU64::new(0),
             }),
         }
     }
@@ -249,7 +254,7 @@ where
             };
             let Some(slot) = Slot::take(&self.shared.open, max_connections) else {
                 eprintln!("refused a connection: {max_connections} connections already open");
-                let body = json!({"error": "too many connections; try again later"});
+                let body = json!({"error": "too many connections; try again later", "code": "unavailable"});
                 http::respond(&mut stream, 503, body.to_string().as_bytes());
                 continue;
             };
@@ -381,13 +386,13 @@ impl<S: Sink, T: Transport> Shared<S, T> {
         if self.node.is_state_lost() {
             return Some((
                 503,
-                json!({"error": "the node's state was lost to a panic; the node takes no act until it restarts from its log", "record": null}),
+                json!({"error": "the node's state was lost to a panic; the node takes no act until it restarts from its log", "code": "state_lost", "record": null}),
             ));
         }
         if self.head_lock.is_poisoned() {
             return Some((
                 503,
-                json!({"error": "a checkpoint hook panicked; the node takes no act until it restarts", "record": null}),
+                json!({"error": "a checkpoint hook panicked; the node takes no act until it restarts", "code": "unavailable", "record": null}),
             ));
         }
         if !self.node.is_halted() {
@@ -402,7 +407,7 @@ impl<S: Sink, T: Transport> Shared<S, T> {
         }
         Some((
             503,
-            json!({"error": "log halted after an unconfirmed entry; the node takes no act until its log is reconciled", "record": null}),
+            json!({"error": "log halted after an unconfirmed entry; the node takes no act until its log is reconciled", "code": "log_halted", "record": null}),
         ))
     }
 
@@ -423,7 +428,7 @@ impl<S: Sink, T: Transport> Shared<S, T> {
         self.write_head_if(Some(before));
         match result {
             Ok(()) => (200, json!({ "ok": true })),
-            Err(e) => error_reply(status_of(&e), e.to_string()),
+            Err(e) => (status_of(&e), error_json(&e)),
         }
     }
 
@@ -454,16 +459,18 @@ impl<S: Sink, T: Transport> Shared<S, T> {
         };
         match &outcome.result {
             Ok(output) => (200, json!({ "ok": output_json(output), "record": record })),
-            Err(e) => (
-                status_of(e),
-                json!({ "error": e.to_string(), "record": record }),
-            ),
+            Err(e) => (status_of(e), with(error_json(e), "record", record)),
         }
     }
 
     /// A streaming call on `conn`: `None` when it streamed (the end frame is written), else
     /// the JSON reply of a call refused before anything was handed back.
-    fn stream_call<C: Connection>(&self, conn: &mut C, body: &[u8]) -> Option<Reply> {
+    fn stream_call<C: Connection>(
+        &self,
+        conn: &mut C,
+        body: &[u8],
+        request: &str,
+    ) -> Option<Reply> {
         let call: SignedCall = match parse(body) {
             Ok(call) => call,
             Err(reply) => return Some(reply),
@@ -488,13 +495,17 @@ impl<S: Sink, T: Transport> Shared<S, T> {
         };
         let (status, end) = match &outcome.result {
             Ok(output) => (200, json!({ "ok": output_json(output), "record": record })),
-            Err(e) => (
-                status_of(e),
-                json!({ "error": e.to_string(), "status": status_of(e), "record": record }),
-            ),
+            Err(e) => {
+                let body = with(error_json(e), "status", json!(status_of(e)));
+                (status_of(e), with(body, "record", record))
+            }
         };
         if !relay.started {
             return Some((status, end));
+        }
+        let mut end = end;
+        if status >= 400 {
+            self.stamp(&mut end, status, request);
         }
         let data = serde_json::to_vec(&end).unwrap_or_else(|_| b"{}".to_vec());
         relay.finish(&data);
@@ -560,10 +571,31 @@ impl<S: Sink, T: Transport> Shared<S, T> {
         }
     }
 
+    /// Adds to an error reply what a program and on-call need: a stable `code` (one by the
+    /// status when the reply has none), the key of the node that answered (compare it with
+    /// `GET /identity` to tell that the node changed) and an id of the request, which the
+    /// server's log line carries too.
+    fn stamp(&self, body: &mut Value, status: u16, request: &str) {
+        let Some(object) = body.as_object_mut() else {
+            return;
+        };
+        object
+            .entry("code")
+            .or_insert_with(|| json!(status_code(status)));
+        object.insert("node".into(), json!(self.node.public_key().to_b64()));
+        object.insert("request".into(), json!(request));
+    }
+
     fn handle<C: Connection>(&self, mut stream: C) {
-        let (status, body, label) = match http::read_request(&mut stream, self.options.max_body) {
+        let request_id = format!(
+            "{:x}-{:x}",
+            self.started_ms,
+            self.requests.fetch_add(1, Ordering::Relaxed)
+        );
+        let (status, mut body, label) = match http::read_request(&mut stream, self.options.max_body)
+        {
             Ok(request) if request.method == "POST" && request.path == "/stream" => {
-                match self.stream_call(&mut stream, &request.body) {
+                match self.stream_call(&mut stream, &request.body, &request_id) {
                     Some((status, body)) => (status, body, "POST /stream".to_string()),
                     None => {
                         eprintln!("POST /stream -> 200 (streamed)");
@@ -582,7 +614,13 @@ impl<S: Sink, T: Transport> Shared<S, T> {
             ),
             Err(ReadError::Gone) => return,
         };
-        eprintln!("{label} -> {status}");
+        if status >= 400 {
+            self.stamp(&mut body, status, &request_id);
+            let code = body.get("code").and_then(Value::as_str).unwrap_or("");
+            eprintln!("{label} -> {status} {code} (request {request_id})");
+        } else {
+            eprintln!("{label} -> {status}");
+        }
         let data = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
         http::respond(&mut stream, status, &data);
     }
@@ -605,9 +643,48 @@ fn status_of(error: &Error) -> u16 {
     }
 }
 
-/// A reply with this status and an `error` message.
+/// A reply with this status and an `error` message; the server adds its `code` by the status.
 pub fn error_reply(status: u16, message: String) -> Reply {
     (status, json!({ "error": message }))
+}
+
+/// An engine error as JSON: its message, its stable code, and for a transport failure what
+/// failed and whether the request may have been sent.
+pub fn error_json(error: &Error) -> Value {
+    let body = json!({ "error": error.to_string(), "code": error.code() });
+    match error {
+        Error::Transport(fault) => with(
+            body,
+            "transport",
+            json!({ "kind": fault.kind.code(), "sent": fault.sent }),
+        ),
+        _ => body,
+    }
+}
+
+/// `body` (an object) with `key` set to `value`.
+fn with(mut body: Value, key: &str, value: Value) -> Value {
+    if let Some(object) = body.as_object_mut() {
+        object.insert(key.into(), value);
+    }
+    body
+}
+
+/// The code of an error reply that names none, by its status.
+fn status_code(status: u16) -> &'static str {
+    match status {
+        400 => "bad_request",
+        403 => "refused",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        408 => "request_timeout",
+        411 => "length_required",
+        413 | 431 => "request_too_large",
+        429 => "rate_limited",
+        502 => "transport",
+        503 => "unavailable",
+        _ => "internal",
+    }
 }
 
 fn parse<V: DeserializeOwned>(body: &[u8]) -> Result<V, Reply> {
