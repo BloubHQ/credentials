@@ -2,7 +2,9 @@
 
 Fuzz targets for the `engine` crate, run with [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)
 (libFuzzer). This directory is its own Cargo workspace, not a member of the main one, because
-it needs a nightly compiler.
+it needs a nightly compiler. Its `Cargo.lock` keeps the versions of the workspace's
+`Cargo.lock`, so the targets fuzz what ships: CI runs `build/fuzz-lock.sh check`, and
+`build/fuzz-lock.sh sync` moves the fuzz lockfile after the workspace one changes.
 
 | Target | Input | Checks |
 | --- | --- | --- |
