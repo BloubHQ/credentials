@@ -9,7 +9,9 @@ before 1.0, minor versions may break formats and APIs.
 
 - An owner has at most 8 devices on a node (`node::MAX_DEVICES`); a policy that verifies
   under none is padded to 8 checks, so a forged policy costs the same whatever the node
-  knows of the owner (#140). A call naming a delegation the node never held, or one revoked,
+  knows of the owner (#140). The cap applies to new endorsements: an owner with more than 8
+  devices before it keeps them on restore, and the time of a forged policy for that owner
+  grows with its device count. A call naming a delegation the node never held, or one revoked,
   is answered as a wrong signature (`caller_invalid`) unless the delegate signed it: only the
   delegate learns `delegation_unknown`, from a tombstone kept until the delegation would have
   ended. A delegated call is checked against the delegate's signature before anything of the

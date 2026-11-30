@@ -86,6 +86,10 @@ pub const MAX_NONCES: usize = 1_000_000;
 pub const MAX_OWNERS: usize = 1_000_000;
 /// Most devices an owner may have on a node: an endorsement past it is refused. A policy that
 /// verifies under none of them costs that many checks ([`crate::policy::SignedPolicy`]).
+///
+/// The cap applies to new endorsements only. Restoring replays logged endorsements as they
+/// were, so an owner endorsed past it before the cap keeps every device, and a forged policy
+/// for that owner costs one check per device rather than eight.
 pub const MAX_DEVICES: usize = 8;
 /// Calls one caller may make on one owner within the replay window (five minutes), whatever
 /// its policy limit: a caller cannot fill the replay cache all owners share.

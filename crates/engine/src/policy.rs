@@ -3661,6 +3661,8 @@ impl SignedPolicy {
             // (#140).
             for _ in devices.len()..crate::node::MAX_DEVICES {
                 let _ = DECOY_DEVICE.verify(&message, &self.signature);
+                #[cfg(test)]
+                DECOYS.with(|n| n.set(n.get().saturating_add(1)));
             }
             return Err(Error::PolicySignature);
         }
@@ -3683,6 +3685,12 @@ impl DeviceKey {
             policy,
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Decoy checks made on this thread, so a test can pin the padding without timing it.
+    pub(crate) static DECOYS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

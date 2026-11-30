@@ -677,3 +677,43 @@ fn payments_approvals_and_sessions_widen_when_loosened() {
     assert!(summary.contains("EUR"), "{summary}");
     assert!(summary.contains("approval"), "{summary}");
 }
+
+#[test]
+fn a_forged_policy_is_padded_to_the_device_cap() {
+    let json = r#"{
+      "fields": [{"name": "token", "secret": true}],
+      "callers": [],
+      "operations": [{
+        "name": "op",
+        "steps": [
+          {"do": "open", "connection": "https", "destinations": [{"host": "api.example.com", "port": 443}]},
+          {"do": "send", "request": {"from": "caller", "methods": ["GET"], "paths": ["/v1/**"]},
+           "inject": [{"target": {"kind": "header", "name": "Authorization"}, "template": "Bearer {{token}}"}]},
+          {"do": "return", "response": {"headers": ["ETag"]}}
+        ]
+      }]
+    }"#;
+    let mut policy: Policy = serde_json::from_str(json).unwrap();
+    policy.callers = vec![caller()];
+    let signer = DeviceKey::generate();
+    let signed = signer.sign_policy(policy).unwrap();
+    let others: Vec<DevicePublicKey> = (0..10).map(|_| DeviceKey::generate().public()).collect();
+    let decoys = |devices: &[DevicePublicKey]| {
+        DECOYS.with(|n| n.set(0));
+        let result = signed.verify_any(devices).map(|_| ());
+        (result, DECOYS.with(|n| n.get()))
+    };
+    // A policy that verifies under none of the owner's devices costs MAX_DEVICES checks in all,
+    // however many of them the node knows: decoys make up the difference.
+    for known in 0..=crate::node::MAX_DEVICES {
+        let (result, made) = decoys(&others[..known]);
+        assert!(matches!(result, Err(Error::PolicySignature)));
+        assert_eq!(made, crate::node::MAX_DEVICES - known, "{known} devices");
+    }
+    // Past the cap (an owner endorsed before it), nothing is added.
+    assert_eq!(decoys(&others).1, 0);
+    // A policy that verifies is not padded.
+    let mut with_signer = others[..3].to_vec();
+    with_signer.push(signer.public());
+    assert_eq!(decoys(&with_signer), (Ok(()), 0));
+}
