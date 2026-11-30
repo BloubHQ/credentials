@@ -122,12 +122,20 @@ fn serve(suites: &str, dir: &Path, port: u16) -> Server {
         .stderr(Stdio::piped())
         .spawn()
         .expect("wolfSSL example server");
+    let mut server = Server { child };
     let until = Instant::now() + Duration::from_secs(10);
     while !ready.exists() {
-        assert!(Instant::now() < until, "the server did not get ready");
+        let exited = server.child.try_wait().ok().flatten();
+        if exited.is_some() || Instant::now() >= until {
+            panic!(
+                "the server did not get ready ({exited:?}):
+{}",
+                output(&mut server)
+            );
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Server { child }
+    server
 }
 
 fn connect(port: u16, roots: &Arc<RootCertStore>, host: &str) -> Result<DtlsStream, DtlsError> {
