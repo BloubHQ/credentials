@@ -7,6 +7,10 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- Client packages: Android adds `armeabi-v7a`, and every `libclient.so` is linked with
+  16 KiB page alignment (`-z max-page-size=16384`), which `build/client.sh` checks on each
+  LOAD segment, for Google Play's requirement on apps for Android 15; the iOS XCFramework's
+  simulator library holds `x86_64` besides `arm64`, for Intel Macs (#85).
 - Minimum Rust 1.89 (was 1.88), for `dimpl` 0.9 (was 0.8), the DTLS stack: it moves to
   `rand` 0.10, so `getrandom` 0.3 and `rand_core` 0.9 (and `rand_chacha`, `ppv-lite86`,
   `r-efi`, `wasip2`, `wit-bindgen`) leave the dependency tree; the enclave tree keeps one

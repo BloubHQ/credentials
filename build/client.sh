@@ -102,18 +102,36 @@ case "$platform" in
     host=$(uname -s | tr '[:upper:]' '[:lower:]')-x86_64
     bin="$ndk/toolchains/llvm/prebuilt/$host/bin"
     mkdir -p "$work/client/jniLibs" "$work/client/kotlin"
-    for pair in aarch64-linux-android:arm64-v8a x86_64-linux-android:x86_64; do
-      triple=${pair%%:*}
-      abi=${pair##*:}
+    # Segments aligned to 16 KiB, which Google Play requires of apps for Android 15 and later
+    # (devices with 16 KiB pages); NDK r28 and later link so by default, the flag keeps it so
+    # whatever the NDK. It goes into CARGO_ENCODED_RUSTFLAGS, which build/remap.sh set and
+    # which takes precedence over any other RUSTFLAGS.
+    rustflags=$CARGO_ENCODED_RUSTFLAGS
+    # Rust triple, Android ABI, clang triple (the NDK names 32-bit ARM armv7a).
+    for spec in aarch64-linux-android:arm64-v8a:aarch64-linux-android \
+      armv7-linux-androideabi:armeabi-v7a:armv7a-linux-androideabi \
+      x86_64-linux-android:x86_64:x86_64-linux-android; do
+      IFS=: read -r triple abi clang <<<"$spec"
       upper=$(echo "$triple" | tr '[:lower:]-' '[:upper:]_')
       lower=${triple//-/_}
-      export "CARGO_TARGET_${upper}_LINKER=$bin/${triple}24-clang"
-      export "CC_${lower}=$bin/${triple}24-clang"
+      export "CARGO_TARGET_${upper}_LINKER=$bin/${clang}24-clang"
+      export "CC_${lower}=$bin/${clang}24-clang"
       export "AR_${lower}=$bin/llvm-ar"
-      build "$triple"
+      CARGO_ENCODED_RUSTFLAGS="$rustflags"$'\x1f''-Clink-arg=-Wl,-z,max-page-size=16384' build "$triple"
+      lib="$target_dir/$triple/release/libclient.so"
+      # Every LOAD segment aligned to at least 16 KiB, or the build fails.
+      aligns=$("$bin/llvm-readelf" -lW "$lib" | awk '$1 == "LOAD" { print $NF }')
+      echo "$abi: LOAD segment alignment $(echo $aligns)" >&2
+      for align in $aligns; do
+        if [ $((align)) -lt 16384 ]; then
+          echo "$abi: a LOAD segment aligned to $align, below 16 KiB" >&2
+          exit 1
+        fi
+      done
       mkdir -p "$work/client/jniLibs/$abi"
-      cp "$target_dir/$triple/release/libclient.so" "$work/client/jniLibs/$abi/"
+      cp "$lib" "$work/client/jniLibs/$abi/"
     done
+    CARGO_ENCODED_RUSTFLAGS=$rustflags
     # The bindings come from the library before it is stripped: UniFFI reads its metadata.
     bindings kotlin "$work/client/jniLibs/arm64-v8a/libclient.so" "$work/client/kotlin"
     "$bin/llvm-strip" --strip-unneeded "$work"/client/jniLibs/*/libclient.so
@@ -127,9 +145,15 @@ case "$platform" in
     # paths, or the static libraries carry it (measured on #123).
     CFLAGS="$CFLAGS -ffile-prefix-map=$(xcode-select -p)=/xcode"
     export CFLAGS
-    for triple in aarch64-apple-ios aarch64-apple-ios-sim; do
+    # The device, and the simulator on Apple silicon and on Intel Macs.
+    for triple in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
       build "$triple"
     done
+    # One simulator library with both architectures: an XCFramework takes one per platform.
+    mkdir -p "$work/simulator"
+    lipo -create "$target_dir/aarch64-apple-ios-sim/release/libclient.a" \
+      "$target_dir/x86_64-apple-ios/release/libclient.a" -output "$work/simulator/libclient.a"
+    lipo -info "$work/simulator/libclient.a" >&2
     bindings swift "$target_dir/aarch64-apple-ios/release/libclient.dylib" "$work/swift"
     mkdir -p "$work/headers" "$work/client/swift"
     cp "$work/swift/clientFFI.h" "$work/headers/"
@@ -140,7 +164,7 @@ case "$platform" in
       -target arm64-apple-ios15.0-simulator -I "$work/headers" "$work/client/swift/client.swift"
     xcodebuild -create-xcframework \
       -library "$target_dir/aarch64-apple-ios/release/libclient.a" -headers "$work/headers" \
-      -library "$target_dir/aarch64-apple-ios-sim/release/libclient.a" -headers "$work/headers" \
+      -library "$work/simulator/libclient.a" -headers "$work/headers" \
       -output "$work/client/client.xcframework" >&2
     cp crates/client/README.md LICENSE "$work/client/"
     pack_zip "$out/client-ios-$version.xcframework.zip"

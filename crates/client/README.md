@@ -178,9 +178,11 @@ which never holds a secret and may change.
 ```sh
 # Web (wasm-bindgen): then wasm-bindgen --target web --out-dir pkg target/wasm32-unknown-unknown/release/client.wasm
 cargo build -p client --release --target wasm32-unknown-unknown
-# Android: libclient.so for each ABI, with the NDK's clang as linker
+# Android: libclient.so for each ABI (arm64-v8a, armeabi-v7a, x86_64), with the NDK's clang
+# as linker and 16 KiB pages (-C link-arg=-Wl,-z,max-page-size=16384)
 cargo build -p client --release --target aarch64-linux-android
-# iOS: libclient.a for the device and the simulator, then xcodebuild -create-xcframework
+# iOS: libclient.a for the device and the simulator (arm64 and x86_64, joined with lipo), then
+# xcodebuild -create-xcframework
 cargo build -p client --release --target aarch64-apple-ios
 # Swift and Kotlin sources, from any built library (library mode of UniFFI)
 cargo run -p client --features bindgen --bin uniffibindgen -- \
@@ -190,9 +192,11 @@ cargo run -p client --features bindgen --bin uniffibindgen -- \
 The generated Swift and Kotlin sources are not kept in the repository (UniFFI's practice: they
 are generated from the built library, so they always match it). CI builds them on every
 change, with the web package, the Android libraries and an XCFramework; releases attach
-`client-wasm-<tag>.tgz`, `client-android-<tag>.zip` (`jniLibs/<abi>/libclient.so` and the
-Kotlin source, which needs JNA) and `client-ios-<tag>.xcframework.zip` (with the Swift
-source).
+`client-wasm-<tag>.tgz`, `client-android-<tag>.zip` (`jniLibs/<abi>/libclient.so` for
+`arm64-v8a`, `armeabi-v7a` and `x86_64`, each with its LOAD segments aligned to 16 KiB as
+Google Play requires for Android 15, which `build/client.sh` checks; and the Kotlin source,
+which needs JNA) and `client-ios-<tag>.xcframework.zip` (the device, and the simulator for
+Apple silicon and Intel Macs; with the Swift source).
 
 The C compiler for wasm32 (ring has C code) is any clang with the wasm32 target, such as the
 one of the Android NDK: set `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown`.
