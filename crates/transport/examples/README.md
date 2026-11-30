@@ -11,9 +11,10 @@ Run one with:
 cargo run -p transport --example <name>
 ```
 
-Secrets come from environment variables and are never printed. An example that needs the
-network prints its policy and what it would do, and sends nothing, until its variables are
-set.
+Secrets come from environment variables and are never printed. Until their variables are
+set, `aws_sigv4`, `imap_stream` and `oauth_refresh` print their policy and what they would
+do, send nothing and exit 0; `github_user` prints its usage line and exits 2. `jwt_derive` and
+`node_restore` need no network and no secret: they run offline as they are.
 
 | Example | What it shows | Environment | Network |
 | --- | --- | --- | --- |

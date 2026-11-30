@@ -1390,7 +1390,7 @@ yet; an `eip712` schema and hash are next.
 
 ### Loops and branches
 
-```json
+```text
 {"do": "repeat", "times": 2, "until": {"name": "status", "none_of": ["401"]}, "steps": [ ... ]}
 {"do": "if", "when": {"name": "status", "one_of": ["401"]}, "then": [ ... ], "else": [ ... ]}
 ```

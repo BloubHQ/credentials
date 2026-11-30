@@ -101,8 +101,12 @@ sequenceDiagram
 ```sh
 git clone https://github.com/BloubHQ/credentials && cd credentials
 cargo test --workspace
+cargo run -p transport --example jwt_derive      # offline: signs a JWT, no token needed
 GITHUB_TOKEN=ghp_... cargo run -p transport --example github_user
 ```
+
+`jwt_derive` and `node_restore` run offline; `github_user` needs a GitHub token. All the
+examples are listed in [`crates/transport/examples`](crates/transport/examples/README.md).
 
 In PowerShell, set the token first: `$env:GITHUB_TOKEN = "ghp_..."; cargo run -p transport
 --example github_user`. The CLI walkthrough has a
