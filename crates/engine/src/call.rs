@@ -165,6 +165,38 @@ pub enum Output {
 
 impl CallerKey {
     /// Signs a call of the caller named `caller` (its name in the policy) to `node`, now.
+    ///
+    /// The signed call is the body of `POST /call` on a node server. A node runs it once,
+    /// within five minutes of its time.
+    ///
+    /// ```
+    /// use engine::call::{Body, SignedCall};
+    /// use engine::fields::Fields;
+    /// use engine::keys::{CallerKey, DeviceKey, NodeKey, UserKey};
+    /// use engine::policy::{Caller, FieldSpec, Operation, Policy};
+    /// use engine::record::Record;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let app = CallerKey::generate();
+    /// let device = DeviceKey::generate();
+    /// let policy = Policy::new()
+    ///     .with_field(FieldSpec::secret("key"))
+    ///     .with_operation(Operation::derive("mac", "{{ hex(hmac_sha256(key, $input)) }}"))
+    ///     .with_caller(Caller::new("app", app.public(), ["mac"]));
+    /// let mut values = Fields::new();
+    /// values.insert("key", b"0123456789abcdef0123456789abcdef".to_vec())?;
+    /// let record =
+    ///     Record::seal(&UserKey::generate(), "mac", "alice", device.sign_policy(policy)?, &values)?;
+    ///
+    /// let node = NodeKey::generate().public();
+    /// let call = app.sign_call("app", &node, record, "mac", Body::derive(b"hello"))?;
+    ///
+    /// // JSON on the wire, and back.
+    /// let body = serde_json::to_vec(&call)?;
+    /// let _: SignedCall = serde_json::from_slice(&body)?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn sign_call(
         &self,
         caller: &str,

@@ -141,6 +141,28 @@ impl Record {
     }
 
     /// Encrypts the fields under their policy, as generation 1. Runs on the device.
+    ///
+    /// ```
+    /// use engine::fields::Fields;
+    /// use engine::keys::{DeviceKey, UserKey};
+    /// use engine::policy::{FieldSpec, Policy};
+    /// use engine::record::Record;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let device = DeviceKey::generate();
+    /// let user_key = UserKey::generate();
+    /// let policy = device.sign_policy(Policy::new().with_field(FieldSpec::secret("token")))?;
+    /// let mut values = Fields::new();
+    /// values.insert("token", b"not-a-real-token-0123456789".to_vec())?;
+    ///
+    /// let record = Record::seal(&user_key, "github", "alice", policy, &values)?;
+    ///
+    /// // The record is what applications hold and send: the value is not in it.
+    /// let json = serde_json::to_string(&record)?;
+    /// assert!(!json.contains("not-a-real-token"));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn seal(
         user_key: &UserKey,
         id: &str,

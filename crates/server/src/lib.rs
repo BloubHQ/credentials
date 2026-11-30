@@ -124,6 +124,40 @@ impl Default for Options {
 pub type ServerNode<S> = Node<S, SystemClock>;
 
 /// A node behind an HTTP server.
+///
+/// ```
+/// use std::io::{Read, Write};
+/// use std::net::{TcpListener, TcpStream};
+///
+/// use engine::keys::NodeKey;
+/// use engine::node::{Node, SystemClock};
+/// use server::logfile::FileSink;
+/// use server::{NoHooks, Options, Server};
+/// use transport::TlsTransport;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// // The log in a JSONL file, a node, and a TLS transport for each act that may run at once.
+/// let dir = std::env::temp_dir().join(format!("server-doc-{}", std::process::id()));
+/// std::fs::create_dir_all(&dir)?;
+/// let (sink, _entries) = FileSink::open(&dir.join("log.jsonl"))?;
+/// let node = Node::new(NodeKey::generate(), sink, SystemClock);
+/// let server = Server::new(node, TlsTransport::new, Options::default(), NoHooks);
+///
+/// let listener = TcpListener::bind("127.0.0.1:0")?;
+/// let address = listener.local_addr()?;
+/// std::thread::spawn(move || server.run(listener.incoming()));
+///
+/// // The node identity, which owners seal their grants to.
+/// let mut connection = TcpStream::connect(address)?;
+/// connection.write_all(b"GET /identity HTTP/1.1\r\nHost: node\r\nConnection: close\r\n\r\n")?;
+/// let mut reply = String::new();
+/// connection.read_to_string(&mut reply)?;
+/// assert!(reply.starts_with("HTTP/1.1 200"));
+/// assert!(reply.contains("seal_key"));
+/// # std::fs::remove_dir_all(&dir).ok();
+/// # Ok(())
+/// # }
+/// ```
 pub struct Server<S: Sink, T> {
     shared: Arc<Shared<S, T>>,
 }
