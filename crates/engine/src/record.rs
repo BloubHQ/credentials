@@ -144,14 +144,21 @@ impl Record {
     ///
     /// ```
     /// use engine::fields::Fields;
-    /// use engine::keys::{DeviceKey, UserKey};
-    /// use engine::policy::{FieldSpec, Policy};
+    /// use engine::keys::{CallerKey, DeviceKey, UserKey};
+    /// use engine::policy::{Caller, FieldSpec, Input, Operation, Policy, RawInput};
     /// use engine::record::Record;
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let device = DeviceKey::generate();
     /// let user_key = UserKey::generate();
-    /// let policy = device.sign_policy(Policy::new().with_field(FieldSpec::secret("token")))?;
+    /// let policy = Policy::new()
+    ///     .with_field(FieldSpec::secret("token"))
+    ///     .with_operation(
+    ///         Operation::derive("mac", "{{ hex(hmac_sha256(token, $input)) }}")
+    ///             .input(Input::Raw(RawInput { max_len: Some(256), pattern: None })),
+    ///     )
+    ///     .with_caller(Caller::new("app", CallerKey::generate().public(), ["mac"]));
+    /// let policy = device.sign_policy(policy)?;
     /// let mut values = Fields::new();
     /// values.insert("token", b"not-a-real-token-0123456789".to_vec())?;
     ///

@@ -173,7 +173,7 @@ impl CallerKey {
     /// use engine::call::{Body, SignedCall};
     /// use engine::fields::Fields;
     /// use engine::keys::{CallerKey, DeviceKey, NodeKey, UserKey};
-    /// use engine::policy::{Caller, FieldSpec, Operation, Policy};
+    /// use engine::policy::{Caller, FieldSpec, Input, Operation, Policy, RawInput};
     /// use engine::record::Record;
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -181,7 +181,10 @@ impl CallerKey {
     /// let device = DeviceKey::generate();
     /// let policy = Policy::new()
     ///     .with_field(FieldSpec::secret("key"))
-    ///     .with_operation(Operation::derive("mac", "{{ hex(hmac_sha256(key, $input)) }}"))
+    ///     .with_operation(
+    ///         Operation::derive("mac", "{{ hex(hmac_sha256(key, $input)) }}")
+    ///             .input(Input::Raw(RawInput { max_len: Some(256), pattern: None })),
+    ///     )
     ///     .with_caller(Caller::new("app", app.public(), ["mac"]));
     /// let mut values = Fields::new();
     /// values.insert("key", b"0123456789abcdef0123456789abcdef".to_vec())?;

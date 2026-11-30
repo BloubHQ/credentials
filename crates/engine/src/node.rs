@@ -518,7 +518,9 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     /// use engine::keys::{CallerKey, DeviceKey, NodeKey, UserKey};
     /// use engine::log::MemorySink;
     /// use engine::node::{Node, SystemClock};
-    /// use engine::policy::{Caller, Destination, FieldSpec, Operation, Policy};
+    /// use engine::policy::{
+    ///     Caller, Destination, FieldSpec, Input, Operation, Policy, RawInput,
+    /// };
     /// use engine::record::Record;
     ///
     /// struct NoNetwork;
@@ -540,7 +542,10 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     /// let device = DeviceKey::generate();
     /// let policy = Policy::new()
     ///     .with_field(FieldSpec::secret("key"))
-    ///     .with_operation(Operation::derive("mac", "{{ hex(hmac_sha256(key, $input)) }}"))
+    ///     .with_operation(
+    ///         Operation::derive("mac", "{{ hex(hmac_sha256(key, $input)) }}")
+    ///             .input(Input::Raw(RawInput { max_len: Some(256), pattern: None })),
+    ///     )
     ///     .with_caller(Caller::new("app", app.public(), ["mac"]));
     /// let mut values = Fields::new();
     /// values.insert("key", b"0123456789abcdef0123456789abcdef".to_vec())?;
