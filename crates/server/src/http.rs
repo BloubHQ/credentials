@@ -161,7 +161,8 @@ fn parse_head(head: &[u8]) -> Result<Head, ReadError> {
 }
 
 /// The bytes of request bodies a server holds at once, across all its connections (#70). A
-/// body is counted from before it is read until its request is answered.
+/// body is counted as its buffer grows with the bytes that arrive, until its request is
+/// answered: what is held is what was sent, not what a `Content-Length` announced.
 #[derive(Debug)]
 pub struct BodyBudget {
     held: AtomicUsize,
@@ -203,6 +204,21 @@ impl BodyBudget {
     }
 }
 
+impl Held<'_> {
+    /// Takes `bytes` more, if that many are left.
+    fn grow(&mut self, bytes: usize) -> bool {
+        match self.budget.take(bytes) {
+            Some(more) => {
+                // The two become one: `more` is not given back on its own.
+                self.bytes = self.bytes.saturating_add(more.bytes);
+                core::mem::forget(more);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         self.budget.held.fetch_sub(self.bytes, Ordering::AcqRel);
@@ -211,8 +227,9 @@ impl Drop for Held<'_> {
 
 /// Reads one request: the head (at most [`MAX_HEAD`] bytes), then a body of at most
 /// `max_body` bytes announced by `Content-Length`, all within [`REQUEST_DEADLINE`]. A body
-/// too large is refused before it is read, and so is one the budget has no room for (503):
-/// the bytes it holds stay taken until the [`Held`] is dropped.
+/// too large is refused before it is read. The budget is charged as the body's buffer grows,
+/// so a client holds only what it sent; a body the budget has no room for is read to its end
+/// and refused (503). What the body holds stays taken until the [`Held`] is dropped.
 pub fn read_request<'b, C: Connection>(
     stream: &mut C,
     max_body: usize,
@@ -249,30 +266,41 @@ pub fn read_request<'b, C: Connection>(
         ));
     }
     let mut body = buf.split_off(end.saturating_add(4).min(buf.len()));
-    // Room for the whole body is taken before any of it is read past the head. Without room,
-    // the body is read and dropped, a chunk at a time, so the client gets the answer rather
-    // than a connection cut while it still sends.
-    let Some(held) = budget.take(length) else {
-        let mut read = body.len();
-        while read < length {
-            body.clear();
-            if !read_more(stream, &mut body, deadline)? {
-                break;
-            }
-            read = read.saturating_add(body.len());
-        }
-        return Err(ReadError::Reply(
+    body.truncate(length);
+    body.shrink_to_fit();
+    let refused = || {
+        ReadError::Reply(
             503,
             "the server holds as many request bodies as it may; retry shortly".into(),
-        ));
+        )
     };
-    body.reserve_exact(length.saturating_sub(body.len()));
+    let Some(mut held) = budget.take(body.capacity()) else {
+        drain(stream, body.len(), length, deadline)?;
+        return Err(refused());
+    };
+    let mut chunk = Vec::new();
     while body.len() < length {
-        if !read_more(stream, &mut body, deadline)? {
+        chunk.clear();
+        if !read_more(stream, &mut chunk, deadline)? {
             return Err(ReadError::Reply(400, "the body ended early".into()));
         }
+        let take = chunk.len().min(length.saturating_sub(body.len()));
+        let needed = body.len().saturating_add(take);
+        if needed > body.capacity() {
+            // The buffer doubles, up to the announced length, and the budget is charged for
+            // what it grows by: without room, the rest is read and dropped, and the client
+            // gets the answer rather than a connection cut while it still sends.
+            let capacity = needed.max(body.capacity().saturating_mul(2)).min(length);
+            if !held.grow(capacity.saturating_sub(body.capacity())) {
+                let read = needed;
+                drop((body, held));
+                drain(stream, read, length, deadline)?;
+                return Err(refused());
+            }
+            body.reserve_exact(capacity.saturating_sub(body.len()));
+        }
+        body.extend_from_slice(chunk.get(..take).unwrap_or_default());
     }
-    body.truncate(length);
     Ok((
         Request {
             method: head.method,
@@ -282,6 +310,24 @@ pub fn read_request<'b, C: Connection>(
         },
         held,
     ))
+}
+
+/// Reads and drops what is left of a body of `length` bytes, `read` of them read already.
+fn drain<C: Connection>(
+    stream: &mut C,
+    mut read: usize,
+    length: usize,
+    deadline: Instant,
+) -> Result<(), ReadError> {
+    let mut chunk = Vec::new();
+    while read < length {
+        chunk.clear();
+        if !read_more(stream, &mut chunk, deadline)? {
+            break;
+        }
+        read = read.saturating_add(chunk.len());
+    }
+    Ok(())
 }
 
 fn reason(status: u16) -> &'static str {
@@ -387,6 +433,95 @@ mod tests {
             format!("POST /call HTTP/1.1\r\nContent-Length: {body}\r\n\r\n").into_bytes();
         bytes.resize(bytes.len() + body, b'x');
         Bytes(io::Cursor::new(bytes))
+    }
+
+    /// A client that sends `per_read` bytes at a time, noting what the budget holds before
+    /// each read.
+    struct Trickle<'a> {
+        bytes: io::Cursor<Vec<u8>>,
+        per_read: usize,
+        budget: &'a BodyBudget,
+        seen: Vec<(u64, usize)>,
+    }
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.seen.push((self.bytes.position(), self.budget.held()));
+            let n = buf.len().min(self.per_read);
+            self.bytes.read(&mut buf[..n])
+        }
+    }
+
+    impl Write for Trickle<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Connection for Trickle<'_> {
+        fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn shutdown_write(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_body_is_charged_as_it_arrives_not_as_announced() {
+        let budget = BodyBudget::new(1 << 20);
+        let head = "POST /call HTTP/1.1
+Content-Length: 100000
+
+";
+        let mut bytes = head.as_bytes().to_vec();
+        bytes.resize(head.len() + 100_000, b'x');
+        let mut client = Trickle {
+            bytes: io::Cursor::new(bytes),
+            per_read: 1000,
+            budget: &budget,
+            seen: Vec::new(),
+        };
+        let (request, held) = read_request(&mut client, 1 << 20, &budget).unwrap();
+        assert_eq!(request.body.len(), 100_000);
+        assert_eq!(budget.held(), 100_000);
+        // Before each read, at most twice what the client had sent (the buffer doubles).
+        for (sent, holding) in &client.seen {
+            let body_sent = (*sent as usize).saturating_sub(head.len());
+            assert!(
+                holding <= &(2 * body_sent).max(1000),
+                "{holding} after {body_sent}"
+            );
+        }
+        drop(held);
+        // A client that announces 100000 bytes and sends 3000 then stops held at most 6000.
+        let mut bytes = head.as_bytes().to_vec();
+        bytes.resize(head.len() + 3000, b'x');
+        let mut client = Trickle {
+            bytes: io::Cursor::new(bytes),
+            per_read: 1000,
+            budget: &budget,
+            seen: Vec::new(),
+        };
+        match read_request(&mut client, 1 << 20, &budget) {
+            Err(ReadError::Reply(400, _)) => {}
+            other => panic!("{:?}", other.map(|(r, _)| r.body.len())),
+        }
+        assert!(
+            client.seen.iter().all(|(_, holding)| *holding <= 6000),
+            "{:?}",
+            client.seen
+        );
+        assert_eq!(budget.held(), 0);
     }
 
     #[test]

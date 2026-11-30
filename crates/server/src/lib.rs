@@ -492,13 +492,9 @@ impl<S: Sink, T: Transport> Shared<S, T> {
     fn stream_call<C: Connection>(
         &self,
         conn: &mut C,
-        body: &[u8],
+        call: SignedCall,
         request: &str,
     ) -> Option<Reply> {
-        let call: SignedCall = match parse(body) {
-            Ok(call) => call,
-            Err(reply) => return Some(reply),
-        };
         if let Some(reply) = self.halted() {
             return Some(reply);
         }
@@ -614,9 +610,16 @@ impl<S: Sink, T: Transport> Shared<S, T> {
         let request_id = request_id();
         let (status, mut body, label) =
             match http::read_request(&mut stream, self.options.max_body, &self.bodies) {
-                // The body stays counted until its request is answered.
-                Ok((request, _held)) if request.method == "POST" && request.path == "/stream" => {
-                    match self.stream_call(&mut stream, &request.body, &request_id) {
+                Ok((request, held)) if request.method == "POST" && request.path == "/stream" => {
+                    // The body is needed only to read the call: neither it nor its room in
+                    // the budget is held while the call streams.
+                    let call = parse::<SignedCall>(&request.body);
+                    drop((request, held));
+                    let reply = match call {
+                        Ok(call) => self.stream_call(&mut stream, call, &request_id),
+                        Err(reply) => Some(reply),
+                    };
+                    match reply {
                         Some((status, body)) => (status, body, "POST /stream".to_string()),
                         None => {
                             eprintln!("POST /stream -> 200 (streamed)");
@@ -624,6 +627,7 @@ impl<S: Sink, T: Transport> Shared<S, T> {
                         }
                     }
                 }
+                // The body stays counted until its request is answered.
                 Ok((request, _held)) => {
                     let (status, body) = self.route(&request);
                     (status, body, format!("{} {}", request.method, request.path))
