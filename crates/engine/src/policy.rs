@@ -1316,6 +1316,34 @@ impl<'p> Kinds<'p> {
 }
 
 /// The rules of one record.
+///
+/// ```
+/// use engine::keys::{CallerKey, DeviceKey};
+/// use engine::policy::{Caller, FieldSpec, Input, Operation, Policy, RawInput};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// // One secret field, one operation that derives an HMAC of the caller's input, one caller.
+/// let app = CallerKey::generate();
+/// let policy = Policy::new()
+///     .with_field(FieldSpec::secret("key"))
+///     .with_operation(
+///         Operation::derive("mac", "{{ hex(hmac_sha256(key, $input)) }}")
+///             .input(Input::Raw(RawInput { max_len: Some(256), pattern: None })),
+///     )
+///     .with_caller(Caller::new("app", app.public(), ["mac"]));
+/// policy.validate()?;
+///
+/// // What the owner reads before signing, then the signature of the owner's device.
+/// assert!(!policy.summary().is_empty());
+/// let signed = DeviceKey::generate().sign_policy(policy.clone())?;
+///
+/// // A policy is JSON, and reads back the same.
+/// let json = serde_json::to_string(&policy)?;
+/// assert_eq!(serde_json::from_str::<Policy>(&json)?, policy);
+/// # let _ = signed;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {

@@ -141,6 +141,41 @@ impl Record {
     }
 
     /// Encrypts the fields under their policy, as generation 1. Runs on the device.
+    ///
+    /// ```
+    /// use engine::fields::Fields;
+    /// use engine::keys::{CallerKey, DeviceKey, UserKey};
+    /// use engine::policy::{Caller, FieldSpec, Input, Operation, Policy, RawInput};
+    /// use engine::record::Record;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let device = DeviceKey::generate();
+    /// let user_key = UserKey::generate();
+    /// let policy = Policy::new()
+    ///     .with_field(FieldSpec::secret("token"))
+    ///     .with_operation(
+    ///         Operation::derive("mac", "{{ hex(hmac_sha256(token, $input)) }}")
+    ///             .input(Input::Raw(RawInput { max_len: Some(256), pattern: None })),
+    ///     )
+    ///     .with_caller(Caller::new("app", CallerKey::generate().public(), ["mac"]));
+    /// let policy = device.sign_policy(policy)?;
+    /// let mut values = Fields::new();
+    /// values.insert("token", b"not-a-real-token-0123456789".to_vec())?;
+    ///
+    /// let record = Record::seal(&user_key, "github", "alice", policy, &values)?;
+    ///
+    /// // The record is what applications hold and send: the value is not in it, in clear or
+    /// // encoded (the first 15 bytes in base64, either alphabet, are 20 fixed characters).
+    /// let json = serde_json::to_string(&record)?;
+    /// assert!(!json.contains("not-a-real-token"));
+    /// use base64::Engine as _;
+    /// use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+    /// for alphabet in [STANDARD_NO_PAD, URL_SAFE_NO_PAD] {
+    ///     assert!(!json.contains(&alphabet.encode(b"not-a-real-toke")));
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn seal(
         user_key: &UserKey,
         id: &str,

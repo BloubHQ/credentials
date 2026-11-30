@@ -507,6 +507,60 @@ pub struct Node<S: LogSink, C: Clock> {
 impl<S: LogSink, C: Clock> Node<S, C> {
     /// Runs a [`SignedCall`]: the HTTP, stream or derive operation it names, with the record
     /// and payload its caller signed.
+    ///
+    /// The [crate example](crate) runs a call end to end. A call is refused unless the node
+    /// holds a grant of the record's owner; refused that early, it leaves nothing in the log,
+    /// so a stranger cannot fill it:
+    ///
+    /// ```
+    /// use engine::call::Body;
+    /// use engine::egress::{ClientIdentity, Transport};
+    /// use engine::fields::Fields;
+    /// use engine::keys::{CallerKey, DeviceKey, NodeKey, UserKey};
+    /// use engine::log::MemorySink;
+    /// use engine::node::{Node, SystemClock};
+    /// use engine::policy::{
+    ///     Caller, Destination, FieldSpec, Input, Operation, Policy, RawInput,
+    /// };
+    /// use engine::record::Record;
+    ///
+    /// struct NoNetwork;
+    ///
+    /// impl Transport for NoNetwork {
+    ///     fn send(
+    ///         &mut self,
+    ///         _: &Destination,
+    ///         _: Option<&ClientIdentity>,
+    ///         _: &[u8],
+    ///         _: usize,
+    ///     ) -> engine::Result<Vec<u8>> {
+    ///         unreachable!("a derivation sends nothing")
+    ///     }
+    /// }
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let app = CallerKey::generate();
+    /// let device = DeviceKey::generate();
+    /// let policy = Policy::new()
+    ///     .with_field(FieldSpec::secret("key"))
+    ///     .with_operation(
+    ///         Operation::derive("mac", "{{ hex(hmac_sha256(key, $input)) }}")
+    ///             .input(Input::Raw(RawInput { max_len: Some(256), pattern: None })),
+    ///     )
+    ///     .with_caller(Caller::new("app", app.public(), ["mac"]));
+    /// let mut values = Fields::new();
+    /// values.insert("key", b"0123456789abcdef0123456789abcdef".to_vec())?;
+    /// let record =
+    ///     Record::seal(&UserKey::generate(), "mac", "alice", device.sign_policy(policy)?, &values)?;
+    ///
+    /// // No grant: the node cannot open the record.
+    /// let node = Node::new(NodeKey::generate(), MemorySink::new(), SystemClock);
+    /// let call = app.sign_call("app", &node.public_key(), record, "mac", Body::derive(b"hi"))?;
+    /// assert!(node.run(&call, &mut NoNetwork).result.is_err());
+    /// assert_eq!(node.with_sink(|sink| sink.entries().len()), 0);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn run<T: Transport>(&self, call: &SignedCall, transport: &mut T) -> Outcome<Output> {
         let (record, operation, auth) = (&call.record, call.operation.as_str(), &call.auth);
         let mut updated = None;

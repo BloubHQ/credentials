@@ -246,6 +246,22 @@ fn h2_fault(error: h2::H2Error) -> Error {
 }
 
 /// Sends requests and opens connections over TLS.
+///
+/// It is the [`Transport`] a node uses for the destinations of operations: hand it to
+/// [`Node::run`](engine::node::Node::run), or to a server for each act that may run at once.
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use transport::TlsTransport;
+///
+/// // The Mozilla roots, with shorter deadlines: 5 s to connect, 10 s per read or write,
+/// // 60 s per request, 10 minutes for a response read as it arrives or a WebSocket.
+/// let transport = TlsTransport::new()
+///     .timeouts(Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(60))
+///     .stream_timeout(Duration::from_secs(600));
+/// # let _ = transport;
+/// ```
 pub struct TlsTransport {
     roots: Arc<RootCertStore>,
     connect_timeout: Duration,

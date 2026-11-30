@@ -124,6 +124,56 @@ impl Default for Options {
 pub type ServerNode<S> = Node<S, SystemClock>;
 
 /// A node behind an HTTP server.
+///
+/// ```
+/// use std::io::{Read, Write};
+/// use std::net::{TcpListener, TcpStream};
+///
+/// use engine::keys::NodeKey;
+/// use engine::log::{LogSink, MemorySink, SignedEntry};
+/// use engine::node::{Node, SystemClock};
+/// use server::{NoHooks, Options, Server, Sink};
+/// use transport::TlsTransport;
+///
+/// /// The log in memory. `credentials serve` keeps it in a JSONL file instead
+/// /// (`server::logfile::FileSink`).
+/// struct Memory(MemorySink);
+///
+/// impl LogSink for Memory {
+///     fn append(&mut self, entry: &SignedEntry) -> engine::Result<()> {
+///         self.0.append(entry)
+///     }
+/// }
+///
+/// impl Sink for Memory {
+///     fn confirmed(&self) -> u64 {
+///         self.0.entries().len() as u64
+///     }
+///
+///     fn stored(&mut self) -> Option<Option<SignedEntry>> {
+///         Some(self.0.entries().last().cloned())
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// // A node, and a TLS transport for each act that may run at once.
+/// let node = Node::new(NodeKey::generate(), Memory(MemorySink::new()), SystemClock);
+/// let server = Server::new(node, TlsTransport::new, Options::default(), NoHooks);
+///
+/// let listener = TcpListener::bind("127.0.0.1:0")?;
+/// let address = listener.local_addr()?;
+/// std::thread::spawn(move || server.run(listener.incoming()));
+///
+/// // The node identity, which owners seal their grants to.
+/// let mut connection = TcpStream::connect(address)?;
+/// connection.write_all(b"GET /identity HTTP/1.1\r\nHost: node\r\nConnection: close\r\n\r\n")?;
+/// let mut reply = String::new();
+/// connection.read_to_string(&mut reply)?;
+/// assert!(reply.starts_with("HTTP/1.1 200"));
+/// assert!(reply.contains("seal_key"));
+/// # Ok(())
+/// # }
+/// ```
 pub struct Server<S: Sink, T> {
     shared: Arc<Shared<S, T>>,
 }
