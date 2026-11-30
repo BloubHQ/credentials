@@ -8,6 +8,7 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// A connection a client opened: a byte stream with timeouts that can be half closed.
@@ -69,6 +70,7 @@ impl Request {
 }
 
 /// Why no request was read.
+#[derive(Debug)]
 pub enum ReadError {
     /// Answer with this status and message, then close.
     Reply(u16, String),
@@ -158,10 +160,64 @@ fn parse_head(head: &[u8]) -> Result<Head, ReadError> {
     })
 }
 
+/// The bytes of request bodies a server holds at once, across all its connections (#70). A
+/// body is counted from before it is read until its request is answered.
+#[derive(Debug)]
+pub struct BodyBudget {
+    held: AtomicUsize,
+    max: usize,
+}
+
+/// Bytes taken from a [`BodyBudget`], given back when dropped.
+#[derive(Debug)]
+pub struct Held<'a> {
+    budget: &'a BodyBudget,
+    bytes: usize,
+}
+
+impl BodyBudget {
+    /// A budget of `max` bytes.
+    pub fn new(max: usize) -> Self {
+        Self {
+            held: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Takes `bytes`, if that many are left.
+    pub fn take(&self, bytes: usize) -> Option<Held<'_>> {
+        self.held
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(bytes).filter(|total| *total <= self.max)
+            })
+            .ok()
+            .map(|_| Held {
+                budget: self,
+                bytes,
+            })
+    }
+
+    /// The bytes taken now.
+    pub fn held(&self) -> usize {
+        self.held.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.budget.held.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 /// Reads one request: the head (at most [`MAX_HEAD`] bytes), then a body of at most
 /// `max_body` bytes announced by `Content-Length`, all within [`REQUEST_DEADLINE`]. A body
-/// too large is refused before it is read.
-pub fn read_request<C: Connection>(stream: &mut C, max_body: usize) -> Result<Request, ReadError> {
+/// too large is refused before it is read, and so is one the budget has no room for (503):
+/// the bytes it holds stay taken until the [`Held`] is dropped.
+pub fn read_request<'b, C: Connection>(
+    stream: &mut C,
+    max_body: usize,
+    budget: &'b BodyBudget,
+) -> Result<(Request, Held<'b>), ReadError> {
     let deadline = Instant::now() + REQUEST_DEADLINE;
     let mut buf = Vec::new();
     let end = loop {
@@ -193,18 +249,39 @@ pub fn read_request<C: Connection>(stream: &mut C, max_body: usize) -> Result<Re
         ));
     }
     let mut body = buf.split_off(end.saturating_add(4).min(buf.len()));
+    // Room for the whole body is taken before any of it is read past the head. Without room,
+    // the body is read and dropped, a chunk at a time, so the client gets the answer rather
+    // than a connection cut while it still sends.
+    let Some(held) = budget.take(length) else {
+        let mut read = body.len();
+        while read < length {
+            body.clear();
+            if !read_more(stream, &mut body, deadline)? {
+                break;
+            }
+            read = read.saturating_add(body.len());
+        }
+        return Err(ReadError::Reply(
+            503,
+            "the server holds as many request bodies as it may; retry shortly".into(),
+        ));
+    };
+    body.reserve_exact(length.saturating_sub(body.len()));
     while body.len() < length {
         if !read_more(stream, &mut body, deadline)? {
             return Err(ReadError::Reply(400, "the body ended early".into()));
         }
     }
     body.truncate(length);
-    Ok(Request {
-        method: head.method,
-        path: head.path,
-        query: head.query,
-        body,
-    })
+    Ok((
+        Request {
+            method: head.method,
+            path: head.path,
+            query: head.query,
+            body,
+        },
+        held,
+    ))
 }
 
 fn reason(status: u16) -> &'static str {
@@ -270,5 +347,69 @@ mod tests {
                 _ => panic!("{bad:?} was taken as a length"),
             }
         }
+    }
+
+    /// A connection that reads from bytes in memory.
+    struct Bytes(io::Cursor<Vec<u8>>);
+
+    impl Read for Bytes {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for Bytes {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Connection for Bytes {
+        fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn shutdown_write(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn post(body: usize) -> Bytes {
+        let mut bytes =
+            format!("POST /call HTTP/1.1\r\nContent-Length: {body}\r\n\r\n").into_bytes();
+        bytes.resize(bytes.len() + body, b'x');
+        Bytes(io::Cursor::new(bytes))
+    }
+
+    #[test]
+    fn bodies_are_held_within_the_budget_until_answered() {
+        let budget = BodyBudget::new(100);
+        let (first, held) = read_request(&mut post(60), 1000, &budget).unwrap();
+        assert_eq!(first.body.len(), 60);
+        assert_eq!(budget.held(), 60);
+        // No room for a second body of 60 while the first is held: refused, its body read
+        // to the end and dropped, and nothing more held.
+        let mut second = post(60);
+        match read_request(&mut second, 1000, &budget) {
+            Err(ReadError::Reply(503, _)) => {}
+            other => panic!("{:?}", other.map(|(r, _)| r.body.len())),
+        }
+        assert_eq!(second.0.position(), second.0.get_ref().len() as u64);
+        assert_eq!(budget.held(), 60);
+        // Room for 40, and a request without a body takes nothing.
+        let (_, small) = read_request(&mut post(40), 1000, &budget).unwrap();
+        assert_eq!(budget.held(), 100);
+        let (_, empty) = read_request(&mut post(0), 1000, &budget).unwrap();
+        drop((held, small, empty));
+        assert_eq!(budget.held(), 0);
+        assert!(read_request(&mut post(60), 1000, &budget).is_ok());
     }
 }

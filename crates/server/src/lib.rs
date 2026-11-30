@@ -46,11 +46,15 @@ use engine::session::SealedAnswer;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-pub use http::{Connection, ReadError, Request};
+pub use http::{BodyBudget, Connection, Held, ReadError, Request};
 
 /// Largest request body by default: a call with a 1 MiB input (base64url in JSON) and a
 /// record of up to about 2 MiB.
 pub const DEFAULT_MAX_BODY: usize = 4 * 1024 * 1024;
+
+/// Bytes of request bodies held at once, across connections, by default: eight bodies of the
+/// largest size. Past it a request is answered 503 before its body is read (#70).
+pub const DEFAULT_MAX_BUFFERED: usize = 8 * DEFAULT_MAX_BODY;
 
 /// Most connections open at once by default; beyond it the server answers 503.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
@@ -104,6 +108,9 @@ pub struct Options {
     pub max_connections: usize,
     /// Largest request body, in bytes.
     pub max_body: usize,
+    /// Bytes of request bodies held at once, across connections; past it a request is
+    /// answered 503 before its body is read.
+    pub max_buffered: usize,
     /// Streaming calls that run at once, each with its own transport; beyond it `/stream`
     /// answers 503 (the node bounds them per caller and owner too).
     pub streams: usize,
@@ -115,6 +122,7 @@ impl Default for Options {
             threads: DEFAULT_THREADS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_body: DEFAULT_MAX_BODY,
+            max_buffered: DEFAULT_MAX_BUFFERED,
             streams: DEFAULT_STREAMS,
         }
     }
@@ -186,6 +194,8 @@ struct Shared<S: Sink, T> {
     /// The transports of streaming calls: they stay open, so they do not hold up acts.
     streams: Pool<T>,
     open: Arc<AtomicUsize>,
+    /// The bytes of request bodies held now.
+    bodies: BodyBudget,
     options: Options,
 }
 
@@ -217,8 +227,10 @@ where
             threads: options.threads.max(1),
             max_connections: options.max_connections.max(1),
             max_body: options.max_body,
+            max_buffered: options.max_buffered,
             streams: options.streams,
         };
+        let bodies = BodyBudget::new(options.max_buffered);
         let pool = Pool::new((0..options.threads).map(|_| transport()).collect());
         let streams = Pool::new((0..options.streams).map(|_| transport()).collect());
         Self {
@@ -229,6 +241,7 @@ where
                 pool,
                 streams,
                 open: Arc::new(AtomicUsize::new(0)),
+                bodies,
                 options,
             }),
         }
@@ -595,28 +608,29 @@ impl<S: Sink, T: Transport> Shared<S, T> {
 
     fn handle<C: Connection>(&self, mut stream: C) {
         let request_id = request_id();
-        let (status, mut body, label) = match http::read_request(&mut stream, self.options.max_body)
-        {
-            Ok(request) if request.method == "POST" && request.path == "/stream" => {
-                match self.stream_call(&mut stream, &request.body, &request_id) {
-                    Some((status, body)) => (status, body, "POST /stream".to_string()),
-                    None => {
-                        eprintln!("POST /stream -> 200 (streamed)");
-                        return;
+        let (status, mut body, label) =
+            match http::read_request(&mut stream, self.options.max_body, &self.bodies) {
+                // The body stays counted until its request is answered.
+                Ok((request, _held)) if request.method == "POST" && request.path == "/stream" => {
+                    match self.stream_call(&mut stream, &request.body, &request_id) {
+                        Some((status, body)) => (status, body, "POST /stream".to_string()),
+                        None => {
+                            eprintln!("POST /stream -> 200 (streamed)");
+                            return;
+                        }
                     }
                 }
-            }
-            Ok(request) => {
-                let (status, body) = self.route(&request);
-                (status, body, format!("{} {}", request.method, request.path))
-            }
-            Err(ReadError::Reply(status, message)) => (
-                status,
-                json!({ "error": message }),
-                "(unread request)".to_string(),
-            ),
-            Err(ReadError::Gone) => return,
-        };
+                Ok((request, _held)) => {
+                    let (status, body) = self.route(&request);
+                    (status, body, format!("{} {}", request.method, request.path))
+                }
+                Err(ReadError::Reply(status, message)) => (
+                    status,
+                    json!({ "error": message }),
+                    "(unread request)".to_string(),
+                ),
+                Err(ReadError::Gone) => return,
+            };
         if status >= 400 {
             self.stamp(&mut body, status, &request_id);
             let code = body.get("code").and_then(Value::as_str).unwrap_or("");

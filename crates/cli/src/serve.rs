@@ -18,7 +18,7 @@ use transport::TlsTransport;
 
 use crate::files::{self, Failure, Res};
 
-pub use server::{DEFAULT_MAX_BODY, DEFAULT_MAX_CONNECTIONS};
+pub use server::{DEFAULT_MAX_BODY, DEFAULT_MAX_BUFFERED, DEFAULT_MAX_CONNECTIONS};
 
 /// A sink that stores nothing; for a node used only to compute its identity.
 pub struct NoSink;
@@ -45,6 +45,8 @@ pub struct Config {
     pub max_connections: usize,
     /// Largest request body, in bytes.
     pub max_body: usize,
+    /// Bytes of request bodies held at once, across connections.
+    pub max_buffered: usize,
 }
 
 /// Reads a node key file.
@@ -91,6 +93,7 @@ pub fn serve(config: &Config) -> Res<()> {
             threads: config.threads,
             max_connections: config.max_connections,
             max_body: config.max_body,
+            max_buffered: config.max_buffered,
             streams: server::DEFAULT_STREAMS,
         },
         HeadFile(head_path(&config.log)),
