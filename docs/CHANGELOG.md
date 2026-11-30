@@ -7,6 +7,24 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- **Breaking: log entries v3** (#56). An entry is now a public part (`log::Public`: seq,
+  prev, time, a blinded owner tag, a retention class and the SHA-256 of its body), which the
+  node signs and the chain runs over, and a body (`log::Body`): the owner, record, caller,
+  event and `owner_prev`, sealed under a random log key of the owner (ChaCha20-Poly1305, a key
+  per entry derived from it), or open for the node's own hand-over and continue entries, which
+  a verifier must read. The sink keeps the owners' keys apart from the entries
+  (`LogSink::put_key`, `log::KeyRecord`, wrapped under a key derived from the node key;
+  `credentials serve` writes them to `<log>.keys.jsonl`, and the relay sends them to the host
+  as `LogMessage::Key`). Deleting an owner's key record erases that owner's entries in every
+  copy while the chain still verifies; a deleted body (`SignedEntry::erased`) is counted by
+  `ChainVerifier::erased`, not a break. The blinded tag is the owner's key id encrypted under
+  a node key with the sequence number as nonce: entries of one owner do not look alike to
+  anyone without the node key. `Node::restore` and `Node::restore_anchored` take the key
+  records; an entry whose owner's key is gone is skipped. `log::owner_entries` is replaced by
+  `Log::owner_entries` and `Node::owner_entries`, which hand each entry with the key of its body
+  only (`log::OwnerEntry`); `verify_owner_chain` and `credentials verify --owner` read those.
+  `Node::logged` and `Node::open_log` give the operator's view. The signing domains are
+  `entry/v3` and `entry-hash/v3`: logs written before do not verify with this release.
 - Minimum Rust 1.89 (was 1.88), for `dimpl` 0.9 (was 0.8), the DTLS stack: it moves to
   `rand` 0.10, so `getrandom` 0.3 and `rand_core` 0.9 (and `rand_chacha`, `ppv-lite86`,
   `r-efi`, `wasip2`, `wit-bindgen`) leave the dependency tree; the enclave tree keeps one

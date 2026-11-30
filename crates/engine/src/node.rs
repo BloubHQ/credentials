@@ -35,7 +35,7 @@ use crate::fields::Fields;
 use crate::grant::{NodeIdentity, NodeSealKey, OpenedGrant, Revocation, SealSecret, SealedGrant};
 use crate::item::Description;
 use crate::keys::{DevicePublicKey, Endorsement, NodeKey, NodePublicKey, Retirement, UserKey};
-use crate::log::{Detail, Event, Log, LogSink, SignedEntry, SignedHead};
+use crate::log::{Detail, Event, KeyRecord, Log, LogSink, SignedEntry, SignedHead};
 use crate::policy::{
     Capture, Compute, Connection, Destination, Identity, Kinds, MAX_DELIMITER, MAX_DELIMITERS,
     Method, ModuleRef, Open, Operation, Policy, RunModule, Send, Step, StepRequest, Store, Test,
@@ -474,7 +474,7 @@ impl<S: LogSink> State<S> {
             return Err(Error::HandedOver);
         }
         let (entry, confirmed) = self.log.commit(&mut self.sink, now, who, event)?;
-        Ok((entry.entry.seq, confirmed))
+        Ok((entry.seq(), confirmed))
     }
 }
 
@@ -697,7 +697,8 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     }
 
     /// A node that continues its chain after a restart: `entries` are all the entries its
-    /// sink holds, from seq 0. The generations they name become the floors of the records, and
+    /// sink holds, from seq 0, and `keys` the owners' log keys it holds (an entry whose
+    /// owner's key is gone was erased and is skipped). The generations they name become the floors of the records, and
     /// the devices and last issue times of the owners come back. Grants do not: owners grant
     /// again, and the node takes no grant, endorsement or authorization made before it
     /// restarted.
@@ -705,16 +706,26 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     /// The operator supplies `entries` and could cut them. Where the platform keeps state the
     /// operator cannot roll back (a TEE monotonic counter or sealed storage), store
     /// [`Node::checkpoint`] there and use [`Node::restore_anchored`].
-    pub fn restore(key: NodeKey, sink: S, clock: C, entries: &[SignedEntry]) -> Result<Self> {
+    pub fn restore(
+        key: NodeKey,
+        sink: S,
+        clock: C,
+        entries: &[SignedEntry],
+        keys: &[KeyRecord],
+    ) -> Result<Self> {
         let seal = SealSecret::of(&key);
         let state_key = crate::limits::StateKey::of(&key);
-        let node = Self::with_log(Log::resume(key, entries)?, seal, state_key, sink, clock);
+        let log = Log::resume(key, entries, keys)?;
+        let node = Self::with_log(log, seal, state_key, sink, clock);
         {
             let mut state = node.lock()?;
             // Something signed in the very millisecond of the restart may predate it.
             state.started_ms = state.started_ms.saturating_add(1);
             for signed in entries {
-                let e = &signed.entry;
+                let Some(opened) = state.log.open(signed)? else {
+                    continue;
+                };
+                let e = &opened;
                 match &e.event {
                     Event::Use { generation, .. }
                     | Event::Describe { generation }
@@ -836,6 +847,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         sink: S,
         clock: C,
         entries: &[SignedEntry],
+        keys: &[KeyRecord],
         anchor: &SignedHead,
     ) -> Result<Self> {
         anchor.verify(&key.public())?;
@@ -853,7 +865,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 anchor: anchor.len,
             });
         }
-        Self::restore(key, sink, clock, entries)
+        Self::restore(key, sink, clock, entries, keys)
     }
 
     /// Now by the node's clock; fails while the clock reads before the Unix epoch.
@@ -920,6 +932,55 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     pub fn checkpoint(&self) -> Result<SignedHead> {
         let now = self.now()?;
         self.lock()?.log.checkpoint(now)
+    }
+
+    /// `entries` of this node's log with their content, as the operator reads them; an
+    /// erased entry is left out.
+    pub fn open_log(&self, entries: &[SignedEntry]) -> Result<Vec<crate::log::Entry>> {
+        let state = self.lock()?;
+        let mut out = Vec::with_capacity(entries.len());
+        for signed in entries {
+            if let Some(entry) = state.log.open(signed)? {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The entries of `owner` among `entries`, each with the key of its body: what the
+    /// operator hands an owner ([`crate::log::Log::owner_entries`]).
+    pub fn owner_entries_of_sink(&self, owner: &str) -> Result<Vec<crate::log::OwnerEntry>>
+    where
+        S: AsRef<[SignedEntry]>,
+    {
+        let state = self.lock()?;
+        state.log.owner_entries(state.sink.as_ref(), owner)
+    }
+
+    /// The entries the sink holds with their content, as the operator reads them; an erased
+    /// entry is left out.
+    pub fn logged(&self) -> Result<Vec<crate::log::Entry>>
+    where
+        S: AsRef<[SignedEntry]>,
+    {
+        let state = self.lock()?;
+        let mut out = Vec::new();
+        for signed in state.sink.as_ref() {
+            if let Some(entry) = state.log.open(signed)? {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The entries of `owner` among `entries`, each with the key of its body: what the
+    /// operator hands an owner ([`crate::log::Log::owner_entries`]).
+    pub fn owner_entries(
+        &self,
+        entries: &[SignedEntry],
+        owner: &str,
+    ) -> Result<Vec<crate::log::OwnerEntry>> {
+        self.lock()?.log.owner_entries(entries, owner)
     }
 
     /// True after an unconfirmed entry, until [`Node::reconcile`], and for good once the

@@ -312,8 +312,8 @@ flowchart LR
 ```sh
 credentials verify log.jsonl <node-public-key>                   # the whole chain
 credentials verify log.jsonl <node-public-key> --head head.json  # must end at a signed checkpoint
-credentials verify log.jsonl <node-public-key> --owner alice     # one owner's chain
-credentials verify log.jsonl <node-public-key> --owner alice --user-key key.txt   # with the details
+credentials verify alice.jsonl <node-public-key> --owner alice   # one owner's chain, as handed over
+credentials verify alice.jsonl <node-public-key> --owner alice --user-key key.txt   # with the details
 credentials verify old.jsonl <old-node-key> --next new.jsonl     # one chain across a hand-over
 ```
 

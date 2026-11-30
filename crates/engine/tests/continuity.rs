@@ -21,7 +21,7 @@ use engine::fields::Fields;
 use engine::grant::GrantTerms;
 use engine::keys::{CallerKey, DeviceKey, NodeKey, UserKey};
 use engine::limits::LimitRule;
-use engine::log::{ChainVerifier, Event, MemorySink, SignedEntry};
+use engine::log::{ChainVerifier, Entry, Event, KeyRecord, MemorySink, SignedEntry};
 use engine::node::{Clock, HandOver, Node, Successor};
 use engine::policy::{Caller, Destination, FieldSpec, Input, Operation, Policy};
 use engine::record::Record;
@@ -200,6 +200,14 @@ fn entries(node: &TestNode) -> Vec<SignedEntry> {
     node.with_sink(|sink| sink.entries().to_vec())
 }
 
+fn opened(node: &TestNode) -> Vec<Entry> {
+    node.logged().unwrap()
+}
+
+fn keys(node: &TestNode) -> Vec<KeyRecord> {
+    node.with_sink(|sink| sink.keys().to_vec())
+}
+
 fn verify_across(chains: &[Vec<SignedEntry>], first: &TestNode) -> engine::Result<u64> {
     let mut verifier = ChainVerifier::new(first.public_key());
     for entry in chains.iter().flatten() {
@@ -247,7 +255,7 @@ fn a_hand_over_moves_the_state_and_one_chain_runs_across_both_nodes() {
         grants,
         release,
         ..
-    } = &hand_over.entry.entry.event
+    } = &hand_over.entry.open_content().unwrap().event
     else {
         panic!("not a hand-over entry");
     };
@@ -280,12 +288,14 @@ fn a_hand_over_moves_the_state_and_one_chain_runs_across_both_nodes() {
     // `continue` entry chained to the hand-over.
     let old = entries(&w.old);
     let new = entries(&w.new);
-    assert_eq!(new[0].entry.prev, hand_over.entry.hash().unwrap());
-    assert_eq!(new[0].entry.seq, hand_over.entry.entry.seq + 1);
-    assert!(matches!(new[0].entry.event, Event::Continue { .. }));
+    assert_eq!(new[0].public.prev, hand_over.entry.hash().unwrap());
+    assert_eq!(new[0].seq(), hand_over.entry.seq() + 1);
+    let carried = opened(&w.new);
+    assert!(matches!(carried[0].event, Event::Continue { .. }));
     assert_eq!(
-        new.iter()
-            .filter(|e| matches!(e.entry.event, Event::Carry(_)))
+        carried
+            .iter()
+            .filter(|e| matches!(e.event, Event::Carry(_)))
             .count(),
         2
     );
@@ -338,7 +348,7 @@ fn the_old_node_refuses_every_act_after_the_hand_over_and_a_fork_breaks_the_chai
     // A fork: an entry the old node's key signs after its hand-over. The node itself writes
     // none (above); someone holding its key, or its log resumed elsewhere, could.
     let mut log =
-        engine::log::Log::resume(NodeKey::from_bytes(&mut w.old_key.clone()), &old).unwrap();
+        engine::log::Log::resume(NodeKey::from_bytes(&mut w.old_key.clone()), &old, &[]).unwrap();
     let mut sink = MemorySink::new();
     log.commit(
         &mut sink,
@@ -351,13 +361,13 @@ fn the_old_node_refuses_every_act_after_the_hand_over_and_a_fork_breaks_the_chai
     assert_eq!(
         verify_across(&[old.clone(), fork.clone()], &w.old),
         Err(Error::ChainBroken {
-            seq: hand_over.entry.entry.seq + 1
+            seq: hand_over.entry.seq() + 1
         })
     );
     // A `continue` the old key signs, naming itself: the hand-over named another successor.
     let mut sink = MemorySink::new();
     let mut log =
-        engine::log::Log::resume(NodeKey::from_bytes(&mut w.old_key.clone()), &old).unwrap();
+        engine::log::Log::resume(NodeKey::from_bytes(&mut w.old_key.clone()), &old, &[]).unwrap();
     log.commit(
         &mut sink,
         now(&w),
@@ -401,7 +411,9 @@ fn a_package_that_was_changed_or_is_for_another_node_is_refused() {
     );
     // The entry, re-pointed at the package: the signature breaks.
     let mut entry = hand_over.clone();
-    if let Event::HandOver { package_sha256, .. } = &mut entry.entry.entry.event {
+    if let Some(engine::log::Body::Open(content)) = &mut entry.entry.body
+        && let Event::HandOver { package_sha256, .. } = &mut content.event
+    {
         **package_sha256 = changed.package_sha256();
     }
     entry.ciphertext = changed.ciphertext.clone();
@@ -460,6 +472,7 @@ fn both_nodes_restore_from_their_logs() {
         MemorySink::new(),
         SharedClock(w.clock.clone()),
         &entries(&w.new),
+        &keys(&w.new),
     )
     .unwrap();
     assert!(!restored.is_handed_over());
@@ -482,6 +495,7 @@ fn both_nodes_restore_from_their_logs() {
         MemorySink::new(),
         SharedClock(w.clock.clone()),
         &entries(&w.old),
+        &keys(&w.old),
     )
     .unwrap();
     assert!(old.is_handed_over());

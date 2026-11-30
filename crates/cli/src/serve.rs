@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use engine::Error;
 use engine::keys::NodeKey;
-use engine::log::{LogSink, SignedEntry, SignedHead};
+use engine::log::{KeyRecord, LogSink, SignedEntry, SignedHead};
 use engine::node::{Node, SystemClock};
 use server::logfile::{FileSink, HeadFile, head_path};
 use server::{Options, Server};
@@ -25,6 +25,10 @@ pub struct NoSink;
 
 impl LogSink for NoSink {
     fn append(&mut self, _: &SignedEntry) -> engine::Result<()> {
+        Err(Error::LogUnconfirmed)
+    }
+
+    fn put_key(&mut self, _: &KeyRecord) -> engine::Result<()> {
         Err(Error::LogUnconfirmed)
     }
 }
@@ -70,13 +74,14 @@ fn warn_if_exposed(listen: &str) {
 /// Runs the node server until the process ends.
 pub fn serve(config: &Config) -> Res<()> {
     let key = node_key(&config.key)?;
-    let (sink, entries) = FileSink::open(&config.log).map_err(|e| Failure::io(e.to_string()))?;
+    let (sink, stored) = FileSink::open(&config.log).map_err(|e| Failure::io(e.to_string()))?;
+    let (entries, keys) = (&stored.entries, &stored.keys);
     let restored = match &config.anchor {
         Some(path) => {
             let anchor: SignedHead = files::read_json(path)?;
-            Node::restore_anchored(key, sink, SystemClock, &entries, &anchor)
+            Node::restore_anchored(key, sink, SystemClock, entries, keys, &anchor)
         }
-        None => Node::restore(key, sink, SystemClock, &entries),
+        None => Node::restore(key, sink, SystemClock, entries, keys),
     };
     let node = restored.map_err(|e| {
         Failure::io(format!(

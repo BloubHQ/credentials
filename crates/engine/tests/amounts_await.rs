@@ -248,12 +248,12 @@ impl World {
     }
 
     fn spends(&self) -> usize {
-        self.node.with_sink(|sink| {
-            sink.entries()
-                .iter()
-                .filter(|e| matches!(e.entry.event, Event::Spend { .. }))
-                .count()
-        })
+        self.node
+            .logged()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e.event, Event::Spend { .. }))
+            .count()
     }
 
     fn log(&self) -> Vec<u8> {
@@ -1113,12 +1113,12 @@ fn a_tls_operation_waits_for_its_code_before_it_connects() {
     assert_eq!(site.opens, 0);
     assert!(site.written.is_empty());
     let streams = |w: &World| {
-        w.node.with_sink(|sink| {
-            sink.entries()
-                .iter()
-                .filter(|e| matches!(e.entry.event, Event::Stream { .. }))
-                .count()
-        })
+        w.node
+            .logged()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e.event, Event::Stream { .. }))
+            .count()
     };
     assert_eq!(streams(&w), 0);
     // Resumed before the code came: told again, still not connected.
@@ -1190,6 +1190,7 @@ fn a_waiting_tls_operation_lapses_and_does_not_survive_a_restart() {
             MemorySink::new(),
             SharedClock(w.clock.clone()),
             &entries,
+            &w.node.with_sink(|sink| sink.keys().to_vec()),
         )
         .unwrap(),
         node_key: w.node_key,

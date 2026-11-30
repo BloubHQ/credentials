@@ -271,10 +271,18 @@ impl World {
         self.node.with_sink(|sink| sink.entries().to_vec())
     }
 
+    fn opened(&self) -> Vec<engine::log::Entry> {
+        self.node.logged().unwrap()
+    }
+
+    fn keys(&self) -> Vec<engine::log::KeyRecord> {
+        self.node.with_sink(|sink| sink.keys().to_vec())
+    }
+
     fn count(&self, owner: &str, pick: impl Fn(&Event) -> bool) -> usize {
-        self.entries()
+        self.opened()
             .iter()
-            .filter(|e| e.entry.owner == owner && pick(&e.entry.event))
+            .filter(|e| e.owner == owner && pick(&e.event))
             .count()
     }
 }
@@ -303,13 +311,13 @@ fn a_delegate_uses_the_item_under_the_narrower_policy_and_both_logs_say_so() {
         1
     );
     let uses: Vec<_> = w
-        .entries()
+        .opened()
         .into_iter()
-        .filter(|e| matches!(e.entry.event, Event::Use { .. }))
+        .filter(|e| matches!(e.event, Event::Use { .. }))
         .collect();
     assert_eq!(uses.len(), 1);
-    assert_eq!(uses[0].entry.owner, OWNER);
-    assert_eq!(uses[0].entry.caller, "bob/agent");
+    assert_eq!(uses[0].owner, OWNER);
+    assert_eq!(uses[0].caller, "bob/agent");
     verify_chain(&w.entries(), &w.node.public_key()).unwrap();
 }
 
@@ -342,12 +350,12 @@ fn a_delegated_call_that_needs_approval_names_the_caller_and_the_delegate() {
     assert_eq!(status(w.run(&resume, &mut site)), 200);
     assert!(site.carried_token(), "the approved call ran");
     let uses: Vec<_> = w
-        .entries()
+        .opened()
         .into_iter()
-        .filter(|e| matches!(e.entry.event, Event::Use { .. }))
+        .filter(|e| matches!(e.event, Event::Use { .. }))
         .collect();
     assert_eq!(uses.len(), 1);
-    assert_eq!(uses[0].entry.caller, "bob/agent");
+    assert_eq!(uses[0].caller, "bob/agent");
 }
 
 #[test]
@@ -755,6 +763,7 @@ fn a_restarted_node_keeps_delegations_requests_and_revocations() {
         MemorySink::new(),
         SharedClock(w.clock.clone()),
         &w.entries(),
+        &w.keys(),
     )
     .unwrap();
     w.advance(10);
@@ -846,9 +855,9 @@ impl Vending {
 
     fn vends(&self) -> Vec<u64> {
         self.w
-            .entries()
+            .opened()
             .iter()
-            .filter_map(|e| match e.entry.event {
+            .filter_map(|e| match e.event {
                 Event::Vend { expires_ms, .. } => Some(expires_ms),
                 _ => None,
             })

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use engine::keys::NodePublicKey;
-use engine::log::{LogSink, SignedEntry, SignedHead};
+use engine::log::{KeyRecord, LogSink, SignedEntry, SignedHead};
 use relay::LogStore;
 use server::Sink;
 use server::logfile::{self, FileSink, head_path};
@@ -141,7 +141,8 @@ impl LogStore for LogDir {
                 .ok_or_else(|| "the end of the log file is unknown after a failed write".into());
         }
         let path = self.path(node);
-        let (sink, entries) = FileSink::open(&path).map_err(|e| e.to_string())?;
+        let (sink, stored) = FileSink::open(&path).map_err(|e| e.to_string())?;
+        let entries = stored.entries;
         eprintln!(
             "log of node {}: {} ({} entries)",
             node.to_b64(),
@@ -158,6 +159,14 @@ impl LogStore for LogDir {
             .get_mut(node)
             .ok_or_else(|| "the log of this node is not open".to_string())?;
         sink.append(entry).map_err(|e| e.to_string())
+    }
+
+    fn put_key(&self, node: &NodePublicKey, key: &KeyRecord) -> Result<(), String> {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let sink = open
+            .get_mut(node)
+            .ok_or_else(|| "the log of this node is not open".to_string())?;
+        sink.put_key(key).map_err(|e| e.to_string())
     }
 
     fn checkpoint(&self, node: &NodePublicKey, head: &SignedHead) -> Result<(), String> {
