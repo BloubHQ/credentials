@@ -901,6 +901,12 @@ static TLS_CHACHA20_POLY1305_SHA256: Dtls13 = Dtls13 {
     mask: Mask::ChaCha20,
 };
 
+/// The DTLS 1.3 cipher suites the transport offers, by IANA code point, in order of
+/// preference.
+pub fn dtls13_suites() -> Vec<u16> {
+    DTLS13_SUITES.iter().map(|s| s.suite().as_u16()).collect()
+}
+
 static DTLS13_SUITES: &[&dyn SupportedDtls13CipherSuite] = &[
     &TLS_AES_128_GCM_SHA256,
     &TLS_AES_256_GCM_SHA384,
