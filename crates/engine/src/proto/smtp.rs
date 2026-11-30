@@ -95,11 +95,16 @@ fn expect(io: &mut Io<'_>, codes: &[u16]) -> Result<Reply> {
     }
 }
 
-/// `EHLO` and its capabilities, upper case. The node names itself with an address literal
-/// (RFC 5321 section 4.1.4): a server with a strict HELO check refuses `localhost`, and the
-/// node has no name of its own to give.
-fn ehlo(io: &mut Io<'_>) -> Result<Vec<String>> {
-    io.write(b"EHLO [127.0.0.1]\r\n")?;
+/// The `EHLO` name when the policy gives none: an address literal (RFC 5321 section 4.1.4).
+/// A server with a strict HELO check refuses `localhost`, and the node has no name of its own.
+pub const DEFAULT_EHLO: &str = "[127.0.0.1]";
+
+/// `EHLO name` and its capabilities, upper case. `name` was checked when the policy was.
+fn ehlo(io: &mut Io<'_>, name: &str) -> Result<Vec<String>> {
+    let mut line = b"EHLO ".to_vec();
+    line.extend_from_slice(name.as_bytes());
+    line.extend_from_slice(b"\r\n");
+    io.write(&line)?;
     let r = expect(io, &[250])?;
     Ok(r.lines
         .iter()
@@ -109,9 +114,9 @@ fn ehlo(io: &mut Io<'_>) -> Result<Vec<String>> {
 }
 
 /// The plain prelude: greeting, `EHLO`, `STARTTLS` (which must be offered), go-ahead.
-pub fn prelude(io: &mut Io<'_>) -> Result<()> {
+pub fn prelude(io: &mut Io<'_>, name: &str) -> Result<()> {
     expect(io, &[220])?;
-    let caps = ehlo(io)?;
+    let caps = ehlo(io, name)?;
     if !caps.iter().any(|c| c == "STARTTLS") {
         return Err(Error::ServerUntrusted {
             rule: "the server does not offer STARTTLS",
@@ -191,10 +196,11 @@ pub struct Client<'s> {
 }
 
 impl<'s> Client<'s> {
-    /// Greets (on implicit TLS), says `EHLO` and signs in.
+    /// Greets (on implicit TLS), says `EHLO name` and signs in.
     pub fn connect(
         mut io: Io<'s>,
         after_starttls: bool,
+        name: &str,
         mechanism: Mechanism,
         user: &[u8],
         secret: &[u8],
@@ -202,7 +208,7 @@ impl<'s> Client<'s> {
         if !after_starttls {
             expect(&mut io, &[220])?;
         }
-        let caps = ehlo(&mut io)?;
+        let caps = ehlo(&mut io, name)?;
         let refused = || Error::AuthRefused {
             rule: "the server refused the sign-in",
         };

@@ -822,6 +822,7 @@ fn sign_in<'s>(
         Connection::Smtp => Session::Smtp(smtp::Client::connect(
             io,
             after_starttls,
+            ehlo_name(open),
             credentials.mechanism,
             user,
             secret,
@@ -940,13 +941,21 @@ enum OpeningKind {
     Starttls,
 }
 
+/// The SMTP `EHLO` name: the policy's, or [`smtp::DEFAULT_EHLO`].
+fn ehlo_name(open: &Open) -> &str {
+    open.login
+        .as_ref()
+        .and_then(|l| l.ehlo.as_deref())
+        .unwrap_or(smtp::DEFAULT_EHLO)
+}
+
 /// The plain prelude before TLS of a protocol that upgrades its connection. Nothing secret is
 /// written in it. MySQL's greeting comes before TLS: it is kept for the sign-in.
 fn prelude(open: &Open, stream: &mut dyn Stream, bounds: Bounds) -> Result<Option<Prelude>> {
     let mut io = Io::new(stream, bounds);
     match open.connection {
         Connection::Postgres => postgres::prelude(&mut io).map(|()| None),
-        Connection::Smtp => smtp::prelude(&mut io).map(|()| None),
+        Connection::Smtp => smtp::prelude(&mut io, ehlo_name(open)).map(|()| None),
         Connection::Imap => imap::prelude(&mut io).map(|()| None),
         Connection::Ftp => ftp::prelude(&mut io).map(|()| None),
         Connection::Amqp1 => amqp1::prelude(&mut io).map(|()| None),

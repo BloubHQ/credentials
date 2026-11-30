@@ -174,15 +174,43 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Res<T> {
 /// A JSON value of the document at `path` as `T`. An error names where in the document it is
 /// (`operations[0].steps[0]: missing field ...`), in the path style of the semantic checks.
 pub fn from_json_value<T: DeserializeOwned>(path: &Path, value: serde_json::Value) -> Res<T> {
-    serde_path_to_error::deserialize(value).map_err(|e| {
+    from_json_value_refined(path, value, |_, _| None)
+}
+
+/// [`from_json_value`], where `refine` may name a deeper place than serde reached: given the
+/// document and the path of the error, it returns a longer path and its message. Serde loses
+/// the path inside an internally tagged enum, such as the steps of a policy.
+pub fn from_json_value_refined<T: DeserializeOwned>(
+    path: &Path,
+    value: serde_json::Value,
+    refine: impl Fn(&serde_json::Value, &str) -> Option<(String, String)>,
+) -> Res<T> {
+    serde_path_to_error::deserialize(&value).map_err(|e| {
         let at = e.path().to_string();
-        let inner = e.into_inner();
+        let (at, inner) = refine(&value, &at).unwrap_or_else(|| (at, e.into_inner().to_string()));
         if at == "." {
             Failure::from(format!("{}: {inner}", path.display()))
         } else {
             Failure::from(format!("{}: {at}: {inner}", path.display()))
         }
     })
+}
+
+/// The value at a path as serde_path_to_error writes it (`operations[0].steps[1]`).
+pub fn at_path<'v>(value: &'v serde_json::Value, path: &str) -> Option<&'v serde_json::Value> {
+    let mut here = value;
+    for segment in path.split('.').filter(|s| !s.is_empty()) {
+        let mut parts = segment.split('[');
+        let key = parts.next()?;
+        if !key.is_empty() {
+            here = here.get(key)?;
+        }
+        for index in parts {
+            let index: usize = index.strip_suffix(']')?.parse().ok()?;
+            here = here.get(index)?;
+        }
+    }
+    Some(here)
 }
 
 /// Reads a JSON document as a value.

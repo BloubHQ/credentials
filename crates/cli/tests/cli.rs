@@ -671,6 +671,41 @@ fn policy_errors_name_the_place_in_the_document() {
     );
     assert!(stderr.contains("template syntax"), "{stderr}");
     assert!(stderr.contains("byte 2"), "{stderr}");
+    assert!(stderr.contains("is not closed"), "{stderr}");
+    // An unknown function is named, with the template near it.
+    let stderr = check(
+        r#"{"fields": [{"name": "k", "secret": true}], "callers": [],
+            "operations": [{"name": "d", "steps": [{"do": "return",
+                                                    "template": "ab{{ hex(sha257(k)) }}"}]}]}"#,
+    );
+    assert!(
+        stderr.contains("byte 9: unknown function `sha257`"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("near"), "{stderr}");
+    // Inside a step: the path goes on past `steps[N]`, into loops too.
+    let stderr = check(
+        r#"{"fields": [], "callers": [],
+            "operations": [{"name": "d", "steps": [
+                {"do": "open", "connection": "https", "destinations": [{"host": "a.example"}]},
+                {"do": "return"}]}]}"#,
+    );
+    assert!(
+        stderr.contains("operations[0].steps[0].destinations[0]: missing field `port`"),
+        "{stderr}"
+    );
+    let stderr = check(
+        r#"{"fields": [], "callers": [],
+            "operations": [{"name": "d", "steps": [
+                {"do": "open", "connection": "https", "destinations": [{"host": "a.example", "port": 443}]},
+                {"do": "repeat", "times": 2, "steps": [
+                    {"do": "send", "request": {"from": "fixed", "method": "GET", "path": "/"}, "nope": 1}]},
+                {"do": "return"}]}]}"#,
+    );
+    assert!(
+        stderr.contains("operations[0].steps[1].steps[0].nope: unknown field `nope`"),
+        "{stderr}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
