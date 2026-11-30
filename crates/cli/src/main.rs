@@ -483,7 +483,7 @@ struct ApproveArgs {
     pending: PathBuf,
     /// The hash a run without --hash printed: the summary is approved only if it is still the
     /// one that was read.
-    #[arg(long, value_name = "HASH")]
+    #[arg(long, value_name = "HASH", allow_hyphen_values = true)]
     hash: Option<String>,
     #[command(flatten)]
     deliver: Deliver,
