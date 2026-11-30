@@ -7,6 +7,16 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- CLI: an operation that waits for the owner can be finished from the command line (#88).
+  `call` exits 6 with the next command on stderr. `credentials answer` seals a challenge's
+  code from `@file` or `env:VAR`, never from the command line. `credentials approve` takes
+  two steps: without `--hash` it prints the summary's lines (`ApprovalSummary::lines`, now in
+  `engine` and used by `client::approval_lines` too) and its hash, and signs nothing (exit 6);
+  with `--hash` it signs only the summary that has that hash. A pending reply whose id is not
+  its summary's, or a malformed summary, is refused. `credentials call resume` goes on, and
+  `call describe` asks for a typed item's public view. `grant --valid` takes `s`, `m`, `h`
+  or `d` (a bare number is minutes) and refuses 0; `policy check --device-key <file>` checks the
+  signature against the public key of a device key file.
 - Minimum Rust 1.89 (was 1.88), for `dimpl` 0.9 (was 0.8), the DTLS stack: it moves to
   `rand` 0.10, so `getrandom` 0.3 and `rand_core` 0.9 (and `rand_chacha`, `ppv-lite86`,
   `r-efi`, `wasip2`, `wit-bindgen`) leave the dependency tree; the enclave tree keeps one
