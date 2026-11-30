@@ -855,12 +855,12 @@ fn run(s: &Setup, browser: &mut Browser) -> engine::Result<Filled> {
 }
 
 fn events(s: &Setup) -> Vec<Event> {
-    s.node.with_sink(|sink| {
-        sink.entries()
-            .iter()
-            .map(|e| e.entry.event.clone())
-            .collect()
-    })
+    s.node
+        .logged()
+        .unwrap()
+        .iter()
+        .map(|e| e.event.clone())
+        .collect()
 }
 
 /// The `closed` entry of the fill: its reason and whether it ended well.

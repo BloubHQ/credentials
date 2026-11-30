@@ -154,12 +154,12 @@ fn describe_call(s: &Setup, key: &CallerKey, name: &str) -> SignedCall {
 }
 
 fn describes(s: &Setup) -> usize {
-    s.node.with_sink(|sink| {
-        sink.entries()
-            .iter()
-            .filter(|e| matches!(e.entry.event, Event::Describe { .. }))
-            .count()
-    })
+    s.node
+        .logged()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e.event, Event::Describe { .. }))
+        .count()
 }
 
 #[test]
@@ -199,7 +199,8 @@ fn describe_returns_the_masked_view_and_is_logged() {
     assert_eq!(describes(&s), 1);
     let entries = s.node.with_sink(|sink| sink.entries().to_vec());
     verify_chain(&entries, &s.node.public_key()).unwrap();
-    let last = &entries.last().unwrap().entry;
+    let opened = s.node.logged().unwrap();
+    let last = opened.last().unwrap();
     assert_eq!(last.caller, "agent");
     assert_eq!(last.record_id, "card");
 

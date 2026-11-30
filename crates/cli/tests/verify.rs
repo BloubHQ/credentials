@@ -15,7 +15,7 @@ use engine::encoding::to_b64;
 use engine::fields::Fields;
 use engine::grant::{GrantTerms, RecordPin};
 use engine::keys::{CallerKey, DeviceKey, NodeKey, UserKey};
-use engine::log::{Event, Log, MemorySink, SignedEntry, owner_entries};
+use engine::log::{Event, Log, MemorySink, SignedEntry};
 use engine::node::{Clock, Node, SystemClock};
 use engine::policy::{Caller, FieldSpec, Input, Operation, Policy};
 use engine::record::Record;
@@ -23,6 +23,8 @@ use engine::record::Record;
 struct Written {
     dir: PathBuf,
     log: PathBuf,
+    /// The entries of alice as the operator hands them to her.
+    owned: PathBuf,
     node_key: String,
 }
 
@@ -95,6 +97,9 @@ fn write_log(name: &str) -> Written {
         .collect();
     let log = dir.join("log.jsonl");
     std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+    let entries = node.with_sink(|s| s.entries().to_vec());
+    let owned = dir.join("alice.jsonl");
+    write_lines(&owned, &node.owner_entries(&entries, "alice").unwrap());
     std::fs::write(
         dir.join("head.json"),
         serde_json::to_string(&node.checkpoint().unwrap()).unwrap(),
@@ -104,6 +109,7 @@ fn write_log(name: &str) -> Written {
     Written {
         dir,
         log,
+        owned,
         node_key: node.public_key().to_b64(),
     }
 }
@@ -134,7 +140,7 @@ fn checks_a_chain_a_checkpoint_and_an_owner() {
 
     let key = w.dir.join("user.key");
     let out = verify(&[
-        log,
+        w.owned.to_str().unwrap(),
         &w.node_key,
         "--owner",
         "alice",
@@ -216,12 +222,13 @@ fn options_come_in_any_order() {
         assert!(stdout.contains("signed head of 3 entries"), "{stdout}");
         assert!(stdout.trim_end().ends_with("Z)"), "{stdout}");
     }
-    let out = verify(&["--user-key", key, "--owner", "alice", log, &w.node_key]);
+    let owned = w.owned.to_str().unwrap();
+    let out = verify(&["--user-key", key, "--owner", "alice", owned, &w.node_key]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(text(&out.stdout).contains("ok: 3 entries of alice"));
 
     // --head and --owner together.
-    let out = verify(&["--owner", "alice", log, "--head", head, &w.node_key]);
+    let out = verify(&["--owner", "alice", owned, "--head", head, &w.node_key]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(text(&out.stdout).contains("of alice"));
 }
@@ -251,7 +258,7 @@ fn json_prints_one_summary() {
     // With the user key: the entries as JSON lines, then the summary.
     let key = w.dir.join("user.key");
     let out = verify(&[
-        log,
+        w.owned.to_str().unwrap(),
         &w.node_key,
         "--json",
         "--owner",
@@ -311,7 +318,7 @@ fn help_lists_every_option_and_exit_code() {
 }
 
 /// A log of two owners, written by a log without a node.
-fn two_owners(name: &str) -> (PathBuf, Vec<SignedEntry>, String) {
+fn two_owners(name: &str) -> (PathBuf, Vec<SignedEntry>, String, Log) {
     let key = NodeKey::generate();
     let node_key = key.public().to_b64();
     let mut log = Log::new(key);
@@ -340,10 +347,10 @@ fn two_owners(name: &str) -> (PathBuf, Vec<SignedEntry>, String) {
         serde_json::to_string(&log.checkpoint(10).unwrap()).unwrap(),
     )
     .unwrap();
-    (dir, sink.entries().to_vec(), node_key)
+    (dir, sink.entries().to_vec(), node_key, log)
 }
 
-fn write_entries(path: &std::path::Path, entries: &[SignedEntry]) {
+fn write_lines<T: serde::Serialize>(path: &std::path::Path, entries: &[T]) {
     let lines: Vec<String> = entries
         .iter()
         .map(|e| serde_json::to_string(e).unwrap())
@@ -360,13 +367,21 @@ fn write_entries(path: &std::path::Path, entries: &[SignedEntry]) {
 
 #[test]
 fn an_entry_of_another_owner_is_named() {
-    let (dir, all, node_key) = two_owners("owners");
+    let (dir, all, node_key, chain) = two_owners("owners");
     let log = dir.join("all.jsonl");
-    write_entries(&log, &all);
+    write_lines(&log, &all);
     let log = log.to_str().unwrap();
     assert!(verify(&[log, &node_key]).status.success());
 
-    let out = verify(&[log, &node_key, "--owner", "alice"]);
+    // bob's entry among alice's, with its own key: it opens, and names bob.
+    let alice = chain.owner_entries(&all, "alice").unwrap();
+    let bob = chain.owner_entries(&all, "bob").unwrap();
+    let mixed = dir.join("mixed.jsonl");
+    write_lines(
+        &mixed,
+        &[alice[0].clone(), bob[0].clone(), alice[1].clone()],
+    );
+    let out = verify(&[mixed.to_str().unwrap(), &node_key, "--owner", "alice"]);
     assert_eq!(out.status.code(), Some(1));
     let stderr = text(&out.stderr);
     assert!(
@@ -376,7 +391,7 @@ fn an_entry_of_another_owner_is_named() {
 
     // The entries a node operator hands alice verify, with the checkpoint after them.
     let mine = dir.join("alice.jsonl");
-    write_entries(&mine, &owner_entries(&all, "alice"));
+    write_lines(&mine, &alice);
     let head = dir.join("head.json");
     let out = verify(&[
         mine.to_str().unwrap(),
@@ -397,7 +412,7 @@ fn an_entry_of_another_owner_is_named() {
     // alice's last entry cut from the file: the checkpoint goes past what is left, so the
     // cut cannot be seen; the verifier says so.
     let cut = dir.join("alice-cut.jsonl");
-    write_entries(&cut, &owner_entries(&all, "alice")[..1]);
+    write_lines(&cut, &alice[..1]);
     let out = verify(&[
         cut.to_str().unwrap(),
         &node_key,
@@ -469,7 +484,9 @@ fn exit_codes_separate_usage_from_an_invalid_log() {
         "{}",
         text(&out.stderr)
     );
-    let out = verify(&[log, &other, "--owner", "alice"]);
+    // With --owner the file is the owner's entries, as the operator hands them to the owner.
+    let owned = w.owned.to_str().unwrap();
+    let out = verify(&[owned, &other, "--owner", "alice"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
         text(&out.stderr).contains("is this the node's log public key?"),

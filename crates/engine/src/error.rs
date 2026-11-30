@@ -364,6 +364,16 @@ pub enum Error {
         /// Entries the checkpoint covers.
         anchor: u64,
     },
+    /// The entry at this sequence number cannot be opened to restore the node: its body or
+    /// its owner's log key is gone, and no logged erasure covers it. Restoring without it
+    /// would forget what it held (devices, floors, limits), so the node does not start.
+    #[error(
+        "log entry {seq} cannot be opened: its body or its owner's log key is gone, and no logged erasure covers it"
+    )]
+    LogUnreadable {
+        /// The sequence number of the entry.
+        seq: u64,
+    },
     /// The chain of entries is broken at this sequence number.
     #[error("log chain broken at seq {seq}")]
     ChainBroken {
@@ -538,6 +548,7 @@ impl Error {
             Error::LogHalted => "log_halted",
             Error::LogMismatch => "log_mismatch",
             Error::LogBehindAnchor { .. } => "log_behind_anchor",
+            Error::LogUnreadable { .. } => "log_unreadable",
             Error::ChainBroken { .. } => "chain_broken",
             Error::EntrySignature { .. } => "entry_signature",
             Error::HandedOver => "handed_over",

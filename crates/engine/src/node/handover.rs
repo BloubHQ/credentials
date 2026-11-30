@@ -387,7 +387,10 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             package_sha256: named,
             owners,
             grants,
-        } = &entry.entry.event
+        } = entry
+            .open_content()
+            .map(|content| &content.event)
+            .ok_or(invalid("the entry is not a hand-over"))?
         else {
             return Err(invalid("the entry is not a hand-over"));
         };
@@ -405,7 +408,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         let aad = header(
             predecessor,
             &self.identity,
-            entry.entry.seq,
+            entry.seq(),
             release,
             **statement_sha256,
         )?;
@@ -416,7 +419,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         let package: Package =
             serde_json::from_slice(&plain).map_err(|_| invalid("the package is malformed"))?;
         drop(plain);
-        if package.predecessor != *predecessor || package.seq != entry.entry.seq {
+        if package.predecessor != *predecessor || package.seq != entry.seq() {
             return Err(invalid("the package is not the one of this hand-over"));
         }
         let carried_grants = package.owners.iter().filter(|o| o.grant.is_some()).count();
