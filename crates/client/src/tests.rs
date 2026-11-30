@@ -1011,6 +1011,40 @@ impl Transport for Accepting {
 }
 
 #[test]
+fn the_call_bodies_of_the_readme_parse() {
+    let readme = include_str!("../README.md");
+    let section = readme
+        .split_once("### Call bodies")
+        .map(|(_, rest)| rest)
+        .expect("a Call bodies section");
+    let block = section
+        .split_once("```text\n")
+        .and_then(|(_, rest)| rest.split_once("```"))
+        .map(|(block, _)| block)
+        .expect("a text block of bodies");
+    let mut kinds = Vec::new();
+    for line in block.lines().filter(|line| !line.trim().is_empty()) {
+        let body: engine::call::Body =
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+        let value = serde_json::to_value(&body).unwrap();
+        kinds.push(value["kind"].as_str().unwrap().to_string());
+    }
+    for kind in ["http", "derive", "stream", "session", "socket"] {
+        assert!(
+            kinds.iter().any(|k| k == kind),
+            "no {kind} body in the README"
+        );
+    }
+    // The shape the README warns about: headers as an object, the destination as a string.
+    for wrong in [
+        r#"{"kind": "http", "request": {"method": "GET", "destination": {"host": "a.example", "port": 443}, "path": "/", "headers": {"Accept": "*/*"}}}"#,
+        r#"{"kind": "http", "request": {"method": "GET", "destination": "a.example:443", "path": "/"}}"#,
+    ] {
+        assert!(serde_json::from_str::<engine::call::Body>(wrong).is_err());
+    }
+}
+
+#[test]
 fn a_waiting_payment_is_approved_on_the_device_and_resumed_by_the_app() {
     let node = a_node();
     let identity = node.identity();

@@ -1681,9 +1681,13 @@ impl Policy {
         after_handshake: bool,
     ) -> Result<Template> {
         let template = Template::parse(text).map_err(|e| match e {
-            Error::TemplateSyntax { offset } => {
-                Error::policy(format!("{at} (byte {offset})"), "template syntax")
-            }
+            Error::TemplateSyntax { offset, detail } => Error::policy(
+                format!(
+                    "{at} (byte {offset}: {detail}; near {:?})",
+                    crate::template::near(text, offset)
+                ),
+                "template syntax",
+            ),
             _ => Error::policy(at, "template syntax"),
         })?;
         if !after_handshake && template.calls(crate::template::Func::TlsExporter) {
