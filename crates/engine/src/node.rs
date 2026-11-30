@@ -382,6 +382,16 @@ impl<S: LogSink> State<S> {
         self.grants.get(owner).ok_or(Error::NoGrant)
     }
 
+    /// [`State::grant_of`] without dropping an expired grant: for a call whose caller is not
+    /// checked yet, which must change nothing the owner's own caller would see.
+    fn grant_in_force(&self, owner: &str, now: u64) -> Result<&Grant> {
+        match self.grants.get(owner) {
+            None => Err(Error::NoGrant),
+            Some(grant) if grant.expires_ms <= now => Err(Error::GrantExpired),
+            Some(grant) => Ok(grant),
+        }
+    }
+
     fn floor(&self, record: &Record) -> Option<u64> {
         self.floors
             .get(&(record.owner.clone(), record.id.clone()))
@@ -1206,26 +1216,26 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         payload: &Payload<'_>,
         now: u64,
     ) -> Result<(&'r Policy, Option<&'r Operation>, Checked)> {
-        // The state of the owner (grant, floor) is told only to a caller whose signature
-        // verifies; anyone else learns nothing about the owner's grants or records.
+        // The state of the owner (devices, grant, floor) is told only to a caller whose
+        // signature verifies; anyone else learns nothing about the owner's grants or records.
+        // So the caller's signature is checked first, against the caller key of the policy as
+        // the call carries it, and that policy is verified against the owner's devices only
+        // after. Whoever holds a record but not its caller key gets `CallerInvalid`, whether
+        // or not the node knows the owner (#140).
         let (grant, floor, devices) = {
-            let mut state = self.lock()?;
+            let state = self.lock()?;
             let grant = state
-                .grant_of(&record.owner, now)
+                .grant_in_force(&record.owner, now)
                 .map(|g| g.user_key.clone());
             (grant, state.floor(record), state.devices(&record.owner))
         };
         // A delegated call runs under the delegated policy, signed by a device the owner
         // still has; the record's own policy is never used for it.
-        let policy = match delegated {
-            Some(d) => {
-                if !devices.contains(&d.device) {
-                    return Err(Error::DelegationUnknown);
-                }
-                d.policy.verify_any(&devices)?
-            }
-            None => record.policy.verify_any(&devices)?,
+        let signed = match delegated {
+            Some(d) => &d.policy,
+            None => &record.policy,
         };
+        let policy = &signed.policy;
         let label = match delegated {
             Some(d) => delegated_label(&d.delegate, &auth.caller),
             None => auth.caller.clone(),
@@ -1296,6 +1306,16 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             payload: payload.sha256(),
         };
         auth.verify(&caller.key, &call)?;
+        if let Some(d) = delegated
+            && !devices.contains(&d.device)
+        {
+            return Err(Error::DelegationUnknown);
+        }
+        let policy = signed.verify_any(&devices)?;
+        if matches!(grant, Err(Error::GrantExpired)) {
+            // Told once to the owner's caller: the next call finds no grant.
+            let _ = self.lock()?.grant_of(&record.owner, now);
+        }
         let keys = match delegated {
             // The delegation was checked against the record's policy as it was: once the
             // owner changes it, the delegation no longer holds.

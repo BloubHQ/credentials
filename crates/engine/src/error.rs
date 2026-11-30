@@ -26,6 +26,59 @@ pub enum TransportKind {
     /// The peer broke the framing of HTTP/2 or of a WebSocket (a malformed frame, a header
     /// block HPACK cannot decode, a forbidden header).
     Protocol,
+    /// The server's certificate does not chain to a trusted root, or is otherwise not one to
+    /// trust (a bad signature, a wrong purpose, revoked).
+    CertificateUntrusted,
+    /// The server's certificate is not for the destination's name.
+    CertificateName,
+    /// The server's certificate has expired, or is not valid yet.
+    CertificateExpired,
+}
+
+impl TransportKind {
+    /// A stable code for programs: `connect`, `tls`, `timeout`, ... It does not change
+    /// between versions; the text of [`fmt::Display`] may.
+    pub fn code(self) -> &'static str {
+        match self {
+            TransportKind::Connect => "connect",
+            TransportKind::Tls => "tls",
+            TransportKind::Timeout => "timeout",
+            TransportKind::Io => "io",
+            TransportKind::TooLarge => "too_large",
+            TransportKind::Closed => "closed",
+            TransportKind::Unsupported => "unsupported",
+            TransportKind::Downgrade => "downgrade",
+            TransportKind::Protocol => "protocol",
+            TransportKind::CertificateUntrusted => "certificate_untrusted",
+            TransportKind::CertificateName => "certificate_name",
+            TransportKind::CertificateExpired => "certificate_expired",
+        }
+    }
+}
+
+impl fmt::Display for TransportKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            TransportKind::Connect => "the connection could not be made",
+            TransportKind::Tls => "the TLS handshake failed",
+            TransportKind::Timeout => "a deadline passed",
+            TransportKind::Io => "reading or writing failed",
+            TransportKind::TooLarge => "the peer sent more than allowed",
+            TransportKind::Closed => "the peer closed the connection",
+            TransportKind::Unsupported => "the transport cannot do this",
+            TransportKind::Downgrade => "the server chose an HTTP version the policy does not allow",
+            TransportKind::Protocol => "the peer broke the HTTP/2 or WebSocket framing",
+            TransportKind::CertificateUntrusted => {
+                "the server's certificate is not trusted (unknown issuer, bad signature, wrong purpose or revoked)"
+            }
+            TransportKind::CertificateName => {
+                "the server's certificate is not for the destination's name"
+            }
+            TransportKind::CertificateExpired => {
+                "the server's certificate has expired or is not valid yet"
+            }
+        })
+    }
 }
 
 /// A failure of a [`crate::egress::Transport`].
@@ -40,7 +93,12 @@ pub struct TransportFault {
 
 impl fmt::Display for TransportFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?} (sent: {})", self.kind, self.sent)
+        let sent = if self.sent {
+            "the request may have been sent"
+        } else {
+            "nothing was sent"
+        };
+        write!(f, "{} ({sent})", self.kind)
     }
 }
 
@@ -195,10 +253,13 @@ pub enum Error {
     #[error("rendered value invalid for its target")]
     SecretInvalid,
     /// A template does not parse; `offset` is the byte where parsing stopped.
-    #[error("template syntax error at byte {offset}")]
+    #[error("template syntax error at byte {offset}: {detail}")]
     TemplateSyntax {
         /// Byte offset in the template.
         offset: usize,
+        /// Why: an unknown function or variable, a wrong number of arguments, an unclosed
+        /// `{{`, ...
+        detail: String,
     },
     /// A template failed while rendering (bad input to a function, missing variable).
     #[error("template failed: {rule}")]
@@ -431,6 +492,78 @@ impl Error {
             | Error::ParkedFull
             | Error::StreamsFull { .. } => true,
             _ => false,
+        }
+    }
+
+    /// A stable code for programs, one per variant: `no_grant`, `policy_invalid`,
+    /// `caller_denied`, `transport`, ... It does not change between versions; the text of
+    /// [`fmt::Display`] may. A [`Error::Transport`] says more in [`TransportKind::code`].
+    pub fn code(&self) -> &'static str {
+        match self {
+            Error::NoGrant => "no_grant",
+            Error::GrantExpired => "grant_expired",
+            Error::GrantInvalid { .. } => "grant_invalid",
+            Error::GrantDenied => "grant_denied",
+            Error::PolicyInvalid { .. } => "policy_invalid",
+            Error::PolicySignature => "policy_signature",
+            Error::KindInvalid { .. } => "kind_invalid",
+            Error::KindSignature => "kind_signature",
+            Error::FieldInvalid { .. } => "field_invalid",
+            Error::ApprovalInvalid { .. } => "approval_invalid",
+            Error::Pending => "pending",
+            Error::ParkedUnknown => "parked_unknown",
+            Error::ParkedFull => "parked_full",
+            Error::ChallengeFailed { .. } => "challenge_failed",
+            Error::AnswerInvalid { .. } => "answer_invalid",
+            Error::SessionExpired { .. } => "session_expired",
+            Error::LimitsInvalid { .. } => "limits_invalid",
+            Error::DelegationInvalid { .. } => "delegation_invalid",
+            Error::DelegationUnknown => "delegation_unknown",
+            Error::DelegationWaiting { .. } => "delegation_waiting",
+            Error::VendRefused { .. } => "vend_refused",
+            Error::NotAnItem => "not_an_item",
+            Error::KeyInvalid => "key_invalid",
+            Error::SignatureInvalid => "signature_invalid",
+            Error::RecordInvalid => "record_invalid",
+            Error::RecordOpen => "record_open",
+            Error::RecordUnpinned => "record_unpinned",
+            Error::RecordStale { .. } => "record_stale",
+            Error::SecretInvalid => "secret_invalid",
+            Error::TemplateSyntax { .. } => "template_syntax",
+            Error::TemplateInvalid { .. } => "template_invalid",
+            Error::Budget { .. } => "budget",
+            Error::FieldMissing { .. } => "field_missing",
+            Error::RequestInvalid { .. } => "request_invalid",
+            Error::InputInvalid { .. } => "input_invalid",
+            Error::CallerDenied { .. } => "caller_denied",
+            Error::CallerInvalid { .. } => "caller_invalid",
+            Error::RateLimited => "rate_limited",
+            Error::DestinationDenied { .. } => "destination_denied",
+            Error::MethodDenied { .. } => "method_denied",
+            Error::PathDenied { .. } => "path_denied",
+            Error::OperationUnknown { .. } => "operation_unknown",
+            Error::CaptureMissing => "capture_missing",
+            Error::ResponseInvalid { .. } => "response_invalid",
+            Error::LogUnconfirmed => "log_unconfirmed",
+            Error::LogHalted => "log_halted",
+            Error::LogMismatch => "log_mismatch",
+            Error::LogBehindAnchor { .. } => "log_behind_anchor",
+            Error::ChainBroken { .. } => "chain_broken",
+            Error::EntrySignature { .. } => "entry_signature",
+            Error::HandedOver => "handed_over",
+            Error::StateLost { .. } => "state_lost",
+            Error::ClockBeforeEpoch => "clock_before_epoch",
+            Error::HandOverInvalid { .. } => "hand_over_invalid",
+            Error::Reflection => "reflection",
+            Error::FrameRefused { .. } => "frame_refused",
+            Error::StreamsFull { .. } => "streams_full",
+            Error::FillRefused { .. } => "fill_refused",
+            Error::ModuleRefused { .. } => "module_refused",
+            Error::Sandbox { .. } => "sandbox",
+            Error::ServerUntrusted { .. } => "server_untrusted",
+            Error::AuthRefused { .. } => "auth_refused",
+            Error::Transport { .. } => "transport",
+            Error::Encoding => "encoding",
         }
     }
 
