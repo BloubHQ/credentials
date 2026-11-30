@@ -319,6 +319,16 @@ impl<'s> Client<'s> {
                             scram.verify(p.rest())?;
                             proven = true;
                         }
+                        3 => {
+                            return Err(untrusted(
+                                "the server asks for the password in the clear; the node signs in with SCRAM-SHA-256 only: set the pg_hba.conf method to scram-sha-256",
+                            ));
+                        }
+                        5 => {
+                            return Err(untrusted(
+                                "the server asks for MD5 (the password is stored as md5, the default before PostgreSQL 14, or pgbouncer runs auth_type=md5); the node signs in with SCRAM-SHA-256 only: set password_encryption = 'scram-sha-256' and set the password again, or use auth_type=scram-sha-256",
+                            ));
+                        }
                         _ => {
                             return Err(untrusted(
                                 "the server asks for a weaker mechanism than SCRAM-SHA-256",

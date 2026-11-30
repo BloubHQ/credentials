@@ -164,7 +164,7 @@ fn refuses_a_certificate_for_another_host() {
     let (address, got) = serve(server_config(&server, None), http(OK.to_vec()));
     assert_eq!(
         send(&mut transport(address), "api.test", None, 1 << 20),
-        Err(Error::transport(TransportKind::Tls, false))
+        Err(Error::transport(TransportKind::CertificateName, false))
     );
     assert!(
         got.recv().unwrap().is_empty(),
@@ -178,7 +178,7 @@ fn refuses_a_server_the_roots_do_not_trust() {
     let (address, got) = serve(server_config(&server, None), http(OK.to_vec()));
     assert_eq!(
         send(&mut transport(address), "api.test", None, 1 << 20),
-        Err(Error::transport(TransportKind::Tls, false))
+        Err(Error::transport(TransportKind::CertificateUntrusted, false))
     );
     assert!(got.recv().unwrap().is_empty());
 }
