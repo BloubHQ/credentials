@@ -4,7 +4,7 @@
 # targets fuzz the code that ships.
 #
 #   build/fuzz-lock.sh check   # fails, listing them, when a crate of both has another version
-#   build/fuzz-lock.sh sync    # moves those crates of the fuzz lockfile to the shipped version
+#   build/fuzz-lock.sh sync    # seeds the fuzz lockfile from the workspace one
 #
 # A crates.io package of both lockfiles must have, in the fuzz lockfile, only versions the
 # workspace lockfile has. Packages only the fuzz targets take (libfuzzer-sys, arbitrary) are
@@ -49,18 +49,10 @@ case "$mode" in
     echo "crates/fuzz/Cargo.lock: $(printf '%s\n' "$fuzzed" | grep -c .) packages, every shared one at a shipped version"
     ;;
   sync)
-    # One package at a time: moving one can move its dependencies too.
-    while [ -n "$drift" ]; do
-      read -r name version targets <<<"$(printf '%s\n' "$drift" | head -n 1)"
-      set -- $targets
-      if [ "$#" -ne 1 ]; then
-        echo "$name $version: the workspace ships $targets; choose one by hand" >&2
-        exit 1
-      fi
-      echo "$name $version -> $1"
-      cargo update --manifest-path "$root/crates/fuzz/Cargo.toml" -p "$name@$version" --precise "$1"
-      measure
-    done
+    # Seeded from the workspace lockfile: cargo keeps every locked version the fuzz
+    # manifests still accept, drops what they do not take and adds what only they take.
+    cp "$root/Cargo.lock" "$root/crates/fuzz/Cargo.lock"
+    cargo metadata --manifest-path "$root/crates/fuzz/Cargo.toml" --format-version 1 >/dev/null
     "$0" check
     ;;
   *)
