@@ -72,7 +72,9 @@ fuzz_target!(|data: &[u8]| {
             assert!(postgres::Client::connect(io, b"u", Some("d"), b"pw").is_err());
         }
         2 => {
-            if let Ok(mut c) = smtp::Client::connect(io, false, Mechanism::Plain, b"u", b"pw") {
+            if let Ok(mut c) =
+                smtp::Client::connect(io, false, smtp::DEFAULT_EHLO, Mechanism::Plain, b"u", b"pw")
+            {
                 let _ = c.send("a@example.com", &["b@example.com".into()], b"hi\r\n");
             }
         }
@@ -105,7 +107,7 @@ fuzz_target!(|data: &[u8]| {
         7 => {
             let mut io = io;
             let _ = postgres::prelude(&mut io);
-            let _ = smtp::prelude(&mut io);
+            let _ = smtp::prelude(&mut io, smtp::DEFAULT_EHLO);
             let _ = imap::prelude(&mut io);
             let _ = mysql::prelude(&mut io, true);
         }

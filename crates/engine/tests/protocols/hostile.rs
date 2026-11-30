@@ -85,9 +85,14 @@ fn clients_survive_noise_and_never_sign_in_to_it() {
                 0 => assert!(ssh::Client::connect(io, &pinned).is_err()),
                 1 => assert!(postgres::Client::connect(io, b"u", None, b"pw").is_err()),
                 2 => {
-                    if let Ok(mut c) =
-                        smtp::Client::connect(io, false, Mechanism::Plain, b"u", b"pw")
-                    {
+                    if let Ok(mut c) = smtp::Client::connect(
+                        io,
+                        false,
+                        smtp::DEFAULT_EHLO,
+                        Mechanism::Plain,
+                        b"u",
+                        b"pw",
+                    ) {
                         let _ = c.send("a@example.com", &["b@example.com".into()], b"x\r\n");
                     }
                 }

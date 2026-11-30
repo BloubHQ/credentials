@@ -202,6 +202,11 @@ pub struct Login {
     /// The AMQP virtual host, a literal; without it, `/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vhost: Option<String>,
+    /// The name the node gives in SMTP `EHLO`, a literal: a domain name or an address literal
+    /// (`[192.0.2.1]`, `[IPv6:2001:db8::1]`); without it, `[127.0.0.1]`. A server that checks
+    /// the HELO name may want the sending host's own name or address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ehlo: Option<String>,
     /// The mechanism, when the policy pins one; otherwise the kind's default for the
     /// credential given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -474,6 +479,28 @@ fn literal_ok(text: &str, max: usize) -> bool {
     !text.is_empty() && text.len() <= max && text.bytes().all(|b| b.is_ascii_graphic())
 }
 
+/// An SMTP `EHLO` name (RFC 5321 section 4.1.2): a domain of letter, digit and hyphen labels,
+/// or an address literal, `[IPv4]` or `[IPv6:...]`.
+pub fn ehlo_ok(text: &str) -> bool {
+    if let Some(inner) = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        return match inner.strip_prefix("IPv6:") {
+            Some(v6) => v6.parse::<core::net::Ipv6Addr>().is_ok(),
+            None => inner.parse::<core::net::Ipv4Addr>().is_ok(),
+        };
+    }
+    !text.is_empty()
+        && text.len() <= 253
+        && text.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 /// The `host:port` of a `direct-tcpip` rule: a host name or an address, and a port.
 pub fn forward_target(text: &str) -> Option<(&str, u16)> {
     let (host, port) = text.rsplit_once(':')?;
@@ -731,6 +758,12 @@ impl Policy {
                     && login.vhost.as_deref().is_some_and(|d| literal_ok(d, 255))),
             || format!("{at}.vhost"),
             "vhost is for AMQP and AMQP 1.0 (its open's hostname): 1 to 255 visible ASCII bytes",
+        )?;
+        ensure(
+            login.ehlo.is_none()
+                || (connection == Connection::Smtp && login.ehlo.as_deref().is_some_and(ehlo_ok)),
+            || format!("{at}.ehlo"),
+            "ehlo is for SMTP: a domain name, or an address literal such as [192.0.2.1] or [IPv6:2001:db8::1]",
         )?;
         ensure(
             login.answers.len() <= MAX_ANSWERS
