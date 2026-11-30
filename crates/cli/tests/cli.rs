@@ -159,6 +159,239 @@ fn hmac_hex(key: &[u8], input: &[u8]) -> String {
 }
 
 #[test]
+fn a_waiting_call_is_answered_or_approved_and_resumed() {
+    let dir = temp_dir("pending");
+    let path = |name: &str| dir.join(name);
+    let device_pub = ok(&["keygen", "device", "--out", s(&path("device.key"))]);
+    let caller_pub = ok(&["keygen", "caller", "--out", s(&path("caller.key"))]);
+    ok(&["keygen", "node", "--out", s(&path("node.key"))]);
+    ok(&["keygen", "user", "--out", s(&path("user.key"))]);
+    let mac = "{{ hex(hmac_sha256(key, $input)) }}";
+    let policy = serde_json::json!({
+        "fields": [{"name": "key", "secret": true}],
+        "callers": [{"name": "app", "key": caller_pub.trim(), "operations": ["coded", "approved"]}],
+        "operations": [
+            {"name": "coded", "input": {"raw": {}}, "steps": [
+                {"do": "await", "challenge": {"kind": "app", "hint": "The code of your authenticator", "into": "otp"}},
+                {"do": "return", "template": mac}]},
+            {"name": "approved", "input": {"raw": {}}, "approval": true, "steps": [
+                {"do": "return", "template": mac}]},
+        ],
+    });
+    std::fs::write(path("policy.json"), policy.to_string()).unwrap();
+    ok(&[
+        "policy",
+        "sign",
+        s(&path("policy.json")),
+        "--device",
+        s(&path("device.key")),
+        "--out",
+        s(&path("signed.json")),
+    ]);
+    // `policy check` takes the key file too, and a key file given as a public key gets a hint.
+    let summary = ok(&[
+        "policy",
+        "check",
+        s(&path("signed.json")),
+        "--device-key",
+        s(&path("device.key")),
+    ]);
+    assert!(summary.contains(device_pub.trim()), "{summary}");
+    let out = run(&[
+        "policy",
+        "check",
+        s(&path("signed.json")),
+        "--device",
+        s(&path("device.key")),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("credentials pubkey device"));
+
+    let secret = b"0123456789abcdef0123456789abcdef";
+    std::fs::write(path("secret"), secret).unwrap();
+    let field = format!("key=@{}", s(&path("secret")));
+    ok(&[
+        "seal",
+        "--user-key",
+        s(&path("user.key")),
+        "--id",
+        "signer",
+        "--owner",
+        "me",
+        "--policy",
+        s(&path("signed.json")),
+        "--field",
+        &field,
+        "--out",
+        s(&path("record.json")),
+    ]);
+    ok(&[
+        "node",
+        "identity",
+        "--key",
+        s(&path("node.key")),
+        "--out",
+        s(&path("identity.json")),
+    ]);
+    let port = free_port();
+    let url = format!("http://127.0.0.1:{port}");
+    let _server = start(&path("node.key"), &path("log.jsonl"), port, None);
+    // A duration with a unit.
+    ok(&[
+        "grant",
+        "--device",
+        s(&path("device.key")),
+        "--user-key",
+        s(&path("user.key")),
+        "--node",
+        s(&path("identity.json")),
+        "--owner",
+        "me",
+        "--valid",
+        "2h",
+        "--pin",
+        s(&path("record.json")),
+        "--send",
+        &url,
+    ]);
+    let (caller_key, identity, record) = (
+        path("caller.key"),
+        path("identity.json"),
+        path("record.json"),
+    );
+    let caller = |command: &str, operation: &str, extra: &[&str]| {
+        let mut args = vec![
+            "call",
+            command,
+            "--caller-key",
+            s(&caller_key),
+            "--caller",
+            "app",
+            "--node",
+            s(&identity),
+            "--record",
+            s(&record),
+            "--operation",
+            operation,
+            "--send",
+            &url,
+        ];
+        args.extend(extra);
+        run(&args)
+    };
+
+    // A code: the call exits 6 with the pending reply; the device answers; the app resumes.
+    let out = caller("derive", "coded", &["--input", "hello"]);
+    assert_eq!(
+        out.status.code(),
+        Some(6),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["ok"]["kind"], "challenge", "{reply}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("credentials answer"));
+    std::fs::write(path("pending.json"), &out.stdout).unwrap();
+    std::fs::write(path("code"), b"123456").unwrap();
+    let code = format!("@{}", s(&path("code")));
+    // An approval is no answer to a challenge.
+    let wrong = run(&[
+        "approve",
+        "--device",
+        s(&path("device.key")),
+        "--node",
+        s(&path("identity.json")),
+        "--pending",
+        s(&path("pending.json")),
+    ]);
+    assert_eq!(wrong.status.code(), Some(2));
+    ok(&[
+        "answer",
+        "--device",
+        s(&path("device.key")),
+        "--owner",
+        "me",
+        "--node",
+        s(&path("identity.json")),
+        "--pending",
+        s(&path("pending.json")),
+        "--code",
+        &code,
+        "--send",
+        &url,
+    ]);
+    let out = caller("resume", "coded", &["--pending", s(&path("pending.json"))]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["ok"]["utf8"], hmac_hex(secret, b"hello"), "{reply}");
+
+    // An approval: the same, with `approve`.
+    let out = caller("derive", "approved", &["--input", "world"]);
+    assert_eq!(
+        out.status.code(),
+        Some(6),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["ok"]["kind"], "approval_required", "{reply}");
+    std::fs::write(path("pending.json"), &out.stdout).unwrap();
+    let approved = run(&[
+        "approve",
+        "--device",
+        s(&path("device.key")),
+        "--node",
+        s(&path("identity.json")),
+        "--pending",
+        s(&path("pending.json")),
+        "--send",
+        &url,
+    ]);
+    assert!(
+        approved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    assert!(String::from_utf8_lossy(&approved.stderr).contains("approving:"));
+    let out = caller(
+        "resume",
+        "approved",
+        &["--pending", s(&path("pending.json"))],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["ok"]["utf8"], hmac_hex(secret, b"world"), "{reply}");
+
+    // `--valid` refuses a zero and an unknown unit.
+    for valid in ["0", "5w"] {
+        let out = run(&[
+            "grant",
+            "--device",
+            s(&path("device.key")),
+            "--user-key",
+            s(&path("user.key")),
+            "--node",
+            s(&path("identity.json")),
+            "--owner",
+            "me",
+            "--valid",
+            valid,
+        ]);
+        assert_eq!(out.status.code(), Some(2), "{valid}");
+    }
+}
+
+#[test]
 fn owner_node_and_caller_end_to_end() {
     let dir = temp_dir("e2e");
     let path = |name: &str| dir.join(name);

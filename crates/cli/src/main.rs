@@ -2,7 +2,9 @@
 //!
 //! - The owner's device: `keygen`, `policy check|sign`, `seal`, `pin`, `grant`, `revoke`,
 //!   `device endorse|retire`, and `attest` to check a node's Nitro attestation first.
-//! - A caller: `call http|derive` signs a call and can send it to a node.
+//! - A caller: `call http|derive|describe|resume` signs a call and can send it to a node.
+//! - The owner's device again, when an operation waits: `answer` a challenge, `approve` a
+//!   summary.
 //! - A node: `serve` runs a node behind a small HTTP server, its log in a JSONL file;
 //!   `node identity` prints what owners grant to; `host` runs on the parent instance of a
 //!   Nitro Enclave that runs the `enclave` node (HTTP forwarding, egress relay, log writer).
@@ -26,9 +28,11 @@ use engine::fields::Fields;
 use engine::grant::{GrantTerms, NodeIdentity};
 use engine::keys::{CallerKey, DeviceKey, DevicePublicKey, NodeKey, UserKey};
 use engine::node::{Node, SystemClock, now_ms};
+use engine::policy::ChallengeKind;
 use engine::policy::{Destination, Method, Policy, SignedPolicy};
 use engine::record::Record;
 use engine::request::Request;
+use engine::session::Pending;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -48,6 +52,8 @@ Exit codes:
   3  refused by the node (HTTP 400, 403, 404), or its attestation document refused
   4  rate limited by the node (HTTP 429)
   5  connection, transport, log or file I/O failure (HTTP 502, 503 from the node)
+  6  the operation waits for the owner (a challenge or an approval); the reply is printed:
+     `credentials answer` or `credentials approve`, then `credentials call resume`
 `credentials verify` keeps its own codes: 0 valid, 1 invalid, 2 usage or I/O.";
 
 const KEYGEN_HELP: &str = "\
@@ -107,6 +113,10 @@ enum Command {
     /// Signs a call of a caller, and optionally sends it to a node server.
     #[command(subcommand)]
     Call(CallCommand),
+    /// Answers the challenge of a waiting operation with a code, from a device of the owner.
+    Answer(AnswerArgs),
+    /// Approves the summary of a waiting operation, from a device of the owner.
+    Approve(ApproveArgs),
     /// Runs a node server.
     Serve(ServeArgs),
     /// Runs the host side of a node in an AWS Nitro Enclave (Linux parent instance only).
@@ -164,6 +174,10 @@ enum PolicyCommand {
         // Keys are base64url and may start with `-`.
         #[arg(long, value_name = "KEY", allow_hyphen_values = true)]
         device: Option<String>,
+        /// The device key file that should have signed it (the file `policy sign --device`
+        /// takes): its public key is checked as with --device.
+        #[arg(long, value_name = "FILE", conflicts_with = "device")]
+        device_key: Option<PathBuf>,
     },
     /// Validates a policy, prints its summary to stderr and writes it signed.
     Sign {
@@ -250,9 +264,10 @@ struct GrantArgs {
     /// The owner.
     #[arg(long)]
     owner: String,
-    /// How long the grant lasts, in minutes (a node shortens it to 30 days).
-    #[arg(long, value_name = "MINUTES")]
-    valid: u64,
+    /// How long the grant lasts: a number of minutes, or a number with a unit, `s`, `m`,
+    /// `h` or `d` (`90s`, `12h`, `7d`); a node shortens it to 30 days.
+    #[arg(long, value_name = "DURATION", value_parser = parse_valid)]
+    valid: Duration,
     /// Records to pin at their generations. Repeat it, or list several.
     #[arg(long = "pin", value_name = "RECORD", num_args = 1..)]
     pins: Vec<PathBuf>,
@@ -365,9 +380,6 @@ struct CallCommon {
     /// The record to use. With --send, a new record the node hands back replaces this file.
     #[arg(long)]
     record: PathBuf,
-    /// The operation of the policy.
-    #[arg(long)]
-    operation: String,
     #[command(flatten)]
     deliver: Deliver,
 }
@@ -376,6 +388,9 @@ struct CallCommon {
 struct HttpCallArgs {
     #[command(flatten)]
     common: CallCommon,
+    /// The operation of the policy.
+    #[arg(long)]
+    operation: String,
     /// The method of the caller's request; leave it out when every step sends a fixed request.
     #[arg(long)]
     method: Option<String>,
@@ -400,9 +415,24 @@ struct HttpCallArgs {
 struct DeriveCallArgs {
     #[command(flatten)]
     common: CallCommon,
+    /// The operation of the policy.
+    #[arg(long)]
+    operation: String,
     /// The input ($input of the template): @path, env:VAR or literal text.
     #[arg(long)]
     input: String,
+}
+
+#[derive(Args)]
+struct ResumeCallArgs {
+    #[command(flatten)]
+    common: CallCommon,
+    /// The operation of the call that waits.
+    #[arg(long)]
+    operation: String,
+    /// The waiting operation: the reply `call --send` printed (or its `ok` member).
+    #[arg(long, value_name = "FILE")]
+    pending: PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -411,6 +441,48 @@ enum CallCommand {
     Http(HttpCallArgs),
     /// A derive operation.
     Derive(DeriveCallArgs),
+    /// The description of a typed record: its public fields and masks, never a secret field.
+    Describe(CallCommon),
+    /// Goes on with an operation that waited, once the owner answered or approved: the same
+    /// caller, record (the one the node handed back last) and operation.
+    Resume(ResumeCallArgs),
+}
+
+#[derive(Args)]
+struct AnswerArgs {
+    /// The key file of a device of the owner.
+    #[arg(long)]
+    device: PathBuf,
+    /// The owner.
+    #[arg(long)]
+    owner: String,
+    /// The node identity JSON.
+    #[arg(long)]
+    node: PathBuf,
+    /// The waiting operation: the reply `call --send` printed (or its `ok` member).
+    #[arg(long, value_name = "FILE")]
+    pending: PathBuf,
+    /// The code: @path or env:VAR, never on the command line.
+    #[arg(long, value_name = "@PATH|env:VAR")]
+    code: String,
+    #[command(flatten)]
+    deliver: Deliver,
+}
+
+#[derive(Args)]
+struct ApproveArgs {
+    /// The key file of a device of the owner.
+    #[arg(long)]
+    device: PathBuf,
+    /// The node identity JSON.
+    #[arg(long)]
+    node: PathBuf,
+    /// The waiting operation: the reply `call --send` printed (or its `ok` member). Its
+    /// summary is printed to stderr before it is approved.
+    #[arg(long, value_name = "FILE")]
+    pending: PathBuf,
+    #[command(flatten)]
+    deliver: Deliver,
 }
 
 #[derive(Args)]
@@ -610,14 +682,39 @@ fn device_public_key(spec: &str) -> Res<DevicePublicKey> {
             .map_err(|e| Failure::io(format!("cannot read {path}: {e}")))?,
         None => spec.to_string(),
     };
-    DevicePublicKey::from_b64(text.trim())
-        .map_err(|_| Failure::usage(format!("{spec}: not a device public key")))
+    DevicePublicKey::from_b64(text.trim()).map_err(|_| {
+        Failure::usage(format!(
+            "{spec}: not a device public key (base64url, or @file holding one); the public key of a key file is `credentials pubkey device --key <file>`"
+        ))
+    })
 }
 
-fn policy_check(path: &Path, device: Option<&str>) -> Res<()> {
+/// `--valid`: minutes, or a number with a unit.
+fn parse_valid(text: &str) -> Result<Duration, String> {
+    let (number, unit) = match text.char_indices().last() {
+        Some((at, c)) if c.is_ascii_alphabetic() => (text.get(..at).unwrap_or(""), c),
+        _ => (text, 'm'),
+    };
+    let seconds_per = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
+        _ => return Err(format!("{text:?}: the unit is s, m, h or d")),
+    };
+    let count: u64 = number
+        .parse()
+        .map_err(|_| format!("{text:?}: expected minutes, or a number with s, m, h or d"))?;
+    if count == 0 {
+        return Err(format!("{text:?}: a grant lasts more than zero"));
+    }
+    Ok(Duration::from_secs(count.saturating_mul(seconds_per)))
+}
+
+fn policy_check(path: &Path, device: Option<&str>, device_key_file: Option<&Path>) -> Res<()> {
     let policy = match read_policy_file(path)? {
         PolicyFile::Unsigned(policy) => {
-            if device.is_some() {
+            if device.is_some() || device_key_file.is_some() {
                 return Err(Failure::usage(format!(
                     "{}: this policy is not signed, so --device has nothing to check",
                     path.display()
@@ -630,9 +727,13 @@ fn policy_check(path: &Path, device: Option<&str>) -> Res<()> {
             policy
         }
         PolicyFile::Signed(signed) => {
-            match device {
-                Some(spec) => {
-                    let key = device_public_key(spec)?;
+            let key = match (device, device_key_file) {
+                (Some(spec), _) => Some(device_public_key(spec)?),
+                (None, Some(file)) => Some(device_key(file)?.public()),
+                (None, None) => None,
+            };
+            match key {
+                Some(key) => {
                     signed
                         .verify(&key)
                         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -791,8 +892,7 @@ fn grant(args: &GrantArgs) -> Res<()> {
             ));
         }
     }
-    let minutes = Duration::from_secs(args.valid.saturating_mul(60));
-    let mut terms = GrantTerms::new(&args.owner, minutes);
+    let mut terms = GrantTerms::new(&args.owner, args.valid);
     if args.no_successor {
         terms = terms.without_successor();
     }
@@ -904,18 +1004,33 @@ fn http_body(args: &HttpCallArgs) -> Res<Body> {
     Ok(Body::http(request))
 }
 
-fn call(common: &CallCommon, body: Body) -> Res<()> {
+/// Reads a waiting operation: the reply of `call --send` as it was printed, or its `ok`.
+fn read_pending(path: &Path) -> Res<Pending> {
+    let value = files::read_json_value(path)?;
+    let value = match value.get("ok") {
+        Some(ok) => ok.clone(),
+        None => value,
+    };
+    files::from_json_value(path, value)
+}
+
+/// The kind and id of the operation a `/call` reply says waits, if it does.
+fn waiting(answer: &Value) -> Option<(String, String)> {
+    let ok = answer.get("ok")?;
+    let kind = ok.get("kind")?.as_str()?;
+    if kind != "challenge" && kind != "approval_required" {
+        return None;
+    }
+    let id = ok.get("id").and_then(Value::as_str).unwrap_or("");
+    Some((kind.to_string(), id.to_string()))
+}
+
+fn call(common: &CallCommon, operation: &str, body: Body) -> Res<()> {
     let key = caller_key(&common.caller_key)?;
     let node: NodeIdentity = files::read_json(&common.node)?;
     let record: Record = files::read_json(&common.record)?;
     let call = key
-        .sign_call(
-            &common.caller,
-            &node.log_key,
-            record,
-            &common.operation,
-            body,
-        )
+        .sign_call(&common.caller, &node.log_key, record, operation, body)
         .map_err(engine("cannot sign the call"))?;
     if let Some(out) = &common.deliver.out {
         files::write_json(out, &call)?;
@@ -930,8 +1045,11 @@ fn call(common: &CallCommon, body: Body) -> Res<()> {
     let json = serde_json::to_vec(&call).map_err(|e| format!("cannot encode JSON: {e}"))?;
     let reply = client::request(url, "POST", "/call", Some(&json))?;
     println!("{}", String::from_utf8_lossy(&reply.body));
-    if let Ok(answer) = serde_json::from_slice::<Value>(&reply.body)
-        && let Some(record) = answer.get("record").filter(|r| !r.is_null())
+    let answer = serde_json::from_slice::<Value>(&reply.body).ok();
+    if let Some(record) = answer
+        .as_ref()
+        .and_then(|a| a.get("record"))
+        .filter(|r| !r.is_null())
     {
         let record: Record = serde_json::from_value(record.clone())
             .map_err(|e| format!("the node handed back a malformed record: {e}"))?;
@@ -942,7 +1060,72 @@ fn call(common: &CallCommon, body: Body) -> Res<()> {
             common.record.display()
         );
     }
-    reply.check(url)
+    reply.check(url)?;
+    if let Some((kind, id)) = answer.as_ref().and_then(waiting) {
+        let next = if kind == "challenge" {
+            "credentials answer"
+        } else {
+            "credentials approve"
+        };
+        return Err(Failure::new(
+            files::exit::PENDING,
+            format!(
+                "the operation waits for the owner ({kind}, id {id}): save the reply, have a device of the owner run `{next} --pending <reply>`, then `credentials call resume --pending <reply>`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn answer(args: &AnswerArgs) -> Res<()> {
+    let device = device_key(&args.device)?;
+    let node: NodeIdentity = files::read_json(&args.node)?;
+    let Pending::Challenge { id, challenge, .. } = read_pending(&args.pending)? else {
+        return Err(Failure::usage(format!(
+            "{}: the operation waits for an approval, not a code: use `credentials approve`",
+            args.pending.display()
+        )));
+    };
+    if challenge == ChallengeKind::External {
+        return Err(Failure::usage(format!(
+            "{}: an external challenge is answered in the other app, not with a code; resume the call",
+            args.pending.display()
+        )));
+    }
+    let code = files::secret_value(&args.code)?;
+    let answer = device
+        .answer_challenge(&node, &args.owner, id, &code, now_ms())
+        .map_err(engine("cannot answer the challenge"))?;
+    deliver(&answer, &args.deliver, "/answer")
+}
+
+fn approve(args: &ApproveArgs) -> Res<()> {
+    let device = device_key(&args.device)?;
+    let node: NodeIdentity = files::read_json(&args.node)?;
+    let Pending::ApprovalRequired { summary, .. } = read_pending(&args.pending)? else {
+        return Err(Failure::usage(format!(
+            "{}: the operation waits for a code, not an approval: use `credentials answer`",
+            args.pending.display()
+        )));
+    };
+    if summary.node != node.log_key {
+        return Err(Failure::usage(format!(
+            "{}: the summary is for another node than {}",
+            args.pending.display(),
+            args.node.display()
+        )));
+    }
+    let shown = serde_json::to_string_pretty(&summary)
+        .map_err(|e| format!("cannot encode the summary: {e}"))?;
+    eprintln!("approving:\n{shown}");
+    let now = now_ms();
+    if now < summary.created_ms || now >= summary.expires_ms {
+        return Err("the summary is not open now: it lapsed, or the clocks disagree".into());
+    }
+    let approval = device
+        .approve(&summary, now)
+        .map_err(engine("cannot approve"))?;
+    deliver(&approval, &args.deliver, "/approve")
 }
 
 fn node_identity(key: Option<&Path>, url: Option<&str>, out: Option<&Path>) -> Res<()> {
@@ -972,9 +1155,11 @@ fn run(command: Command) -> Res<()> {
     match command {
         Command::Keygen { kind, out } => keygen(kind, &out),
         Command::Pubkey { kind, key } => pubkey(kind, &key),
-        Command::Policy(PolicyCommand::Check { policy, device }) => {
-            policy_check(&policy, device.as_deref())
-        }
+        Command::Policy(PolicyCommand::Check {
+            policy,
+            device,
+            device_key,
+        }) => policy_check(&policy, device.as_deref(), device_key.as_deref()),
         Command::Policy(PolicyCommand::Sign {
             policy,
             device,
@@ -1021,12 +1206,21 @@ fn run(command: Command) -> Res<()> {
         Command::Device(command) => device_change(&command),
         Command::Call(CallCommand::Http(args)) => {
             let body = http_body(&args)?;
-            call(&args.common, body)
+            call(&args.common, &args.operation, body)
         }
         Command::Call(CallCommand::Derive(args)) => {
             let input = files::data_value(&args.input)?;
-            call(&args.common, Body::derive(&input))
+            call(&args.common, &args.operation, Body::derive(&input))
         }
+        Command::Call(CallCommand::Describe(common)) => {
+            call(&common, engine::caller::DESCRIBE, Body::describe())
+        }
+        Command::Call(CallCommand::Resume(args)) => {
+            let id = read_pending(&args.pending)?.id();
+            call(&args.common, &args.operation, Body::resume(id))
+        }
+        Command::Answer(args) => answer(&args),
+        Command::Approve(args) => approve(&args),
         Command::Serve(args) => serve::serve(&serve::Config {
             key: args.key,
             log: args.log,
