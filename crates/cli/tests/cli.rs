@@ -688,7 +688,7 @@ fn policy_errors_name_the_place_in_the_document() {
                 {"do": "return"}]}]}"#,
     );
     assert!(
-        stderr.contains("operations[0].steps[1].steps[0]: unknown field `nope`"),
+        stderr.contains("operations[0].steps[1].steps[0].nope: unknown field `nope`"),
         "{stderr}"
     );
     let _ = std::fs::remove_dir_all(&dir);
