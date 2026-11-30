@@ -481,8 +481,7 @@ jobs:
         shell: bash
         run: |
           . build/remap.sh "$PWD"
-          printf 'CARGO_ENCODED_RUSTFLAGS=%s
-' "${CARGO_ENCODED_RUSTFLAGS//$''/ }"
+          printf '%s' "$CARGO_ENCODED_RUSTFLAGS" | tr '\037' ' '; echo
           cargo build --release --locked -p cli
           binary=target/release/credentials.exe
           found=0
