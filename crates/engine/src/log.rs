@@ -5,11 +5,13 @@
 //! [`LogSink`] confirmed the entry: the act needs a [`Confirmed`], and only [`Log::commit`]
 //! makes one, after the sink returned `Ok`.
 //!
-//! An entry has a public part ([`Public`]: its position, time, a blinded owner tag, a
+//! An entry has a public part ([`Public`]: its position, time, an owner tag, a
 //! retention class and the hash of its body), which the node signs and the chain runs over,
 //! and a body ([`Content`]: the owner, record, caller and act), sealed under a log key of the
 //! owner that the sink keeps apart from the chain ([`KeyRecord`]). Deleting a body, or the
-//! key of an owner, erases what it held while the chain still verifies.
+//! key of an owner, makes what it held unreadable in that store while the chain still
+//! verifies; a copy of the key made before still opens it, and [`Log::resume`] refuses a log
+//! with an entry it cannot open.
 //!
 //! The body also chains each entry to the previous entry of the same owner (`owner_prev`), so
 //! an owner can verify its own entries without the entries of other owners
@@ -44,7 +46,7 @@ const BODY_DOMAIN: &[u8] = b"entry-body/v1\0";
 const HEAD_DOMAIN: &[u8] = b"head/v1\0";
 const KEY_WRAP_INFO: &[u8] = b"log-key-wrap/v1\0";
 const TAG_KEY_INFO: &[u8] = b"log-tag/v1\0";
-/// Length of the blinded owner tag of an entry.
+/// Length of the owner tag of an entry.
 pub const TAG_LEN: usize = 16;
 const BODY_KEY_INFO: &[u8] = b"log-body/v1\0";
 
@@ -626,12 +628,13 @@ fn entry_of(public: &Public, content: Content) -> Entry {
 }
 
 /// The key an owner's log entries are sealed under, kept by the sink outside the chain
-/// ([`LogSink::put_key`]). It is wrapped under a key only the node holds. Deleting it erases
-/// every entry of the owner, in every copy of the log, while the chain still verifies.
+/// ([`LogSink::put_key`]). It is wrapped under a key only the node holds. Deleting it makes
+/// every entry of the owner unreadable in that store while the chain still verifies; a copy
+/// of the record made before still opens them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyRecord {
-    /// The key id, which the blinded tag of each entry carries.
+    /// The key id: [`Log::key_id`] names it, to delete the record.
     #[serde(with = "b64_array")]
     pub kid: [u8; 12],
     /// The owner and the key, sealed under the node's key wrapping key.

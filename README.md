@@ -333,11 +333,11 @@ Each entry is signed by the node and chained twice: to the entry before it, and 
 previous entry of the same owner. An owner can check its own entries without anyone else's,
 and a signed checkpoint (`SignedHead`) fixes the head so a cut tail shows.
 
-An entry has a public part (its position, time, a blinded owner tag and the hash of its body),
+An entry has a public part (its position, time, an owner tag and the hash of its body),
 which the signature and the chain cover, and a body (owner, record, caller, act and the link to
 the owner's previous entry) sealed under a log key of the owner. The sink keeps those keys
-apart from the entries: deleting one erases that owner's history, in every copy, while the
-chain still verifies.
+apart from the entries: deleting one makes that owner's history unreadable in the live store,
+while the chain still verifies. A backup of the keys made before still opens it.
 
 ```mermaid
 flowchart LR

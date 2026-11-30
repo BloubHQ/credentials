@@ -15,8 +15,10 @@ before 1.0, minor versions may break formats and APIs.
   a verifier must read. The sink keeps the owners' keys apart from the entries
   (`LogSink::put_key`, `log::KeyRecord`, wrapped under a key derived from the node key;
   `credentials serve` writes them to `<log>.keys.jsonl`, and the relay sends them to the host
-  as `LogMessage::Key`). Deleting an owner's key record erases that owner's entries in every
-  copy while the chain still verifies; a deleted body (`SignedEntry::erased`) is counted by
+  as `LogMessage::Key`). Deleting an owner's key record from the live store makes that
+  owner's entries unreadable there while the chain still verifies; a copy of the key file
+  made before (a backup) still opens them, and a restart refuses the log until an erasure is
+  logged (#56 PR 3); a deleted body (`SignedEntry::erased`) is counted by
   `ChainVerifier::erased`, not a break. The tag of an owner's n-th entry is
   HMAC-SHA256(T, n) cut to 16 bytes, T derived from the owner's log key: entries of one owner
   do not look alike to anyone without that key, and a restart finds each entry's owner with
