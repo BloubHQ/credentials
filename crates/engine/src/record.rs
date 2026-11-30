@@ -164,9 +164,15 @@ impl Record {
     ///
     /// let record = Record::seal(&user_key, "github", "alice", policy, &values)?;
     ///
-    /// // The record is what applications hold and send: the value is not in it.
+    /// // The record is what applications hold and send: the value is not in it, in clear or
+    /// // encoded (the first 15 bytes in base64, either alphabet, are 20 fixed characters).
     /// let json = serde_json::to_string(&record)?;
     /// assert!(!json.contains("not-a-real-token"));
+    /// use base64::Engine as _;
+    /// use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+    /// for alphabet in [STANDARD_NO_PAD, URL_SAFE_NO_PAD] {
+    ///     assert!(!json.contains(&alphabet.encode(b"not-a-real-toke")));
+    /// }
     /// # Ok(())
     /// # }
     /// ```
