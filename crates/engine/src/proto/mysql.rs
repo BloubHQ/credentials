@@ -1,15 +1,16 @@
 //! A MySQL client (client/server protocol 4.1): TLS before anything but the server's greeting,
-//! `caching_sha2_password` only, and statements prepared with every parameter bound.
+//! `caching_sha2_password` (and MariaDB's `client_ed25519`) only, and statements prepared with
+//! every parameter bound.
 //!
 //! What it refuses, and why:
 //!
 //! - a server whose greeting does not offer TLS (`CLIENT_SSL`), or that sends anything after
 //!   its greeting before the handshake (it would be read as if it came over TLS); the user
 //!   name, like everything else of the sign-in, goes only over TLS;
-//! - every authentication plugin but `caching_sha2_password`: `mysql_native_password` is
-//!   SHA-1 over a nonce the server chooses (a captured exchange is an offline dictionary
-//!   attack), `mysql_clear_password` and `sha256_password` hand the server the password
-//!   whatever it proved, and an auth switch to any of them is a downgrade;
+//! - every authentication plugin but `caching_sha2_password` and `client_ed25519`:
+//!   `mysql_native_password` is SHA-1 over a nonce the server chooses, `mysql_clear_password`
+//!   and `sha256_password` hand the server the password whatever it proved, and an auth switch
+//!   to any of them is a downgrade;
 //! - a request for a local file (`LOCAL INFILE`): the node never offers `CLIENT_LOCAL_FILES`;
 //! - more than one statement or result set: `CLIENT_MULTI_STATEMENTS` and
 //!   `CLIENT_MULTI_RESULTS` are never offered, so the SQL of a rule is one statement.
@@ -19,6 +20,13 @@
 //! (full authentication), which the node sends over the TLS it already verified. That is the
 //! same trust as a password sent over TLS anywhere: the certificate of the destination's host
 //! is what authenticates the server.
+//!
+//! `client_ed25519` (MariaDB, which has no `caching_sha2_password`) is taken once, by an auth
+//! switch: the node signs the server's 32-byte nonce with Ed25519 under the key MariaDB derives
+//! from the password (its expanded secret key is `SHA512(password)`). The server keeps only the
+//! public key, and the password never leaves the node. Like every proof made from a password
+//! alone, a signature lets whoever reads it (the server, or anyone past the TLS) test guesses of
+//! the password offline; it does not let them sign in or learn it otherwise.
 
 use ring::digest;
 use zeroize::Zeroizing;
@@ -34,8 +42,10 @@ const SPLIT: usize = 0xff_ffff;
 const MAX_COLUMNS: usize = 4096;
 /// The character set the node asks for: `utf8mb4_general_ci`.
 const CHARSET: u8 = 45;
-/// The only authentication plugin the node answers.
+/// The authentication plugin the node offers.
 pub const PLUGIN: &str = "caching_sha2_password";
+/// MariaDB's plugin, which the node takes when the server switches to it.
+pub const ED25519: &str = "client_ed25519";
 
 // Capability flags (`CLIENT_*`).
 const LONG_PASSWORD: u32 = 0x0000_0001;
@@ -79,18 +89,15 @@ fn refused_plugin(plugin: &[u8], switched: bool) -> &'static str {
     }
     match plugin {
         b"mysql_native_password" => {
-            "the account signs in with mysql_native_password (MySQL 5.7, Aurora MySQL 2, MariaDB, or an account created with it); the node signs in with caching_sha2_password only: ALTER USER ... IDENTIFIED WITH caching_sha2_password BY '...' (MariaDB has no caching_sha2_password)"
-        }
-        b"client_ed25519" => {
-            "the account signs in with MariaDB's client_ed25519, which the node does not offer; the node signs in with caching_sha2_password only (MariaDB has no caching_sha2_password)"
+            "the account signs in with mysql_native_password (MySQL 5.7, Aurora MySQL 2, MariaDB, or an account created with it); the node signs in with caching_sha2_password or client_ed25519 only: ALTER USER ... IDENTIFIED WITH caching_sha2_password BY '...' on MySQL, ALTER USER ... IDENTIFIED VIA ed25519 USING PASSWORD('...') on MariaDB"
         }
         b"mysql_clear_password" => {
-            "the server asks for the password in the clear (mysql_clear_password); the node signs in with caching_sha2_password only"
+            "the server asks for the password in the clear (mysql_clear_password); the node signs in with caching_sha2_password or client_ed25519 only"
         }
         b"sha256_password" => {
-            "the account signs in with sha256_password; the node signs in with caching_sha2_password only: ALTER USER ... IDENTIFIED WITH caching_sha2_password BY '...'"
+            "the account signs in with sha256_password; the node signs in with caching_sha2_password or client_ed25519 only: ALTER USER ... IDENTIFIED WITH caching_sha2_password BY '...'"
         }
-        _ => "the server asks for another mechanism than caching_sha2_password",
+        _ => "the server asks for another mechanism than caching_sha2_password or client_ed25519",
     }
 }
 
@@ -310,6 +317,17 @@ pub fn scramble(password: &[u8], nonce: &[u8]) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(one.iter().zip(three.as_ref()).map(|(a, b)| a ^ b).collect())
 }
 
+/// The proof of `client_ed25519`: the Ed25519 signature of `nonce` under the key whose expanded
+/// secret is `SHA512(password)` (MariaDB signs with the password where Ed25519 has a seed).
+pub fn ed25519(password: &[u8], nonce: &[u8]) -> [u8; 64] {
+    use ed25519_dalek::hazmat::{ExpandedSecretKey, raw_sign};
+    use sha2::{Digest, Sha512};
+    let expanded: Zeroizing<[u8; 64]> = Zeroizing::new(Sha512::digest(password).into());
+    let key = ExpandedSecretKey::from_bytes(&expanded);
+    let public = ed25519_dalek::VerifyingKey::from(&key);
+    raw_sign::<Sha512>(&key, nonce, &public).to_bytes()
+}
+
 /// What a statement gave.
 pub struct Rows {
     /// `{"columns": [...], "rows": [[...]], "affected": n}`, or `{"error": {"code", "state",
@@ -369,6 +387,9 @@ impl<'s> Client<'s> {
         response.push(0);
         client.write(&response)?;
         let mut switched = false;
+        // The plugin the server now speaks: the messages of caching_sha2_password (and its
+        // request for the password) are taken only while it is that one.
+        let mut sha2 = true;
         loop {
             let reply = client.read()?;
             match reply.first() {
@@ -378,7 +399,7 @@ impl<'s> Client<'s> {
                         rule: "the server refused the sign-in",
                     });
                 }
-                Some(0x01) => match reply.get(1) {
+                Some(0x01) if sha2 => match reply.get(1) {
                     // Fast authentication succeeded: an OK follows.
                     Some(0x03) if reply.len() == 2 => {}
                     // Full authentication: the password itself, over the TLS already verified.
@@ -393,11 +414,25 @@ impl<'s> Client<'s> {
                     // An auth switch: only to the same plugin, once, with a new nonce.
                     let mut p = Le(reply.get(1..).unwrap_or_default());
                     let plugin = p.cstring()?;
-                    if plugin != PLUGIN.as_bytes() || switched {
+                    let to_ed25519 = plugin == ED25519.as_bytes();
+                    if !(plugin == PLUGIN.as_bytes() || to_ed25519) || switched {
                         return Err(untrusted(refused_plugin(plugin, switched)));
                     }
                     switched = true;
                     let data = p.rest();
+                    if to_ed25519 {
+                        sha2 = false;
+                        // 32 bytes, maybe followed by a NUL (a nonce may itself end in one).
+                        let nonce = match data.len() {
+                            32 => data,
+                            _ => data.strip_suffix(&[0]).unwrap_or(data),
+                        };
+                        if nonce.len() != 32 {
+                            return Err(invalid("a client_ed25519 nonce that is not 32 bytes"));
+                        }
+                        client.write(&ed25519(password, nonce))?;
+                        continue;
+                    }
                     let nonce = data.strip_suffix(&[0]).unwrap_or(data);
                     if nonce.len() != 20 {
                         return Err(invalid("a scramble nonce that is not 20 bytes"));
