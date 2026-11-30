@@ -5,9 +5,9 @@
 #
 # Sets REMAP_PATHS (the build machine's paths: ROOT, the checkout; CARGO_HOME; RUSTUP_HOME) and
 # exports RUSTFLAGS (and, outside Windows, CFLAGS) remapping them to /src, /cargo and /rustup,
-# so the binaries do not carry them. On Windows (Git Bash, MSYS) rustc sees C:/... paths: the prefixes are given in that
-# form, since a /c/... prefix matches nothing (measured on #48: the registry paths stayed in
-# the Windows binary).
+# so the binaries do not carry them. On Windows (Git Bash, MSYS) rustc sees C:/... paths: the
+# prefixes are given in that form, since a /c/... prefix matches nothing (measured on #123:
+# the registry paths stayed in the Windows binary).
 
 # The native form of a path.
 remap_native() {
