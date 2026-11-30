@@ -716,14 +716,18 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         let seal = SealSecret::of(&key);
         let state_key = crate::limits::StateKey::of(&key);
         let log = Log::resume(key, entries, keys)?;
+        // Every entry opens: `resume` refuses a log with one that does not.
+        let opened = log.open_all(entries)?;
         let node = Self::with_log(log, seal, state_key, sink, clock);
         {
             let mut state = node.lock()?;
             // Something signed in the very millisecond of the restart may predate it.
             state.started_ms = state.started_ms.saturating_add(1);
-            for signed in entries {
-                let Some(opened) = state.log.open(signed)? else {
-                    continue;
+            for (signed, opened) in entries.iter().zip(opened) {
+                let Some(opened) = opened else {
+                    return Err(Error::LogUnreadable {
+                        seq: signed.public.seq,
+                    });
                 };
                 let e = &opened;
                 match &e.event {
@@ -934,17 +938,16 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         self.lock()?.log.checkpoint(now)
     }
 
-    /// `entries` of this node's log with their content, as the operator reads them; an
-    /// erased entry is left out.
+    /// `entries` of this node's log (all of them, from the first) with their content, as the
+    /// operator reads them; an erased entry is left out.
     pub fn open_log(&self, entries: &[SignedEntry]) -> Result<Vec<crate::log::Entry>> {
-        let state = self.lock()?;
-        let mut out = Vec::with_capacity(entries.len());
-        for signed in entries {
-            if let Some(entry) = state.log.open(signed)? {
-                out.push(entry);
-            }
-        }
-        Ok(out)
+        Ok(self
+            .lock()?
+            .log
+            .open_all(entries)?
+            .into_iter()
+            .flatten()
+            .collect())
     }
 
     /// The entries of `owner` among `entries`, each with the key of its body: what the
@@ -964,13 +967,12 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         S: AsRef<[SignedEntry]>,
     {
         let state = self.lock()?;
-        let mut out = Vec::new();
-        for signed in state.sink.as_ref() {
-            if let Some(entry) = state.log.open(signed)? {
-                out.push(entry);
-            }
-        }
-        Ok(out)
+        Ok(state
+            .log
+            .open_all(state.sink.as_ref())?
+            .into_iter()
+            .flatten()
+            .collect())
     }
 
     /// The entries of `owner` among `entries`, each with the key of its body: what the

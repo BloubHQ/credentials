@@ -347,8 +347,12 @@ fn the_old_node_refuses_every_act_after_the_hand_over_and_a_fork_breaks_the_chai
 
     // A fork: an entry the old node's key signs after its hand-over. The node itself writes
     // none (above); someone holding its key, or its log resumed elsewhere, could.
-    let mut log =
-        engine::log::Log::resume(NodeKey::from_bytes(&mut w.old_key.clone()), &old, &[]).unwrap();
+    let mut log = engine::log::Log::resume(
+        NodeKey::from_bytes(&mut w.old_key.clone()),
+        &old,
+        &keys(&w.old),
+    )
+    .unwrap();
     let mut sink = MemorySink::new();
     log.commit(
         &mut sink,
@@ -366,8 +370,12 @@ fn the_old_node_refuses_every_act_after_the_hand_over_and_a_fork_breaks_the_chai
     );
     // A `continue` the old key signs, naming itself: the hand-over named another successor.
     let mut sink = MemorySink::new();
-    let mut log =
-        engine::log::Log::resume(NodeKey::from_bytes(&mut w.old_key.clone()), &old, &[]).unwrap();
+    let mut log = engine::log::Log::resume(
+        NodeKey::from_bytes(&mut w.old_key.clone()),
+        &old,
+        &keys(&w.old),
+    )
+    .unwrap();
     log.commit(
         &mut sink,
         now(&w),

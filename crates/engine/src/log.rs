@@ -44,6 +44,8 @@ const BODY_DOMAIN: &[u8] = b"entry-body/v1\0";
 const HEAD_DOMAIN: &[u8] = b"head/v1\0";
 const KEY_WRAP_INFO: &[u8] = b"log-key-wrap/v1\0";
 const TAG_KEY_INFO: &[u8] = b"log-tag/v1\0";
+/// Length of the blinded owner tag of an entry.
+pub const TAG_LEN: usize = 16;
 const BODY_KEY_INFO: &[u8] = b"log-body/v1\0";
 
 /// What an entry records, inside its sealed [`Content`]. The details of a use (where it
@@ -496,9 +498,10 @@ pub struct Public {
     pub prev: [u8; 32],
     /// Time of the entry, Unix milliseconds; never less than the time before it.
     pub time_ms: u64,
-    /// The owner, blinded: the node's key id of the owner, encrypted under a key only the
-    /// node holds with the sequence number as nonce, so two entries of one owner do not look
-    /// alike. Empty for an entry of the node itself.
+    /// The owner, blinded: HMAC-SHA256 (first 16 bytes) of the owner's entry count before
+    /// this entry, under a tag key derived from the owner's log key. Two entries of one owner
+    /// do not look alike, and once the owner's log key is deleted nobody can link them. Empty
+    /// for an entry of the node itself.
     #[serde(with = "b64_vec")]
     pub tag: Vec<u8>,
     /// The retention class of the entry, a word the operator defines.
@@ -649,21 +652,20 @@ impl Drop for KeyContent {
     }
 }
 
-/// The owner of an entry and the key of its body.
-type EntryKey<'a> = (&'a str, Secret<[u8; 32]>);
-
 struct OwnerKey {
     kid: [u8; 12],
     key: Secret<[u8; 32]>,
+    /// The key of the owner's tags, derived from `key`.
+    tag: Secret<[u8; 32]>,
+    /// The number of the owner's entries in the chain so far: the input of the next tag.
+    next: u64,
 }
 
-/// The keys of the log of a node: the key wrapping and tag keys (from the node key), and
-/// the log key of each owner.
+/// The keys of the log of a node: the key wrapping key (from the node key), and the log key
+/// of each owner.
 struct LogKeys {
     wrap: Secret<[u8; 32]>,
-    tag: Secret<[u8; 32]>,
     by_owner: HashMap<String, OwnerKey>,
-    by_kid: HashMap<[u8; 12], String>,
 }
 
 fn hkdf(ikm: &[u8], info: &[&[u8]]) -> Result<Secret<[u8; 32]>> {
@@ -674,40 +676,56 @@ fn hkdf(ikm: &[u8], info: &[&[u8]]) -> Result<Secret<[u8; 32]>> {
     Ok(key)
 }
 
-fn seq_nonce(seq: u64) -> Nonce {
-    let mut nonce = [0u8; 12];
-    for (to, from) in nonce.iter_mut().skip(4).zip(seq.to_be_bytes()) {
-        *to = from;
-    }
-    Nonce::from(nonce)
-}
-
 fn body_aad(seq: u64, tag: &[u8]) -> Vec<u8> {
     let mut aad = seq.to_be_bytes().to_vec();
     aad.extend_from_slice(tag);
     aad
 }
 
+impl OwnerKey {
+    fn new(kid: [u8; 12], key: Secret<[u8; 32]>) -> Result<Self> {
+        let tag = hkdf(key.expose().as_slice(), &[TAG_KEY_INFO])?;
+        Ok(Self {
+            kid,
+            key,
+            tag,
+            next: 0,
+        })
+    }
+
+    /// The tag of the owner's entry number `n` (from 0).
+    fn tag(&self, n: u64) -> Result<[u8; TAG_LEN]> {
+        use hmac::{KeyInit as _, Mac as _};
+        let mut mac = hmac::Hmac::<Sha256>::new_from_slice(self.tag.expose().as_slice())
+            .map_err(|_| Error::KeyInvalid)?;
+        mac.update(&n.to_be_bytes());
+        let full: [u8; 32] = mac.finalize().into_bytes().into();
+        let mut tag = [0u8; TAG_LEN];
+        for (to, from) in tag.iter_mut().zip(full) {
+            *to = from;
+        }
+        Ok(tag)
+    }
+
+    /// The key of the owner's entry `seq`.
+    fn entry_key(&self, seq: u64) -> Result<Secret<[u8; 32]>> {
+        hkdf(
+            self.key.expose().as_slice(),
+            &[BODY_KEY_INFO, &seq.to_be_bytes()],
+        )
+    }
+}
+
 impl LogKeys {
     fn of(node: &NodeKey) -> Self {
         let bytes = node.to_bytes();
-        let derive = |info: &[u8]| {
-            let mut hash = Sha256::new();
-            hash.update(info);
-            hash.update(bytes.as_slice());
-            Secret::new(hash.finalize().into())
-        };
+        let mut hash = Sha256::new();
+        hash.update(KEY_WRAP_INFO);
+        hash.update(bytes.as_slice());
         Self {
-            wrap: derive(KEY_WRAP_INFO),
-            tag: derive(TAG_KEY_INFO),
+            wrap: Secret::new(hash.finalize().into()),
             by_owner: HashMap::new(),
-            by_kid: HashMap::new(),
         }
-    }
-
-    fn insert(&mut self, owner: String, kid: [u8; 12], key: Secret<[u8; 32]>) {
-        self.by_kid.insert(kid, owner.clone());
-        self.by_owner.insert(owner, OwnerKey { kid, key });
     }
 
     /// Takes the key records the sink holds.
@@ -727,8 +745,8 @@ impl LogKeys {
             );
             let content: KeyContent =
                 serde_json::from_slice(&plain).map_err(|_| Error::Encoding)?;
-            let key = Secret::new(content.key);
-            self.insert(content.owner.clone(), record.kid, key);
+            let key = OwnerKey::new(record.kid, Secret::new(content.key))?;
+            self.by_owner.insert(content.owner.clone(), key);
         }
         Ok(())
     }
@@ -756,51 +774,58 @@ impl LogKeys {
                 },
             )
             .map_err(|_| Error::Encoding)?;
+        let key = OwnerKey::new(kid, key)?;
         sink.put_key(&KeyRecord {
             kid,
             sealed: SealedDetail { nonce, ct },
         })?;
-        self.insert(owner.to_string(), kid, key);
+        self.by_owner.insert(owner.to_string(), key);
         Ok(())
     }
+}
 
-    fn tag(&self, kid: &[u8; 12], seq: u64) -> Result<Vec<u8>> {
-        use chacha20poly1305::aead::Aead;
-        detail_cipher(&self.tag)?
-            .encrypt(&seq_nonce(seq), kid.as_slice())
-            .map_err(|_| Error::Encoding)
+/// Finds whose entry is which, walking a chain from its first entry: an owner's n-th entry
+/// carries the tag of `n` under that owner's tag key, so a map from the next tag of each owner
+/// to the owner answers each entry with one lookup.
+struct Walk<'a> {
+    expected: HashMap<[u8; TAG_LEN], (&'a str, &'a OwnerKey, u64)>,
+}
+
+/// What a walk finds for one entry.
+enum Found<'a> {
+    /// An entry of the node itself, open.
+    Node(&'a Content),
+    /// An entry of `owner`, the `n`-th, with its key.
+    Owner(&'a str, &'a OwnerKey, u64),
+    /// An owner's entry whose owner the node holds no key for.
+    Unknown,
+}
+
+impl<'a> Walk<'a> {
+    fn new(keys: &'a LogKeys) -> Result<Self> {
+        let mut expected = HashMap::with_capacity(keys.by_owner.len());
+        for (owner, key) in &keys.by_owner {
+            expected.insert(key.tag(0)?, (owner.as_str(), key, 0));
+        }
+        Ok(Self { expected })
     }
 
-    fn untag(&self, tag: &[u8], seq: u64) -> Option<[u8; 12]> {
-        use chacha20poly1305::aead::Aead;
-        let kid = detail_cipher(&self.tag)
-            .ok()?
-            .decrypt(&seq_nonce(seq), tag)
-            .ok()?;
-        kid.try_into().ok()
-    }
-
-    /// The key of the entry `seq` of the owner whose log key is `key`.
-    fn entry_key(key: &Secret<[u8; 32]>, seq: u64) -> Result<Secret<[u8; 32]>> {
-        hkdf(
-            key.expose().as_slice(),
-            &[BODY_KEY_INFO, &seq.to_be_bytes()],
-        )
-    }
-
-    /// The key of the owner's entry `public`, or `None` when the node holds no key for it
-    /// (erased).
-    fn key_of(&self, public: &Public) -> Result<Option<EntryKey<'_>>> {
-        let Some(kid) = self.untag(&public.tag, public.seq) else {
-            return Ok(None);
+    fn find<'e>(&mut self, signed: &'e SignedEntry) -> Result<Found<'e>>
+    where
+        'a: 'e,
+    {
+        if let Some(content) = signed.open_content() {
+            return Ok(Found::Node(content));
+        }
+        let Ok(tag) = <[u8; TAG_LEN]>::try_from(signed.public.tag.as_slice()) else {
+            return Ok(Found::Unknown);
         };
-        let Some(owner) = self.by_kid.get(&kid) else {
-            return Ok(None);
+        let Some((owner, key, n)) = self.expected.remove(&tag) else {
+            return Ok(Found::Unknown);
         };
-        let Some(key) = self.by_owner.get(owner) else {
-            return Ok(None);
-        };
-        Ok(Some((owner, Self::entry_key(&key.key, public.seq)?)))
+        let next = n.checked_add(1).ok_or(Error::LogMismatch)?;
+        self.expected.insert(key.tag(next)?, (owner, key, next));
+        Ok(Found::Owner(owner, key, n))
     }
 }
 
@@ -943,7 +968,8 @@ pub struct Log {
     head: [u8; 32],
     last_time: u64,
     owner_heads: HashMap<String, [u8; 32]>,
-    pending: Option<SignedEntry>,
+    /// An entry the sink did not confirm, and its owner.
+    pending: Option<(SignedEntry, String)>,
 }
 
 impl Log {
@@ -963,6 +989,8 @@ impl Log {
 
     /// Continues the chain of `entries` (all of them, from seq 0), which `key` signed, with
     /// the owners' log keys the sink holds. Use it after a restart, with what the sink holds.
+    /// Every entry must open: one whose body or owner's key is gone is
+    /// [`Error::LogUnreadable`], since a node restored without it would forget what it held.
     ///
     /// A node that took over from a predecessor starts its chain with an [`Event::Continue`]
     /// entry that chains to the predecessor's hand-over: its `entries` start there.
@@ -977,11 +1005,39 @@ impl Log {
         }
         let mut log = Self::new(key);
         log.keys.load(keys)?;
-        for signed in entries {
-            if let Some(entry) = log.open(signed)? {
-                log.owner_heads.insert(entry.owner, signed.hash()?);
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        {
+            let mut walk = Walk::new(&log.keys)?;
+            for signed in entries {
+                let unreadable = Error::LogUnreadable {
+                    seq: signed.public.seq,
+                };
+                match walk.find(signed)? {
+                    Found::Node(_) => {}
+                    Found::Owner(owner, key, n) => {
+                        let Some(Body::Sealed(sealed)) = &signed.body else {
+                            return Err(unreadable);
+                        };
+                        let content = open_sealed(
+                            &key.entry_key(signed.public.seq)?,
+                            &signed.public,
+                            sealed,
+                        )?;
+                        if content.owner != owner {
+                            return Err(Error::LogMismatch);
+                        }
+                        log.owner_heads.insert(content.owner, signed.hash()?);
+                        counts.insert(owner.to_string(), n.saturating_add(1));
+                    }
+                    Found::Unknown => return Err(unreadable),
+                }
+                log.last_time = signed.public.time_ms;
             }
-            log.last_time = signed.public.time_ms;
+        }
+        for (owner, next) in counts {
+            if let Some(key) = log.keys.by_owner.get_mut(&owner) {
+                key.next = next;
+            }
         }
         log.head = verifier.head();
         log.next_seq = start
@@ -990,45 +1046,47 @@ impl Log {
         Ok(log)
     }
 
-    /// The entry with its content: `None` when it was erased (its body deleted, or the log
-    /// key of its owner).
-    pub fn open(&self, signed: &SignedEntry) -> Result<Option<Entry>> {
-        let public = &signed.public;
-        match &signed.body {
-            None => Ok(None),
-            Some(Body::Open(content)) => Ok(Some(entry_of(public, (**content).clone()))),
-            Some(Body::Sealed(sealed)) => {
-                let Some((owner, key)) = self.keys.key_of(public)? else {
-                    return Ok(None);
-                };
-                let content = open_sealed(&key, public, sealed)?;
-                if content.owner != owner {
-                    return Err(Error::LogMismatch);
+    /// `entries` (all of them, from the first) with their content, as the node reads them:
+    /// `None` for one that was erased (its body deleted, or the log key of its owner).
+    pub fn open_all(&self, entries: &[SignedEntry]) -> Result<Vec<Option<Entry>>> {
+        let mut walk = Walk::new(&self.keys)?;
+        let mut out = Vec::with_capacity(entries.len());
+        for signed in entries {
+            let public = &signed.public;
+            let opened = match (walk.find(signed)?, &signed.body) {
+                (Found::Node(content), _) => Some(entry_of(public, content.clone())),
+                (Found::Owner(owner, key, _), Some(Body::Sealed(sealed))) => {
+                    let content = open_sealed(&key.entry_key(public.seq)?, public, sealed)?;
+                    if content.owner != owner {
+                        return Err(Error::LogMismatch);
+                    }
+                    Some(entry_of(public, content))
                 }
-                Ok(Some(entry_of(public, content)))
-            }
+                _ => None,
+            };
+            out.push(opened);
         }
+        Ok(out)
     }
 
-    /// The entries of `owner` among `entries`, in the order of the chain, each with the key
-    /// of its body: what a node operator hands an owner, so the owner can read and check its
-    /// own chain without seeing the entries of other owners.
+    /// The entries of `owner` among `entries` (all of them, from the first), in the order of
+    /// the chain, each with the key of its body: what a node operator hands an owner, so the
+    /// owner can read and check its own chain without seeing the entries of other owners.
     ///
     /// The owner checks them with [`verify_owner_chain`], or offline with
     /// `credentials verify <file> <node-public-key> --owner <owner>` after writing them one
     /// JSON object per line (add `--user-key <file>` to read the details).
     pub fn owner_entries(&self, entries: &[SignedEntry], owner: &str) -> Result<Vec<OwnerEntry>> {
+        let mut walk = Walk::new(&self.keys)?;
         let mut out = Vec::new();
         for signed in entries {
-            if signed.body.is_none() {
-                continue;
-            }
-            if let Some((of, key)) = self.keys.key_of(&signed.public)?
+            if let Found::Owner(of, key, _) = walk.find(signed)?
                 && of == owner
+                && signed.body.is_some()
             {
                 out.push(OwnerEntry {
                     entry: signed.clone(),
-                    key: *key.expose(),
+                    key: *key.entry_key(signed.public.seq)?.expose(),
                 });
             }
         }
@@ -1044,6 +1102,12 @@ impl Log {
     /// True before the first entry of a new chain.
     pub fn is_empty(&self) -> bool {
         self.next_seq == 0
+    }
+
+    /// The id of the key record of `owner` ([`KeyRecord::kid`]): deleting that record from the
+    /// sink erases the owner's entries.
+    pub fn key_id(&self, owner: &str) -> Option<[u8; 12]> {
+        self.keys.by_owner.get(owner).map(|key| key.kid)
     }
 
     /// The hash of the last entry of `owner`, if the chain has one.
@@ -1101,11 +1165,11 @@ impl Log {
     /// is the unconfirmed entry, the chain goes on after it; if it is the entry before, the
     /// unconfirmed entry is dropped. Anything else is [`Error::LogMismatch`].
     pub fn reconcile(&mut self, stored: Option<&SignedEntry>) -> Result<()> {
-        let Some(pending) = self.pending.take() else {
+        let Some((pending, owner)) = self.pending.take() else {
             return Ok(());
         };
         if stored == Some(&pending) {
-            self.advance(&pending)?;
+            self.advance(&pending, &owner)?;
             return Ok(());
         }
         let at_head = match stored {
@@ -1115,19 +1179,20 @@ impl Log {
         if at_head {
             Ok(())
         } else {
-            self.pending = Some(pending);
+            self.pending = Some((pending, owner));
             Err(Error::LogMismatch)
         }
     }
 
-    fn advance(&mut self, signed: &SignedEntry) -> Result<()> {
+    /// Moves the head past `signed`, an entry of `owner` (empty: the node's own).
+    fn advance(&mut self, signed: &SignedEntry, owner: &str) -> Result<()> {
         let hash = signed.hash()?;
-        let owner = self.open(signed)?.map(|entry| entry.owner);
         self.head = hash;
         self.last_time = signed.public.time_ms;
-        if let Some(owner) = owner {
-            self.owner_heads.insert(owner, hash);
+        if let Some(key) = self.keys.by_owner.get_mut(owner) {
+            key.next = key.next.checked_add(1).ok_or(Error::LogHalted)?;
         }
+        self.owner_heads.insert(owner.to_string(), hash);
         self.next_seq = self.next_seq.checked_add(1).ok_or(Error::LogHalted)?;
         Ok(())
     }
@@ -1172,8 +1237,8 @@ impl Log {
         let body = match self.keys.by_owner.get(owner) {
             None => Body::Open(Box::new(content)),
             Some(key) => {
-                public.tag = self.keys.tag(&key.kid, seq)?;
-                seal_content(&LogKeys::entry_key(&key.key, seq)?, &public, &content)?
+                public.tag = key.tag(key.next)?.to_vec();
+                seal_content(&key.entry_key(seq)?, &public, &content)?
             }
         };
         public.body_sha256 = body_sha256(&body)?;
@@ -1184,10 +1249,10 @@ impl Log {
             body: Some(body),
         };
         if sink.append(&signed).is_err() {
-            self.pending = Some(signed);
+            self.pending = Some((signed, owner.to_string()));
             return Err(Error::LogUnconfirmed);
         }
-        self.advance(&signed)?;
+        self.advance(&signed, owner)?;
         Ok((signed, Confirmed { seq }))
     }
 }
@@ -1548,33 +1613,46 @@ mod tests {
             .unwrap();
         }
         let head = verify_chain(sink.entries(), &node).unwrap();
-        // The operator deletes alice's key: the chain still verifies, her entries no longer
-        // open, bob's still do.
         let alice = log.owner_entries(sink.entries(), "alice").unwrap();
-        let alice_kid = log.keys.by_owner.get("alice").unwrap().kid;
-        sink.delete_key(&alice_kid);
+        assert_eq!(alice.len(), 2);
         let resumed = Log::resume(
             NodeKey::from_bytes(&mut bytes.clone()),
             sink.entries(),
             sink.keys(),
         )
         .unwrap();
+        assert_eq!(resumed.owner_head("alice"), log.owner_head("alice"));
+        // The operator deletes alice's key: the chain still verifies, her entries no longer
+        // open, bob's still do.
+        sink.delete_key(&log.key_id("alice").unwrap());
         assert_eq!(verify_chain(sink.entries(), &node).unwrap(), head);
-        let opened: Vec<_> = sink
-            .entries()
-            .iter()
-            .map(|s| resumed.open(s).unwrap().map(|e| e.owner))
+        let mut reader = Log::new(NodeKey::from_bytes(&mut bytes.clone()));
+        reader.keys.load(sink.keys()).unwrap();
+        let opened: Vec<_> = reader
+            .open_all(sink.entries())
+            .unwrap()
+            .into_iter()
+            .map(|e| e.map(|e| e.owner))
             .collect();
         assert_eq!(opened, [None, Some("bob".to_string()), None]);
         assert!(
-            resumed
+            reader
                 .owner_entries(sink.entries(), "alice")
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(resumed.owner_head("alice"), None);
-        assert!(alice.len() == 2);
-        // Deleting a body keeps the chain too.
+        // A restart with alice's key gone is refused: no logged erasure covers her entries,
+        // and a node that skipped them would forget her floors.
+        assert_eq!(
+            Log::resume(
+                NodeKey::from_bytes(&mut bytes.clone()),
+                sink.entries(),
+                sink.keys(),
+            )
+            .err(),
+            Some(Error::LogUnreadable { seq: 0 })
+        );
+        // Deleting every body keeps the chain.
         let cut: Vec<_> = sink.entries().iter().map(SignedEntry::erased).collect();
         let mut verifier = ChainVerifier::new(node);
         for signed in &cut {
@@ -1582,6 +1660,85 @@ mod tests {
         }
         assert_eq!(verifier.head(), head);
         assert_eq!(verifier.erased(), 3);
+    }
+
+    #[test]
+    fn a_restart_refuses_an_entry_whose_body_is_gone() {
+        let key = NodeKey::generate();
+        let bytes = key.to_bytes();
+        let mut log = Log::new(key);
+        let mut sink = MemorySink::new();
+        for owner in ["alice", "bob"] {
+            log.commit(
+                &mut sink,
+                1,
+                (owner, "rec", ""),
+                Event::Pin { generation: 7 },
+            )
+            .unwrap();
+        }
+        let mut entries = sink.entries().to_vec();
+        entries[1] = entries[1].erased();
+        assert_eq!(
+            Log::resume(
+                NodeKey::from_bytes(&mut bytes.clone()),
+                &entries,
+                sink.keys()
+            )
+            .err(),
+            Some(Error::LogUnreadable { seq: 1 })
+        );
+    }
+
+    #[test]
+    fn tags_count_each_owner_and_go_on_after_a_restart() {
+        let key = NodeKey::generate();
+        let bytes = key.to_bytes();
+        let mut log = Log::new(key);
+        let mut sink = MemorySink::new();
+        for owner in ["alice", "bob", "alice"] {
+            log.commit(
+                &mut sink,
+                1,
+                (owner, "rec", ""),
+                Event::Pin { generation: 1 },
+            )
+            .unwrap();
+        }
+        let mut resumed = Log::resume(
+            NodeKey::from_bytes(&mut bytes.clone()),
+            sink.entries(),
+            sink.keys(),
+        )
+        .unwrap();
+        // alice's third entry after the restart carries the tag of n = 2.
+        resumed
+            .commit(
+                &mut sink,
+                2,
+                ("alice", "rec", ""),
+                Event::Pin { generation: 2 },
+            )
+            .unwrap();
+        let alice = &resumed.keys.by_owner["alice"];
+        let tags: Vec<_> = sink
+            .entries()
+            .iter()
+            .map(|s| s.public.tag.clone())
+            .collect();
+        assert_eq!(tags[0], alice.tag(0).unwrap().to_vec());
+        assert_eq!(tags[2], alice.tag(1).unwrap().to_vec());
+        assert_eq!(tags[3], alice.tag(2).unwrap().to_vec());
+        // Every entry opens, in order.
+        let owners: Vec<_> = resumed
+            .open_all(sink.entries())
+            .unwrap()
+            .into_iter()
+            .map(|e| e.unwrap().owner)
+            .collect();
+        assert_eq!(owners, ["alice", "bob", "alice", "alice"]);
+        let mine = resumed.owner_entries(sink.entries(), "alice").unwrap();
+        verify_owner_chain(&mine, "alice", &resumed.public_key()).unwrap();
     }
 
     #[test]
