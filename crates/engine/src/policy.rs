@@ -35,11 +35,6 @@ use serde::{Deserialize, Serialize};
 use crate::encoding::{b64_array, canonical};
 use crate::item::ItemBinding;
 use crate::keys::{CallerPublicKey, DeviceKey, DevicePublicKey};
-
-/// A device key no owner has, made at random once: [`SignedPolicy::verify_any`] checks against
-/// it when it has no device to check against.
-static DECOY_DEVICE: std::sync::LazyLock<DevicePublicKey> =
-    std::sync::LazyLock::new(|| DeviceKey::generate().public());
 use crate::template::{NameKind, Props, Template, Var};
 use crate::{Error, Result};
 
@@ -87,6 +82,11 @@ pub use wait::{
 };
 
 const POLICY_DOMAIN: &[u8] = b"policy/v4\0";
+
+/// A device key no owner has, made at random once: [`SignedPolicy::verify_any`] checks against
+/// it when it has no device to check against.
+static DECOY_DEVICE: std::sync::LazyLock<DevicePublicKey> =
+    std::sync::LazyLock::new(|| DeviceKey::generate().public());
 
 /// Most operations of a policy.
 pub const MAX_OPERATIONS: usize = 16;
