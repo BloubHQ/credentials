@@ -26,7 +26,7 @@ pub mod logfile;
 pub mod stream;
 
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -187,9 +187,18 @@ struct Shared<S: Sink, T> {
     streams: Pool<T>,
     open: Arc<AtomicUsize>,
     options: Options,
-    /// Request ids: when the server started (Unix ms, hex), then a counter.
-    started_ms: u64,
-    requests: AtomicU64,
+}
+
+/// A request id: 64 random bits in hex. It ties a reply to its log line and tells nothing
+/// else: not when the server started, nor how many requests it served (a counter in the
+/// reply would let anyone who gets two error replies count the node's traffic between them).
+fn request_id() -> String {
+    let mut bytes = [0u8; 8];
+    match getrandom::fill(&mut bytes) {
+        Ok(()) => bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        // No randomness: no id, rather than a guessable one.
+        Err(_) => String::new(),
+    }
 }
 
 impl<S, T> Server<S, T>
@@ -221,8 +230,6 @@ where
                 streams,
                 open: Arc::new(AtomicUsize::new(0)),
                 options,
-                started_ms: engine::node::now_ms(),
-                requests: AtomicU64::new(0),
             }),
         }
     }
@@ -587,11 +594,7 @@ impl<S: Sink, T: Transport> Shared<S, T> {
     }
 
     fn handle<C: Connection>(&self, mut stream: C) {
-        let request_id = format!(
-            "{:x}-{:x}",
-            self.started_ms,
-            self.requests.fetch_add(1, Ordering::Relaxed)
-        );
+        let request_id = request_id();
         let (status, mut body, label) = match http::read_request(&mut stream, self.options.max_body)
         {
             Ok(request) if request.method == "POST" && request.path == "/stream" => {

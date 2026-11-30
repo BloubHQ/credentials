@@ -8,8 +8,8 @@ before 1.0, minor versions may break formats and APIs.
 ### Changed
 
 - Error replies of the node server carry a stable `code` (`Error::code`, one per variant),
-  the answering node's log key (`node`) and a request id (`request`, also in the server's log
-  line); a transport failure adds `{"kind", "sent"}` (#72). Transport errors read as text
+  the answering node's log key (`node`) and a request id (`request`: 64 random bits in hex,
+  also in the server's log line, so a reply says nothing of the node's start time or traffic); a transport failure adds `{"kind", "sent"}` (#72). Transport errors read as text
   instead of the `Debug` form (`transport failed: the server's certificate is not for the
   destination's name (nothing was sent)`, was `transport failed: Tls (sent: false)`), and a
   TLS handshake refused for the certificate says why: `CertificateUntrusted`,
