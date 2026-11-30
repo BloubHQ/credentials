@@ -93,6 +93,68 @@ fn starttls_submission_signs_in_and_sends_a_dot_stuffed_message() {
 }
 
 #[test]
+fn the_ehlo_name_is_the_policys() {
+    let mut op = smtp_operation("starttls", "plain");
+    let mut value = serde_json::to_value(&op).unwrap();
+    value["steps"][0]["login"]["ehlo"] = json!("mx1.example.com");
+    op = operation(value.clone());
+    let s = setup(&[(FieldSpec::secret("password"), PASSWORD)], vec![op]);
+    let mut fake = starttls(SmtpServer::new(false, b"me@example.com", PASSWORD));
+    let out = session_output(send(
+        &s,
+        &mut fake,
+        vec![mail("me@example.com", &["you@example.org"], MESSAGE)],
+    ));
+    assert!(out.error.is_none());
+    assert_eq!(fake.plain_written, b"EHLO mx1.example.com\r\nSTARTTLS\r\n");
+
+    // Only a domain name or an address literal, and only on SMTP.
+    for (name, ok) in [
+        ("[192.0.2.1]", true),
+        ("[IPv6:2001:db8::1]", true),
+        ("mail-1.example", true),
+        ("localhost", true),
+        ("bad name", false),
+        ("-a.example", false),
+        ("a..example", false),
+        ("[300.1.1.1]", false),
+        // An address must be a literal: a bare one is refused.
+        ("192.0.2.1", false),
+        ("mx.example.123", false),
+        ("123.example", true),
+        ("[2001:db8::1]", false),
+        ("mx\r\nRSET", false),
+    ] {
+        value["steps"][0]["login"]["ehlo"] = json!(name);
+        let result = validate(operation(value.clone()));
+        assert_eq!(result.is_ok(), ok, "{name}: {result:?}");
+        if let Err(e) = result {
+            assert!(e.to_string().contains("login.ehlo"), "{e}");
+        }
+    }
+    let mut imap = serde_json::to_value(imap_operation(login(), "implicit")).unwrap();
+    imap["steps"][0]["login"]["ehlo"] = json!("mx1.example.com");
+    let e = validate(operation(imap)).unwrap_err();
+    assert!(e.to_string().contains("login.ehlo"), "{e}");
+}
+
+/// Validates a policy of one operation, for one caller, over the password field.
+fn validate(op: Operation) -> engine::Result<()> {
+    Policy {
+        item: None,
+        fields: vec![FieldSpec::secret("password")],
+        callers: vec![Caller {
+            name: "app".into(),
+            key: caller_key().public(),
+            operations: vec![op.name().to_string()],
+            limit: None,
+        }],
+        operations: vec![op],
+    }
+    .validate()
+}
+
+#[test]
 fn implicit_tls_with_auth_login() {
     let s = smtp_setup("implicit", "login");
     let mut fake = Fake::new(SmtpServer::new(true, b"me@example.com", PASSWORD));

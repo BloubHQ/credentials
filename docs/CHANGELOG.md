@@ -14,6 +14,25 @@ before 1.0, minor versions may break formats and APIs.
   sender's own key fails `policy_signature` in the same time with or without a known device
   (a decoy check stands in for a missing one). A call whose caller does not verify no longer
   drops an expired grant: the owner's caller is still told `grant_expired` first.
+- A PostgreSQL server that asks for MD5 or a cleartext password, and a MySQL server that
+  switches to `mysql_native_password`, `sha256_password`, `mysql_clear_password` or MariaDB's
+  `client_ed25519`, is refused with the cause and what to change on the server; docs/policy.md
+  lists the servers the node cannot sign in to (#81).
+- Error replies of the node server carry a stable `code` (`Error::code`, one per variant),
+  the answering node's log key (`node`) and a request id (`request`: 64 random bits in hex,
+  also in the server's log line, so a reply says nothing of the node's start time or traffic); a transport failure adds `{"kind", "sent"}` (#72). Transport errors read as text
+  instead of the `Debug` form (`transport failed: the server's certificate is not for the
+  destination's name (nothing was sent)`, was `transport failed: Tls (sent: false)`), and a
+  TLS handshake refused for the certificate says why: `CertificateUntrusted`,
+  `CertificateName` or `CertificateExpired`, new `TransportKind`s.
+- SMTP: `login.ehlo` sets the name the node gives in `EHLO`, a domain name or an address
+  literal (`[192.0.2.1]`, `[IPv6:2001:db8::1]`), checked when the policy is; without it,
+  `[127.0.0.1]` as before. A name on another protocol, or one that is neither, is refused
+  (#84).
+- A template that does not parse says why and where: an unknown function or variable by
+  name, a wrong number of arguments (`hmac_sha256` takes 2 arguments, 1 given), an unclosed
+  `{{` or string, a missing `)`, at the byte of the token. `Error::TemplateSyntax` gains
+  `detail`, and a policy error quotes the template near that byte (#87).
 - Minimum Rust 1.89 (was 1.88), for `dimpl` 0.9 (was 0.8), the DTLS stack: it moves to
   `rand` 0.10, so `getrandom` 0.3 and `rand_core` 0.9 (and `rand_chacha`, `ppv-lite86`,
   `r-efi`, `wasip2`, `wit-bindgen`) leave the dependency tree; the enclave tree keeps one

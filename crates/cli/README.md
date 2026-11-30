@@ -338,6 +338,20 @@ policy), 429 (rate limit), 502 (transport) and 503 (log). Failures before the ca
 authenticated (no grant, expired grant, unpinned or stale record, bad policy signature) all
 answer 403, so the status tells a stranger nothing more.
 
+Every error reply carries, besides `error` (a message for people, which may change):
+
+- `code`: a stable code for programs, one per engine error (`no_grant`, `grant_expired`,
+  `record_stale`, `policy_invalid`, `caller_denied`, `caller_invalid`, `rate_limited`,
+  `transport`, ...; `Error::code` in the engine), or by the status for the server's own
+  refusals (`bad_request`, `not_found`, `request_too_large`, `unavailable`, ...);
+- `transport`, for a transport failure: `{"kind", "sent"}`, where `kind` is `connect`, `tls`,
+  `timeout`, `certificate_untrusted`, `certificate_name`, `certificate_expired`, ... and
+  `sent` says whether the request may have reached the destination;
+- `node`: the log key of the node that answered. A client that granted to another key (it
+  compares with `GET /identity`) knows the node changed and grants again;
+- `request`: an id the server's log line for the request carries too (`POST /call -> 403
+  no_grant (request ...)`).
+
 - **Limits.** One request per connection (`Connection: close`). At most `--max-connections`
   (64) connections are open at once; beyond that the server answers 503. A client has 10
   seconds to send its whole request; the head is limited to 16 KiB, and a body larger than
