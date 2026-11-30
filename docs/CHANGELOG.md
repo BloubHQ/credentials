@@ -11,6 +11,10 @@ before 1.0, minor versions may break formats and APIs.
   literal (`[192.0.2.1]`, `[IPv6:2001:db8::1]`), checked when the policy is; without it,
   `[127.0.0.1]` as before. A name on another protocol, or one that is neither, is refused
   (#84).
+- A template that does not parse says why and where: an unknown function or variable by
+  name, a wrong number of arguments (`hmac_sha256` takes 2 arguments, 1 given), an unclosed
+  `{{` or string, a missing `)`, at the byte of the token. `Error::TemplateSyntax` gains
+  `detail`, and a policy error quotes the template near that byte (#87).
 - Minimum Rust 1.89 (was 1.88), for `dimpl` 0.9 (was 0.8), the DTLS stack: it moves to
   `rand` 0.10, so `getrandom` 0.3 and `rand_core` 0.9 (and `rand_chacha`, `ppv-lite86`,
   `r-efi`, `wasip2`, `wit-bindgen`) leave the dependency tree; the enclave tree keeps one
