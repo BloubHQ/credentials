@@ -207,7 +207,13 @@ fn a_waiting_call_is_answered_or_approved_and_resumed() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("credentials pubkey device"));
 
-    let secret = b"0123456789abcdef0123456789abcdef";
+    // A key of this run, not a constant in the source.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let secret = format!("{nanos:032x}").into_bytes();
+    let secret = secret.as_slice();
     std::fs::write(path("secret"), secret).unwrap();
     let field = format!("key=@{}", s(&path("secret")));
     ok(&[
