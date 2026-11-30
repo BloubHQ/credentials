@@ -18,7 +18,7 @@
     missing_docs
 )]
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -151,17 +151,69 @@ fn serve(options: &[&str], dir: &Path, port: u16) -> Server {
     server
 }
 
-/// A socket that notes the `message_seq` of every ClientHello it sends: one ClientHello is
-/// 0, the second after a HelloRetryRequest is 1 (retransmissions repeat a number).
+/// The ClientHellos a socket sent, by `message_seq` (0, then 1 after a HelloRetryRequest;
+/// a retransmission repeats a number), with the groups of their key shares.
+type Seen = Arc<Mutex<BTreeMap<u16, Vec<u16>>>>;
+
+/// A socket that notes every ClientHello it sends.
 struct Hellos {
     udp: Udp,
-    seen: Arc<Mutex<BTreeSet<u16>>>,
+    seen: Seen,
+}
+
+/// The groups of the key shares of a whole (unfragmented) ClientHello body.
+fn key_share_groups(hello: &[u8]) -> Vec<u16> {
+    let u16_at = |at: usize| -> Option<usize> {
+        Some(usize::from(u16::from_be_bytes([
+            *hello.get(at)?,
+            *hello.get(at + 1)?,
+        ])))
+    };
+    // Version, random, then the session id and the cookie (one length byte each), the suites
+    // (two), the compression methods (one), and the extensions (two).
+    let mut at = 2 + 32;
+    for width in [1, 1, 2, 1] {
+        let length = if width == 1 {
+            hello.get(at).map(|b| usize::from(*b))
+        } else {
+            u16_at(at)
+        };
+        let Some(length) = length else {
+            return Vec::new();
+        };
+        at += width + length;
+    }
+    let mut groups = Vec::new();
+    let Some(total) = u16_at(at) else {
+        return groups;
+    };
+    let mut ext = at + 2;
+    let end = ext + total;
+    while ext + 4 <= end {
+        let (Some(kind), Some(length)) = (u16_at(ext), u16_at(ext + 2)) else {
+            break;
+        };
+        if kind == 51 {
+            // key_share: a two-byte list length, then group, length, key.
+            let mut share = ext + 6;
+            while let (Some(group), Some(key)) = (u16_at(share), u16_at(share + 2)) {
+                if share + 4 + key > ext + 4 + length {
+                    break;
+                }
+                groups.push(u16::try_from(group).unwrap());
+                share += 4 + key;
+            }
+        }
+        ext += 4 + length;
+    }
+    groups
 }
 
 impl DatagramSocket for Hellos {
     fn send(&mut self, datagram: &[u8]) -> std::io::Result<()> {
-        // A plaintext record (13-byte header) of a handshake (22), whose message is a
-        // ClientHello (1); message_seq follows the type and the 3-byte length.
+        // Plaintext records (a 13-byte header) of handshakes (22) whose message is a whole
+        // ClientHello (1): a 12-byte handshake header with message_seq at 4..6, fragment
+        // offset 0 and fragment length the message length.
         let mut at = 0;
         while let Some(record) = datagram.get(at..at + 13) {
             // Past the plaintext records (content types 20 to 25), the rest is encrypted.
@@ -170,11 +222,15 @@ impl DatagramSocket for Hellos {
             }
             let length = usize::from(u16::from_be_bytes([record[11], record[12]]));
             let body = datagram.get(at + 13..at + 13 + length).unwrap_or_default();
-            if record[0] == 22 && body.first() == Some(&1) && body.len() >= 6 {
-                self.seen
-                    .lock()
-                    .unwrap()
-                    .insert(u16::from_be_bytes([body[4], body[5]]));
+            if record[0] == 22 && body.first() == Some(&1) && body.len() >= 12 {
+                let seq = u16::from_be_bytes([body[4], body[5]]);
+                let whole = body[6..9] == [0, 0, 0] && body[1..4] == body[9..12];
+                let groups = if whole {
+                    key_share_groups(&body[12..])
+                } else {
+                    Vec::new()
+                };
+                self.seen.lock().unwrap().insert(seq, groups);
             }
             at += 13 + length;
         }
@@ -194,7 +250,7 @@ fn connect_noting(
     port: u16,
     roots: &Arc<RootCertStore>,
     host: &str,
-    seen: &Arc<Mutex<BTreeSet<u16>>>,
+    seen: &Seen,
 ) -> Result<DtlsStream, DtlsError> {
     let address: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     DtlsStream::connect(
@@ -229,14 +285,14 @@ fn output(server: &mut Server) -> String {
     printed
 }
 
-/// A handshake with the server run with `options`, then a record each way. Returns how many
-/// ClientHellos the node sent: 2 after a HelloRetryRequest.
-fn exchange(options: &[&str], dir: &Path, roots: &Arc<RootCertStore>) -> usize {
+/// A handshake with the server run with `options`, then a record each way. Returns the key
+/// share groups of each ClientHello the node sent, in order.
+fn exchange(options: &[&str], dir: &Path, roots: &Arc<RootCertStore>) -> Vec<Vec<u16>> {
     let suite = options.join(" ");
     let port = free_port();
     let mut server = serve(options, dir, port);
     let started = Instant::now();
-    let seen = Arc::default();
+    let seen: Seen = Arc::default();
     let mut stream = match connect_noting(port, roots, HOST, &seen) {
         Ok(stream) => stream,
         Err(e) => panic!(
@@ -245,9 +301,9 @@ fn exchange(options: &[&str], dir: &Path, roots: &Arc<RootCertStore>) -> usize {
         ),
     };
     let version = stream.version().unwrap();
-    let hellos = seen.lock().unwrap().len();
+    let hellos: Vec<Vec<u16>> = seen.lock().unwrap().values().cloned().collect();
     eprintln!(
-        "{suite}: DTLS {version} in {:?}, {hellos} ClientHello(s)",
+        "{suite}: DTLS {version} in {:?}, ClientHello key shares {hellos:04x?}",
         started.elapsed()
     );
     assert_eq!(version, "1.3", "{suite}");
@@ -294,17 +350,22 @@ fn records_cross_both_ways_with_wolfssl_over_dtls13() {
     let dir = std::env::temp_dir().join(format!("dtls-wolfssl-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let roots = certificates(&dir);
+    // The server answers every first ClientHello with a HelloRetryRequest carrying a cookie
+    // (measured: two ClientHellos in every case); the node keeps its X25519 share.
+    const X25519: u16 = 0x001d;
+    const P256: u16 = 0x0017;
     for (_, suite) in SUITES {
-        exchange(&["-l", suite], &dir, &roots);
+        let hellos = exchange(&["-l", suite], &dir, &roots);
+        assert_eq!(hellos.last(), Some(&vec![X25519]), "{suite}");
     }
     let all = SUITES.map(|(_, name)| name).join(":");
     // The server takes P-256 only: the node's first key share is X25519, so this is a
     // HelloRetryRequest, with its cookie and the transcript restarted from a message hash.
-    // Counted, not inferred from the time: the node sent a second ClientHello.
+    // Seen in the ClientHellos, not inferred from the time: the retry asked for P-256.
     assert_eq!(
         exchange(&["-l", &all, "-Y"], &dir, &roots),
-        2,
-        "no HelloRetryRequest"
+        [vec![X25519], vec![P256]],
+        "the HelloRetryRequest did not switch the group"
     );
     // A certificate for another name is refused.
     let port = free_port();
