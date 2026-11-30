@@ -48,7 +48,7 @@ jobs:
         shell: bash
         # The same path remapping as the reproducible-build check in ci.yml.
         run: |
-          export RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME/.rustup=/rustup"
+          . build/remap.sh "$PWD"
           cargo build --release --locked -p cli --target "${{ matrix.target }}"
       - name: Stage the binary
         shell: bash
@@ -107,6 +107,9 @@ jobs:
             os: macos-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      # The Android NDK: its clang builds ring's C code for Android and wasm32.
+      NDK_VERSION: 30.0.16248370
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,7 +126,6 @@ jobs:
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
-          NDK_VERSION: 30.0.16248370
         run: |
           if [ "$PLATFORM" != ios ]; then
             # ring has C code: the clang of the NDK compiles it for wasm32 too. A pinned NDK
@@ -131,7 +133,9 @@ jobs:
             # image does not have it.
             export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
             if [ ! -d "$ANDROID_NDK_HOME" ]; then
-              "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
+              # Licences answered (a prompt would wait for the job timeout); the end of the
+              # output kept, for a failed install.
+              (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" | tail -n 5
             fi
             bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
             "$bin/clang" --version | head -1

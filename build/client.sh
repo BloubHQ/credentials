@@ -34,7 +34,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 epoch=${SOURCE_DATE_EPOCH:-$(git -C "$root" log -1 --format=%ct)}
 
-export RUSTFLAGS="--remap-path-prefix=$root=/src --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME/.rustup=/rustup"
+. "$root/build/remap.sh" "$root"
 
 build() {
   rustup target add "$1" >&2
@@ -49,8 +49,22 @@ normalize() {
   find "$work/client" -exec env TZ=UTC touch -h -t "$stamp" {} +
 }
 
+# Fails when a file under $work/client carries a path of the build machine: the checkout,
+# CARGO_HOME, RUSTUP_HOME (build/remap.sh) or the work directory.
+no_build_paths() {
+  local path found=0
+  for path in $REMAP_PATHS "$(remap_native "$work")"; do
+    if grep -r -a -l -F -- "$path" "$work/client" >&2; then
+      echo "the files above carry $path" >&2
+      found=1
+    fi
+  done
+  return "$found"
+}
+
 # Zips $work/client into ARCHIVE: names in byte order, symbolic links kept as links.
 pack_zip() {
+  no_build_paths
   normalize
   rm -f "$1"
   (cd "$work" && find client -print | LC_ALL=C sort | TZ=UTC zip -qXy -@ "$1")
@@ -70,6 +84,7 @@ case "$platform" in
     ls -l "$work/client" >&2
     node "$root/crates/client/web/smoke.mjs" "$work/client" >&2
     cp crates/client/README.md LICENSE "$work/client/"
+    no_build_paths
     normalize
     tar -C "$work" --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
       --format=gnu -cf - client | gzip -9n >"$out/client-wasm-$version.tgz"
