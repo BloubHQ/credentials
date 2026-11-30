@@ -332,6 +332,11 @@ These remain by design; each is listed in the README.
 - **Connection slots of `credentials serve`.** Each client has 10 seconds to send a request and the server holds at most `--max-connections` (64) at once; a client that keeps reopening slow connections can make others get 503. Put the server behind a proxy that limits clients per address.
 - **Side channels.** Timing and size of responses are visible to the caller. The engine does
   not pad or delay.
+- **Compiled patterns are shared across owners.** The node keeps up to 64 compiled patterns
+  of each kind for the whole process, keyed by the pattern text (#77). An authenticated caller
+  can time a call to tell whether a pattern it uses was compiled since the cache last started
+  over, that is, whether any owner's policy with the same pattern ran recently. Patterns are
+  part of policies, not secrets; the cache tells nothing of the values they matched.
 - **Waiting is per node.** Parked operations live in one node's memory: a restart or another
   node behind a load balancer loses them, and the caller starts over. An external challenge
   is polled only when the caller resumes.

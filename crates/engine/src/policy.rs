@@ -3655,27 +3655,94 @@ impl SignedPolicy {
     /// Verifies the signature under one of `devices` and the rules of the policy.
     pub fn verify_any(&self, devices: &[DevicePublicKey]) -> Result<&Policy> {
         let message = canonical(POLICY_DOMAIN, &self.policy)?;
-        if !devices
+        self.verify_message(&message, devices)?;
+        Ok(&self.policy)
+    }
+
+    /// [`SignedPolicy::verify_any`] with the canonical bytes of the policy at hand: the
+    /// devices whose signatures verified.
+    fn verify_message(&self, message: &[u8], devices: &[DevicePublicKey]) -> Result<Signers> {
+        let Some(policy) = devices
             .iter()
-            .any(|d| d.verify(&message, &self.signature).is_ok())
-        {
+            .find(|d| d.verify(message, &self.signature).is_ok())
+            .copied()
+        else {
             // A policy that verifies under none takes as long however many devices the node
             // knows of the owner (none, too): padded with checks against a key no owner has, up
             // to the most devices an owner may have, a forged policy tells nothing of them
-            // (#140).
+            // (#140). This is the path of the cache's misses too.
             for _ in devices.len()..crate::node::MAX_DEVICES {
-                let _ = DECOY_DEVICE.verify(&message, &self.signature);
+                let _ = DECOY_DEVICE.verify(message, &self.signature);
                 #[cfg(test)]
                 DECOYS.with(|n| n.set(n.get().saturating_add(1)));
             }
             return Err(Error::PolicySignature);
-        }
+        };
         // A custom kind is signed on its own too: a device of the same owner vouches for it.
-        if let Some(custom) = self.policy.item.as_ref().and_then(|i| i.custom.as_ref()) {
-            custom.verify_any(devices)?;
-        }
+        let kind = match self.policy.item.as_ref().and_then(|i| i.custom.as_ref()) {
+            Some(custom) => Some(custom.signer(devices)?),
+            None => None,
+        };
         self.policy.validate()?;
-        Ok(&self.policy)
+        Ok(Signers { policy, kind })
+    }
+}
+
+/// The devices whose signatures verified a policy, and its custom kind if it has one.
+#[derive(Clone, Copy)]
+struct Signers {
+    policy: DevicePublicKey,
+    kind: Option<DevicePublicKey>,
+}
+
+impl Signers {
+    fn among(&self, devices: &[DevicePublicKey]) -> bool {
+        devices.contains(&self.policy) && self.kind.is_none_or(|k| devices.contains(&k))
+    }
+}
+
+/// Most policies [`VerifiedPolicies`] keeps; when full, it starts over.
+const MAX_VERIFIED: usize = 4096;
+
+/// The policies a node has verified, so a call with a policy it saw before skips the signature
+/// checks and the rules (#77). An entry is keyed by the SHA-256 of the policy's signed bytes
+/// and its signature, and holds the devices that verified it: it is used only while the owner
+/// still has those devices.
+#[derive(Default)]
+pub(crate) struct VerifiedPolicies {
+    seen: std::sync::Mutex<std::collections::HashMap<[u8; 32], Signers>>,
+}
+
+impl VerifiedPolicies {
+    /// [`SignedPolicy::verify_any`], from what was verified before when it can.
+    pub(crate) fn verify<'a>(
+        &self,
+        signed: &'a SignedPolicy,
+        devices: &[DevicePublicKey],
+    ) -> Result<&'a Policy> {
+        use sha2::{Digest, Sha256};
+        let message = canonical(POLICY_DOMAIN, &signed.policy)?;
+        let mut hash = Sha256::new();
+        hash.update(&message);
+        hash.update(signed.signature);
+        let key: [u8; 32] = hash.finalize().into();
+        // A poisoned lock only costs the cache: the policy is verified in full.
+        let known = self
+            .seen
+            .lock()
+            .ok()
+            .and_then(|seen| seen.get(&key).copied());
+        if known.is_some_and(|s| s.among(devices)) {
+            return Ok(&signed.policy);
+        }
+        let signers = signed.verify_message(&message, devices)?;
+        if let Ok(mut seen) = self.seen.lock() {
+            if seen.len() >= MAX_VERIFIED {
+                seen.clear();
+            }
+            seen.insert(key, signers);
+        }
+        Ok(&signed.policy)
     }
 }
 

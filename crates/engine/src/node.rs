@@ -521,6 +521,8 @@ pub struct Node<S: LogSink, C: Clock> {
     handed_over: AtomicBool,
     /// The slots held for operations that may wait, while they run.
     holds: park::Holds,
+    /// Policies verified before, by their signed bytes.
+    policies: crate::policy::VerifiedPolicies,
 }
 
 impl<S: LogSink, C: Clock> Node<S, C> {
@@ -698,6 +700,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             live: live::Slots::default(),
             handed_over: AtomicBool::new(false),
             holds: park::Holds::default(),
+            policies: crate::policy::VerifiedPolicies::default(),
             state: Mutex::new(State {
                 log,
                 sink,
@@ -1278,7 +1281,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         {
             return Err(Error::DelegationUnknown);
         }
-        let policy = signed.verify_any(&devices)?;
+        let policy = self.policies.verify(signed, &devices)?;
         if matches!(grant, Err(Error::GrantExpired)) {
             // Told once to the owner's caller: the next call finds no grant.
             let _ = self.lock()?.grant_of(&record.owner, now);
