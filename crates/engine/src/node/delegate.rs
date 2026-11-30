@@ -10,13 +10,13 @@
 use std::sync::Arc;
 
 use super::{Clock, Node, State};
-use crate::caller::{Authorization, MAX_SKEW_MS};
+use crate::caller::{Authorization, Call, MAX_SKEW_MS, Payload};
 use crate::delegation::{
     Change, Delegation, DelegationChange, MAX_PER_OWNER, MAX_PER_RECORD, RecordKeys,
     check_narrower, policy_sha256,
 };
 use crate::grant::SealSecret;
-use crate::keys::DevicePublicKey;
+use crate::keys::{CallerPublicKey, DevicePublicKey};
 use crate::limits::StateKey;
 use crate::log::{Entry, Event, LogSink, SealedDetail};
 use crate::policy::SignedPolicy;
@@ -43,6 +43,67 @@ pub(super) struct Delegated {
 pub(super) struct Slot {
     pub delegated: Arc<Delegated>,
     pub opens_ms: Option<u64>,
+}
+
+/// What the node keeps of a delegation the owner revoked, until it would have ended: the keys
+/// of its callers. A call naming it is refused as a wrong signature, unless it is the
+/// delegate's own: only the delegate learns that the delegation is gone (#140).
+pub(super) struct Tombstone {
+    expires_ms: u64,
+    callers: Vec<(String, CallerPublicKey)>,
+}
+
+/// Most revoked delegations kept; past it, the one that would have ended first goes.
+const MAX_TOMBSTONES: usize = 4096;
+
+/// Drops the delegation `key` from the state, keeping a tombstone of it until it would have
+/// ended.
+pub(super) fn bury<S: LogSink>(state: &mut State<S>, key: (String, [u8; 16]), now: u64) {
+    let Some(slot) = state.delegations.remove(&key) else {
+        return;
+    };
+    let delegated = &slot.delegated;
+    if delegated.expires_ms <= now {
+        return;
+    }
+    state.revoked.retain(|_, t| t.expires_ms > now);
+    if state.revoked.len() >= MAX_TOMBSTONES {
+        let first = state
+            .revoked
+            .iter()
+            .min_by_key(|(_, t)| t.expires_ms)
+            .map(|(k, _)| k.clone());
+        if let Some(first) = first {
+            state.revoked.remove(&first);
+        }
+    }
+    let callers = delegated
+        .policy
+        .policy
+        .callers
+        .iter()
+        .map(|c| (c.name.clone(), c.key))
+        .collect();
+    state.revoked.insert(
+        key,
+        Tombstone {
+            expires_ms: delegated.expires_ms,
+            callers,
+        },
+    );
+}
+
+/// [`bury`] for every delegation of `owner`: the owner revoked the node's grant.
+pub(super) fn bury_owner<S: LogSink>(state: &mut State<S>, owner: &str, now: u64) {
+    let keys: Vec<_> = state
+        .delegations
+        .keys()
+        .filter(|(o, _)| o == owner)
+        .cloned()
+        .collect();
+    for key in keys {
+        bury(state, key, now);
+    }
 }
 
 fn invalid(rule: &'static str) -> Error {
@@ -134,20 +195,46 @@ pub(super) fn admit<S: LogSink>(
 
 impl<S: LogSink, C: Clock> Node<S, C> {
     /// The delegation a call names, if it names one. A call that names a delegation the node
-    /// does not hold for the record's owner is refused.
+    /// does not hold for the record's owner is refused: as [`Error::DelegationUnknown`] when
+    /// the delegate signed it and the owner revoked the delegation, otherwise as a wrong
+    /// signature, so a call nobody signed learns nothing of the owner's delegations (#140).
     pub(super) fn delegation_of(
         &self,
         record: &Record,
         auth: &Authorization,
+        name: &str,
+        payload: &Payload<'_>,
     ) -> Result<Option<Arc<Delegated>>> {
         let Some(id) = auth.delegation else {
             return Ok(None);
         };
-        self.lock()?
-            .delegations
-            .get(&(record.owner.clone(), id))
-            .map(|slot| Some(slot.delegated.clone()))
-            .ok_or(Error::DelegationUnknown)
+        let now = self.now()?;
+        let key = (record.owner.clone(), id);
+        let gone = {
+            let state = self.lock()?;
+            if let Some(slot) = state.delegations.get(&key) {
+                return Ok(Some(slot.delegated.clone()));
+            }
+            state
+                .revoked
+                .get(&key)
+                .filter(|t| t.expires_ms > now)
+                .and_then(|t| t.callers.iter().find(|(n, _)| *n == auth.caller))
+                .map(|(_, k)| *k)
+        };
+        let call = Call {
+            node: &self.public,
+            record,
+            operation: name,
+            payload: payload.sha256(),
+        };
+        Err(match gone {
+            Some(caller) => match auth.verify(&caller, &call) {
+                Ok(()) => Error::DelegationUnknown,
+                Err(refused) => refused,
+            },
+            None => auth.refuse(&call),
+        })
     }
 
     /// Takes a delegation a known device of the owner signed for this node: issued within five
@@ -275,7 +362,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         state.commit(now, (&delegate, "", ""), event())?;
         state.issued(owner, change.issued_ms);
         if revoke {
-            state.delegations.remove(&key);
+            bury(&mut state, key, now);
             let prefix = super::delegated_label(&delegate, "");
             state.parked.drop_callers(owner, &change.record_id, &prefix);
         } else if let Some(slot) = state.delegations.get_mut(&key) {
