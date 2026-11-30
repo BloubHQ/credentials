@@ -829,15 +829,19 @@ impl KindSchema {
 impl SignedKind {
     /// Verifies the signature under one of `devices` and the rules of the schema.
     pub fn verify_any(&self, devices: &[DevicePublicKey]) -> Result<&KindSchema> {
-        let message = self.kind.message()?;
-        if !devices
-            .iter()
-            .any(|d| d.verify(&message, &self.signature).is_ok())
-        {
-            return Err(Error::KindSignature);
-        }
-        self.kind.validate()?;
+        self.signer(devices)?;
         Ok(&self.kind)
+    }
+
+    /// [`SignedKind::verify_any`]: the device whose signature verified.
+    pub(crate) fn signer(&self, devices: &[DevicePublicKey]) -> Result<DevicePublicKey> {
+        let message = self.kind.message()?;
+        let signer = *devices
+            .iter()
+            .find(|d| d.verify(&message, &self.signature).is_ok())
+            .ok_or(Error::KindSignature)?;
+        self.kind.validate()?;
+        Ok(signer)
     }
 }
 

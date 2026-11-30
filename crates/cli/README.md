@@ -176,7 +176,29 @@ credentials call derive --caller-key caller.key --caller app --node identity.jso
 ```
 
 The exit status is 0 when the node ran the call, 3 when it refused it, 4 when it rate
-limited it and 5 when the node could not be reached (see [Exit codes](#exit-codes)). An HTTP
+limited it, 5 when the node could not be reached and 6 when the operation waits for the owner
+(see [Exit codes](#exit-codes)).
+
+An operation that waits (an `await`, or `"approval": true`) answers
+`{"ok": {"kind": "challenge", "id", ...}}` or `{"ok": {"kind": "approval_required", "id",
+"summary"}}`, and the call exits 6. Save the reply; a device of the owner answers or approves
+it, and the caller resumes:
+
+```sh
+credentials call derive ... --send http://127.0.0.1:8700 > pending.json   # exit 6
+# On the owner's device, with the code from env:CODE or @file:
+credentials answer --device device.key --owner alice --node identity.json \
+    --pending pending.json --code env:CODE --send http://127.0.0.1:8700
+# or, for an approval, in two steps so what is signed is what was read: the first prints
+# the summary's lines to stderr and its hash to stdout, signs nothing and exits 6; the
+# second signs only if the summary still has that hash.
+credentials approve --device device.key --node identity.json --pending pending.json
+credentials approve --device device.key --node identity.json \
+    --pending pending.json --hash <hash> --send http://127.0.0.1:8700
+# The caller, with the same operation:
+credentials call resume --caller-key caller.key --caller app --node identity.json \
+    --record record.json --operation sign --pending pending.json --send http://127.0.0.1:8700
+``` An HTTP
 operation needs a record of its own, sealed with a policy that has it. Here `github.json` is
 a record sealed as in step 3, with a token field and a signed policy whose operation `github`
 allows `GET https://api.github.com/user` (the policy of
@@ -280,17 +302,21 @@ for `env:VAR` is set with `$env:HMAC_KEY = "..."`.
 | --- | --- |
 | `keygen device\|caller\|node\|user --out F` | Writes a new key file; prints the public key (not for `user`). |
 | `pubkey device\|caller\|node --key F` | Prints the public key of a key file. |
-| `policy check P [--device KEY]` | Validates a policy or a signed policy (and with `--device` its signature), prints the summary; exit 1 with the rule on error. |
+| `policy check P [--device KEY \| --device-key F]` | Validates a policy or a signed policy (and with `--device`, a public key or `@file` holding one, or `--device-key`, the key file `policy sign` takes, its signature), prints the summary; exit 1 with the rule on error. |
 | `policy sign P --device F --out S` | Summary to stderr, then writes the signed policy. |
 | `policy upgrade OLD --out P` | Converts a policy of the format before steps (`"kind": "http"`, `"stream"`, `"derive"`; signed or not) and writes it unsigned; notes on stderr say what it narrowed. Read the summary and sign the result again. |
 | `seal --user-key F --id I --owner O --policy S --field N=@path\|N=env:V... --out R` | Seals values into a new record (generation 1). |
 | `seal --user-key F --policy S --from R --out R2` | Rewraps a record under a new signed policy. |
 | `pin --device F --record R [--out\|--send]` | Pins a record at its generation (`POST /pin`). |
-| `grant --device F --user-key F --node ID --owner O --valid MIN [--pin R...] [--attestation DOC --nonce N --measurements M] [--out\|--send]` | A sealed grant (`POST /grant`); with `--attestation`, only to a node whose document verifies and binds `ID`. |
+| `grant --device F --user-key F --node ID --owner O --valid DURATION [--pin R...] [--attestation DOC --nonce N --measurements M] [--out\|--send]` | A sealed grant (`POST /grant`); with `--attestation`, only to a node whose document verifies and binds `ID`. `--valid` is minutes, or a number with `s`, `m`, `h` or `d` (`12h`); the client's `valid_for_secs` is seconds. |
 | `attest --document DOC\|- --nonce N --measurements M [--identity ID]` | Verifies a Nitro attestation document; prints release, module, time and PCR0–2; with `--identity`, checks the binding (refused: exit 3). |
 | `revoke --device F --owner O --node ID [--out\|--send]` | A revocation (`POST /revoke`). |
 | `device endorse\|retire --device F --owner O --node ID --target KEY [--out\|--send]` | Adds or withdraws another device (`POST /device/add`, `/device/retire`). |
-| `call http\|derive --caller-key F --caller N --node ID --record R --operation OP ... [--out\|--send]` | A signed call (`POST /call`). |
+| `call http\|derive --caller-key F --caller N --node ID --record R --operation OP ... [--out\|--send]` | A signed call (`POST /call`); exit 6 when the operation waits for the owner. |
+| `call describe --caller-key F --caller N --node ID --record R [--out\|--send]` | `describe` on a typed record: public fields and masks, never a secret field. |
+| `call resume --caller-key F --caller N --node ID --record R --operation OP --pending P [--out\|--send]` | Goes on with an operation that waited, once the owner answered or approved. |
+| `answer --device F --owner O --node ID --pending P --code @path\|env:V [--out\|--send]` | Answers the challenge of a waiting operation (`POST /answer`), signed by the device and sealed to the node. |
+| `approve --device F --node ID --pending P [--hash H] [--out\|--send]` | Without `--hash`: prints the lines of the summary of a waiting operation (stderr) and its hash (stdout), signs nothing, exits 6. With the hash printed: approves it (`POST /approve`), or refuses if the summary is another. A pending reply whose id is not its summary's, or a malformed summary, is refused. |
 | `serve --key F --log L [--listen A] [--anchor H] [--threads N] [--max-connections N] [--max-body BYTES]` | The node server. |
 | `host --enclave-cid CID --log-dir D [--listen A] [--allow HOST:PORT...] [--http-port P] [--egress-port P] [--log-port P] [--max-connections N]` | The parent-instance side of a node in a Nitro Enclave (Linux only). |
 | `hand-over --from-cid CID --to-cid CID --statement S --bundle B` | Hands the state of a running enclave over to an enclave of a newer release (Linux parent instance only). Both enclaves check the signed successor statement (`successor.json` and its Sigstore bundle `successor.sigstore.json`) and each other's attestation; this command only carries the messages. |
@@ -307,6 +333,7 @@ for `env:VAR` is set with `$env:HMAC_KEY = "..."`.
 | 3 | Refused by the node (HTTP 400, 403 or 404), or the node's attestation document refused (`attest`, `grant --attestation`). |
 | 4 | Rate limited by the node (HTTP 429). |
 | 5 | Connection, transport, log or file I/O failure (including HTTP 502 or 503 from the node, and `serve` failing to start). |
+| 6 | The operation waits for the owner (a challenge or an approval); the reply is printed. Answer or approve it, then `call resume`. |
 
 `credentials --help` lists them too. `credentials verify` keeps its own: 0 valid, 1 invalid,
 2 usage or I/O.

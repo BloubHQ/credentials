@@ -471,7 +471,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         updated: &mut Option<Record>,
     ) -> Result<Output> {
         let now = self.now()?;
-        let delegated = self.delegation_of(record, auth)?;
+        let delegated = self.delegation_of(record, auth, name, &Payload::Resume(id))?;
         let (policy, operation, checked) = self.check_call(
             record,
             delegated.as_deref(),
