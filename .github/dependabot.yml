@@ -9,6 +9,17 @@ updates:
     groups:
       cargo:
         update-types: [minor, patch]
+  # The JavaScript engine module (js.wasm, run by the enclave) and the fuzz targets have
+  # lockfiles of their own.
+  - package-ecosystem: cargo
+    directories: [/crates/sandbox/js, /crates/fuzz]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo-modules:
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:
