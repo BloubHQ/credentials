@@ -83,6 +83,11 @@ pub use wait::{
 
 const POLICY_DOMAIN: &[u8] = b"policy/v4\0";
 
+/// A device key no owner has, made at random once: [`SignedPolicy::verify_any`] checks against
+/// it to pad a failed verification.
+static DECOY_DEVICE: std::sync::LazyLock<DevicePublicKey> =
+    std::sync::LazyLock::new(|| DeviceKey::generate().public());
+
 /// Most operations of a policy.
 pub const MAX_OPERATIONS: usize = 16;
 /// Most callers of a policy.
@@ -3657,10 +3662,22 @@ impl SignedPolicy {
     /// [`SignedPolicy::verify_any`] with the canonical bytes of the policy at hand: the
     /// devices whose signatures verified.
     fn verify_message(&self, message: &[u8], devices: &[DevicePublicKey]) -> Result<Signers> {
-        let policy = *devices
+        let Some(policy) = devices
             .iter()
             .find(|d| d.verify(message, &self.signature).is_ok())
-            .ok_or(Error::PolicySignature)?;
+            .copied()
+        else {
+            // A policy that verifies under none takes as long however many devices the node
+            // knows of the owner (none, too): padded with checks against a key no owner has, up
+            // to the most devices an owner may have, a forged policy tells nothing of them
+            // (#140). This is the path of the cache's misses too.
+            for _ in devices.len()..crate::node::MAX_DEVICES {
+                let _ = DECOY_DEVICE.verify(message, &self.signature);
+                #[cfg(test)]
+                DECOYS.with(|n| n.set(n.get().saturating_add(1)));
+            }
+            return Err(Error::PolicySignature);
+        };
         // A custom kind is signed on its own too: a device of the same owner vouches for it.
         let kind = match self.policy.item.as_ref().and_then(|i| i.custom.as_ref()) {
             Some(custom) => Some(custom.signer(devices)?),
@@ -3739,6 +3756,12 @@ impl DeviceKey {
             policy,
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Decoy checks made on this thread, so a test can pin the padding without timing it.
+    pub(crate) static DECOYS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

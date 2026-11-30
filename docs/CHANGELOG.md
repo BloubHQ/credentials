@@ -14,6 +14,37 @@ before 1.0, minor versions may break formats and APIs.
   at most), in the rules and at run time. Release build, median of 2,001: a call 179-181 us
   before, 134-136 us now; a derive with an input pattern 303-310 us before, 111-113 us now;
   `Policy::validate` with three regex captures 49-52 us before, 6.2-6.3 us now.
+- An owner has at most 8 devices on a node (`node::MAX_DEVICES`); a policy that verifies
+  under none is padded to 8 checks, so a forged policy costs the same whatever the node
+  knows of the owner (#140). The cap applies to new endorsements: an owner with more than 8
+  devices before it keeps them on restore, and the time of a forged policy for that owner
+  grows with its device count. A call naming a delegation the node never held, or one revoked,
+  is answered as a wrong signature (`caller_invalid`) unless the delegate signed it: only the
+  delegate learns `delegation_unknown`, from a tombstone kept until the delegation would have
+  ended. A delegated call is checked against the delegate's signature before anything of the
+  delegated policy is told.
+- A call is checked against the caller's signature before the policy's (#140): whoever holds
+  a record but not its caller key gets `caller_invalid` in the same time, whether the node
+  knows the owner or not, and whatever the owner's grant or record state. Before, an owner
+  the node knew no device of answered `policy_signature`, at once. A policy that lists the
+  sender's own key fails `policy_signature` in the same time with or without a known device
+  (a decoy check stands in for a missing one). A call whose caller does not verify no longer
+  drops an expired grant: the owner's caller is still told `grant_expired` first.
+- A PostgreSQL server that asks for MD5 or a cleartext password, and a MySQL server that
+  switches to `mysql_native_password`, `sha256_password`, `mysql_clear_password` or MariaDB's
+  `client_ed25519`, is refused with the cause and what to change on the server; docs/policy.md
+  lists the servers the node cannot sign in to (#81).
+- Error replies of the node server carry a stable `code` (`Error::code`, one per variant),
+  the answering node's log key (`node`) and a request id (`request`: 64 random bits in hex,
+  also in the server's log line, so a reply says nothing of the node's start time or traffic); a transport failure adds `{"kind", "sent"}` (#72). Transport errors read as text
+  instead of the `Debug` form (`transport failed: the server's certificate is not for the
+  destination's name (nothing was sent)`, was `transport failed: Tls (sent: false)`), and a
+  TLS handshake refused for the certificate says why: `CertificateUntrusted`,
+  `CertificateName` or `CertificateExpired`, new `TransportKind`s.
+- SMTP: `login.ehlo` sets the name the node gives in `EHLO`, a domain name or an address
+  literal (`[192.0.2.1]`, `[IPv6:2001:db8::1]`), checked when the policy is; without it,
+  `[127.0.0.1]` as before. A name on another protocol, or one that is neither, is refused
+  (#84).
 - A template that does not parse says why and where: an unknown function or variable by
   name, a wrong number of arguments (`hmac_sha256` takes 2 arguments, 1 given), an unclosed
   `{{` or string, a missing `)`, at the byte of the token. `Error::TemplateSyntax` gains

@@ -441,6 +441,20 @@ fn owner_node_and_caller_end_to_end() {
         reply["error"].as_str().unwrap().contains("caller"),
         "{reply}"
     );
+    // A stable code, the node that answered, and the id of the request.
+    assert_eq!(reply["code"], "caller_invalid", "{reply}");
+    assert_eq!(reply["node"], node_pub.trim(), "{reply}");
+    // 64 random bits: two requests do not count the node's traffic between them.
+    let id = |reply: &serde_json::Value| reply["request"].as_str().unwrap_or("").to_string();
+    let first = id(&reply);
+    assert!(
+        first.len() == 16 && first.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{reply}"
+    );
+    let (status, reply) = post(port, "/nowhere", b"{}");
+    assert_eq!(status, 404);
+    assert_ne!(id(&reply), first);
+    assert_eq!(reply["code"], "not_found", "{reply}");
     // A refused act appends nothing, so the checkpoint is not signed and written again.
     assert_eq!(std::fs::read(&head_file).unwrap(), head_before);
 
@@ -567,6 +581,7 @@ fn owner_node_and_caller_end_to_end() {
         reply["error"].as_str().unwrap().contains("no grant"),
         "{reply}"
     );
+    assert_eq!(reply["code"], "no_grant", "{reply}");
 
     // The checkpoint endpoint matches the file written next to the log.
     let (status, _) = post(port, "/checkpoint", b"");

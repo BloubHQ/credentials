@@ -84,6 +84,13 @@ pub const MAX_TEMPS: usize = 1024 * 1024;
 pub const MAX_NONCES: usize = 1_000_000;
 /// The most owners one node keeps state for.
 pub const MAX_OWNERS: usize = 1_000_000;
+/// Most devices an owner may have on a node: an endorsement past it is refused. A policy that
+/// verifies under none of them costs that many checks ([`crate::policy::SignedPolicy`]).
+///
+/// The cap applies to new endorsements only. Restoring replays logged endorsements as they
+/// were, so an owner endorsed past it before the cap keeps every device, and a forged policy
+/// for that owner costs one check per device rather than eight.
+pub const MAX_DEVICES: usize = 8;
 /// Calls one caller may make on one owner within the replay window (five minutes), whatever
 /// its policy limit: a caller cannot fill the replay cache all owners share.
 pub const MAX_NONCES_PER_CALLER: usize = 100_000;
@@ -365,6 +372,8 @@ struct State<S> {
     limits: HashMap<RecordKey, crate::limits::Ledger>,
     /// Delegations of records to other owners' callers, by owner and id.
     delegations: HashMap<(String, [u8; 16]), delegate::Slot>,
+    /// Delegations revoked before they would have ended, by owner and id.
+    revoked: HashMap<(String, [u8; 16]), delegate::Tombstone>,
     /// Set once this node handed over to a successor: the node takes no act after it.
     handed_over: Option<handover::Done>,
 }
@@ -380,6 +389,16 @@ impl<S: LogSink> State<S> {
             return Err(Error::GrantExpired);
         }
         self.grants.get(owner).ok_or(Error::NoGrant)
+    }
+
+    /// [`State::grant_of`] without dropping an expired grant: for a call whose caller is not
+    /// checked yet, which must change nothing the owner's own caller would see.
+    fn grant_in_force(&self, owner: &str, now: u64) -> Result<&Grant> {
+        match self.grants.get(owner) {
+            None => Err(Error::NoGrant),
+            Some(grant) if grant.expires_ms <= now => Err(Error::GrantExpired),
+            Some(grant) => Ok(grant),
+        }
     }
 
     fn floor(&self, record: &Record) -> Option<u64> {
@@ -694,6 +713,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 parked: park::Registry::default(),
                 limits: HashMap::new(),
                 delegations: HashMap::new(),
+                revoked: HashMap::new(),
                 handed_over: None,
             }),
         }
@@ -776,7 +796,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                     }
                     Event::Revoke { issued_ms, .. } => {
                         state.issued(&e.owner, *issued_ms);
-                        state.delegations.retain(|(o, _), _| *o != e.owner);
+                        delegate::bury_owner(&mut state, &e.owner, e.time_ms);
                     }
                     Event::Delegate {
                         issued_ms, sealed, ..
@@ -802,7 +822,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                             state.issued(&e.owner, *issued_ms);
                             let key = (e.owner.clone(), *id);
                             if *revoke {
-                                state.delegations.remove(&key);
+                                delegate::bury(&mut state, key, e.time_ms);
                             } else if let Some(slot) = state.delegations.get_mut(&key) {
                                 slot.opens_ms = None;
                             }
@@ -1016,7 +1036,13 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         let owner = endorsement.owner.as_str();
         let mut state = self.lock()?;
         state.grant_of(owner, now)?;
-        endorsement.verify(&state.devices(owner))?;
+        let known = state.devices(owner);
+        endorsement.verify(&known)?;
+        if known.len() >= MAX_DEVICES && !known.contains(&endorsement.device) {
+            return Err(Error::GrantInvalid {
+                rule: "an owner has at most 8 devices on a node",
+            });
+        }
         state.check_issued(owner, endorsement.issued_ms, now)?;
         state.commit(
             now,
@@ -1092,7 +1118,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         )?;
         state.grants.remove(owner);
         // Delegations end with it: a revocation takes back every key of the owner.
-        state.delegations.retain(|(o, _), _| o != owner);
+        delegate::bury_owner(&mut state, owner, now);
         // Operations that wait hold values opened under the key just taken back.
         state.parked.drop_owner(owner);
         state.issued(owner, revocation.issued_ms);
@@ -1146,25 +1172,43 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         payload: &Payload<'_>,
         now: u64,
     ) -> Result<(&'r Policy, Option<&'r Operation>, Checked)> {
-        // The state of the owner (grant, floor) is told only to a caller whose signature
-        // verifies; anyone else learns nothing about the owner's grants or records.
+        // The state of the owner (devices, grant, floor) is told only to a caller whose
+        // signature verifies; anyone else learns nothing about the owner's grants or records.
+        // So the caller's signature is checked first, against the caller key of the policy as
+        // the call carries it, and that policy is verified against the owner's devices only
+        // after. Whoever holds a record but not its caller key gets `CallerInvalid`, whether
+        // or not the node knows the owner (#140).
         let (grant, floor, devices) = {
-            let mut state = self.lock()?;
+            let state = self.lock()?;
             let grant = state
-                .grant_of(&record.owner, now)
+                .grant_in_force(&record.owner, now)
                 .map(|g| g.user_key.clone());
             (grant, state.floor(record), state.devices(&record.owner))
         };
         // A delegated call runs under the delegated policy, signed by a device the owner
         // still has; the record's own policy is never used for it.
-        let policy = match delegated {
-            Some(d) => {
-                if !devices.contains(&d.device) {
-                    return Err(Error::DelegationUnknown);
+        let signed = match delegated {
+            Some(d) => &d.policy,
+            None => &record.policy,
+        };
+        let policy = &signed.policy;
+        let call = Call {
+            node: &self.public,
+            record,
+            operation: name,
+            payload: payload.sha256(),
+        };
+        // A delegated policy is the node's, not the call's: until the delegate's signature
+        // verifies, the call learns nothing of it, not even its callers or operations.
+        let verified = match delegated {
+            Some(_) => {
+                match policy.caller(&auth.caller) {
+                    Ok(caller) => auth.verify(&caller.key, &call)?,
+                    Err(_) => return Err(auth.refuse(&call)),
                 }
-                self.policies.verify(&d.policy, &devices)?
+                true
             }
-            None => self.policies.verify(&record.policy, &devices)?,
+            None => false,
         };
         let label = match delegated {
             Some(d) => delegated_label(&d.delegate, &auth.caller),
@@ -1229,13 +1273,19 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 rule: "authorization too old or from the future",
             });
         }
-        let call = Call {
-            node: &self.public,
-            record,
-            operation: name,
-            payload: payload.sha256(),
-        };
-        auth.verify(&caller.key, &call)?;
+        if !verified {
+            auth.verify(&caller.key, &call)?;
+        }
+        if let Some(d) = delegated
+            && !devices.contains(&d.device)
+        {
+            return Err(Error::DelegationUnknown);
+        }
+        let policy = self.policies.verify(signed, &devices)?;
+        if matches!(grant, Err(Error::GrantExpired)) {
+            // Told once to the owner's caller: the next call finds no grant.
+            let _ = self.lock()?.grant_of(&record.owner, now);
+        }
         let keys = match delegated {
             // The delegation was checked against the record's policy as it was: once the
             // owner changes it, the delegation no longer holds.
@@ -1317,7 +1367,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     /// [`DESCRIBE`] with the payload [`Payload::Describe`]. The node logs it like a use.
     pub fn describe(&self, record: &Record, auth: &Authorization) -> Result<Description> {
         let now = self.now()?;
-        let delegated = self.delegation_of(record, auth)?;
+        let delegated = self.delegation_of(record, auth, DESCRIBE, &Payload::Describe)?;
         let (policy, _, checked) = self.check_auth(
             record,
             delegated.as_deref(),
@@ -1470,7 +1520,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             });
         }
         let now = self.now()?;
-        let delegated = self.delegation_of(record, auth)?;
+        let delegated = self.delegation_of(record, auth, name, &payload)?;
         let (policy, operation, checked) =
             self.check_call(record, delegated.as_deref(), name, auth, &payload, now)?;
         // What the caller sends is checked in full before the record is opened, so a refused

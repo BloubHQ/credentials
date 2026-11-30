@@ -274,6 +274,7 @@
         "database": {"type": "string", "minLength": 1, "maxLength": 63},
         "client_id": {"type": "string", "minLength": 1, "maxLength": 64},
         "vhost": {"type": "string", "minLength": 1, "maxLength": 255},
+        "ehlo": {"type": "string", "minLength": 1, "maxLength": 253},
         "mechanism": {"enum": ["password", "publickey", "keyboard-interactive", "scram-sha-256", "plain", "login", "xoauth2", "auth", "caching-sha2-password", "token", "user", "apop", "external"]}
       }
     },
