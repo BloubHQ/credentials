@@ -73,6 +73,18 @@ jobs:
   # The OpenPGP signatures the engine writes, checked by implementations independent of it:
   # GnuPG for version 4 (RSA and EdDSA), OpenPGP.js for version 4 and version 6 (GnuPG does
   # not read version 6). The OpenPGP.js package is pinned by its npm integrity.
+  dtls-interop:
+    # DTLS against OpenSSL's s_server (DTLS 1.2), over UDP on loopback.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: openssl version
+      - run: cargo test --locked -p transport --test dtls_openssl -- --ignored --nocapture
+
   openpgp-interop:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -312,13 +324,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.88 --profile minimal
+      - run: rustup toolchain install 1.89 --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: msrv-1.88
+          key: msrv-1.89
       # The enclave crate needs Rust 1.92 (aws-nitro-enclaves-nsm-api); its image is built with
       # rust-toolchain.toml.
-      - run: cargo +1.88 test --workspace --exclude enclave --locked
+      - run: cargo +1.89 test --workspace --exclude enclave --locked
 
   fuzz-shard:
     # The targets are split over SHARDS jobs that run side by side (target i in shard i mod
