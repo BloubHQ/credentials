@@ -448,7 +448,7 @@ mod tests {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.seen.push((self.bytes.position(), self.budget.held()));
             let n = buf.len().min(self.per_read);
-            self.bytes.read(&mut buf[..n])
+            self.bytes.read(buf.get_mut(..n).unwrap_or_default())
         }
     }
 
@@ -479,10 +479,7 @@ mod tests {
     #[test]
     fn a_body_is_charged_as_it_arrives_not_as_announced() {
         let budget = BodyBudget::new(1 << 20);
-        let head = "POST /call HTTP/1.1
-Content-Length: 100000
-
-";
+        let head = "POST /call HTTP/1.1\r\nContent-Length: 100000\r\n\r\n";
         let mut bytes = head.as_bytes().to_vec();
         bytes.resize(head.len() + 100_000, b'x');
         let mut client = Trickle {

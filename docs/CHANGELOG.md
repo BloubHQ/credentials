@@ -14,6 +14,10 @@ before 1.0, minor versions may break formats and APIs.
   room, the body is read and dropped and the request is answered 503. `http::read_request`
   takes the budget and returns the `Held` bytes with the request. Measured: 64 connections
   each holding a 4 MiB body, 274 MiB working set and 522 MiB committed before, 47-48 MiB now.
+- Client packages: Android adds `armeabi-v7a`, and every `libclient.so` is linked with
+  16 KiB page alignment (`-z max-page-size=16384`), which `build/client.sh` checks on each
+  LOAD segment, for Google Play's requirement on apps for Android 15; the iOS XCFramework's
+  simulator library holds `x86_64` besides `arm64`, for Intel Macs (#85).
 - **Breaking: log entries v3** (#56). An entry is now a public part (`log::Public`: seq,
   prev, time, an owner tag, a retention class and the SHA-256 of its body), which the
   node signs and the chain runs over, and a body (`log::Body`): the owner, record, caller,
