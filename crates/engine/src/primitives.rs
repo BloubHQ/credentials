@@ -784,8 +784,11 @@ fn signed(text: &[u8]) -> Result<i64> {
 
 /// `length` bytes of `value` from byte `start`.
 fn slice(value: &[u8], start: &[u8], length: &[u8]) -> Result<Bytes> {
+    // A 64-bit number past what this platform can index is out of range, as it is past the
+    // value: the answer does not depend on the width of `usize` (#139).
     let parse = |t: &[u8]| -> Result<usize> {
-        crate::encoding::digits(t).ok_or(bad("argument is not a number"))
+        let n: u64 = crate::encoding::digits(t).ok_or(bad("argument is not a number"))?;
+        usize::try_from(n).map_err(|_| bad("slice out of range"))
     };
     let start = parse(start)?;
     let end = start
