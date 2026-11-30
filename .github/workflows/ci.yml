@@ -75,6 +75,32 @@ jobs:
           cargo test --locked --target x86_64-unknown-linux-musl
           -p sandbox -p engine -p server -p transport -p relay -p attest -p continuity -p enclave
 
+  # Android's armeabi-v7a is a 32-bit target: `usize` is 32 bits there. The engine and the
+  # client are tested on 32-bit ARM Linux under qemu-user, the same code path with a runner
+  # that exists (#139).
+  armv7:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER: qemu-arm -L /usr/arm-linux-gnueabihf
+      CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+      AR_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-ar
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # As for musl above: the image's package lists first, refreshed only when needed.
+      - run: >-
+          sudo apt-get install -y gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user ||
+          { sudo apt-get update || true;
+          sudo apt-get install -y gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user; }
+      - run: rustup target add armv7-unknown-linux-gnueabihf
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: armv7
+      - run: cargo test --locked --target armv7-unknown-linux-gnueabihf -p engine -p client
+
   # The OpenPGP signatures the engine writes, checked by implementations independent of it:
   # GnuPG for version 4 (RSA and EdDSA), OpenPGP.js for version 4 and version 6 (GnuPG does
   # not read version 6). The OpenPGP.js package is pinned by its npm integrity.
