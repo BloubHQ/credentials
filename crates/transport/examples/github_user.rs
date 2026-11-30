@@ -109,12 +109,13 @@ fn run(token: String) -> Result<(), Box<dyn std::error::Error>> {
     println!("status {}", response.status());
     println!("{}", String::from_utf8_lossy(response.body()));
 
-    // The log: verified by anyone with the node key, details readable by the owner only.
+    // The log: its chain verified by anyone with the node key; the entries readable by the
+    // node and the owner; the details readable by the owner only.
     let entries = node.with_sink(|sink| sink.entries().to_vec());
     verify_chain(&entries, &node.public_key())?;
-    for signed in &entries {
-        println!("log entry: {}", serde_json::to_string(&signed.entry)?);
-        if let Some(detail) = open_detail(&user_key, &signed.entry)? {
+    for entry in node.logged()? {
+        println!("log entry: {}", serde_json::to_string(&entry)?);
+        if let Some(detail) = open_detail(&user_key, &entry)? {
             println!(
                 "  detail for the owner: {}",
                 serde_json::to_string(&detail)?

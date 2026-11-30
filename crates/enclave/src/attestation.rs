@@ -147,6 +147,10 @@ mod tests {
         fn append(&mut self, _: &engine::log::SignedEntry) -> engine::Result<()> {
             Err(engine::Error::LogUnconfirmed)
         }
+
+        fn put_key(&mut self, _: &engine::log::KeyRecord) -> engine::Result<()> {
+            Err(engine::Error::LogUnconfirmed)
+        }
     }
 
     #[test]

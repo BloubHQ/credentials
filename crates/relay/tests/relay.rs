@@ -23,6 +23,7 @@ use transport::Socket;
 struct MemoryStore {
     entries: Mutex<HashMap<NodePublicKey, Vec<SignedEntry>>>,
     heads: Mutex<Vec<SignedHead>>,
+    keys: Mutex<Vec<engine::log::KeyRecord>>,
     refuse: AtomicBool,
 }
 
@@ -38,6 +39,11 @@ impl LogStore for MemoryStore {
         }
         let mut entries = self.entries.lock().unwrap();
         entries.entry(*node).or_default().push(entry.clone());
+        Ok(())
+    }
+
+    fn put_key(&self, _: &NodePublicKey, key: &engine::log::KeyRecord) -> Result<(), String> {
+        self.keys.lock().unwrap().push(key.clone());
         Ok(())
     }
 
@@ -131,6 +137,10 @@ struct Discard;
 
 impl engine::log::LogSink for Discard {
     fn append(&mut self, _: &SignedEntry) -> engine::Result<()> {
+        Err(engine::Error::LogUnconfirmed)
+    }
+
+    fn put_key(&mut self, _: &engine::log::KeyRecord) -> engine::Result<()> {
         Err(engine::Error::LogUnconfirmed)
     }
 }

@@ -19,7 +19,9 @@ use engine::error::TransportKind;
 use engine::fields::Fields;
 use engine::grant::{GrantTerms, RecordPin};
 use engine::keys::{CallerKey, DeviceKey, NodeKey, UserKey};
-use engine::log::{Detail, Event, LogSink, MemorySink, SignedEntry, verify_chain};
+use engine::log::{
+    Body, Detail, Entry, Event, KeyRecord, LogSink, MemorySink, SignedEntry, verify_chain,
+};
 use engine::node::{CallerExchange, Clock, Node, Outcome, Response, StreamOutput};
 use engine::policy::{
     Caller, CallerRequest, Capture, Destination, FieldSpec, Injection, Input, Method, Operation,
@@ -432,12 +434,22 @@ fn log_of(node: &TestNode<'_>) -> Vec<SignedEntry> {
     node.with_sink(|sink| sink.entries().to_vec())
 }
 
+/// The entries of the node with their content, as the operator reads them.
+fn opened(node: &TestNode<'_>) -> Vec<Entry> {
+    node.logged().unwrap()
+}
+
+/// The owners' log keys the sink of the node holds.
+fn keys_of(node: &TestNode<'_>) -> Vec<KeyRecord> {
+    node.with_sink(|sink| sink.keys().to_vec())
+}
+
 /// The last logged event `keep` accepts.
 fn last_event(node: &TestNode<'_>, keep: fn(&Event) -> bool) -> Event {
-    log_of(node)
+    opened(node)
         .into_iter()
         .rev()
-        .map(|e| e.entry.event)
+        .map(|e| e.event)
         .find(keep)
         .unwrap()
 }
@@ -1000,7 +1012,7 @@ fn grants_end_and_revokes_erase() {
     assert!(transport.sent.is_empty());
 
     grant_on(&s.node, &s.device, [1u8; 32], NOW + 365 * DAY, &[]).unwrap();
-    match &log_of(&s.node).last().unwrap().entry.event {
+    match &opened(&s.node).last().unwrap().event {
         Event::Grant { expires_ms, .. } => assert_eq!(*expires_ms, NOW + 30 * DAY),
         other => panic!("unexpected event {other:?}"),
     }
@@ -1086,7 +1098,7 @@ fn derivations_hand_back_only_one_way_outputs() {
         .map(|b| format!("{b:02x}"))
         .collect();
     assert_eq!(tag, expected.as_bytes());
-    match &log_of(&s.node).last().unwrap().entry.event {
+    match &opened(&s.node).last().unwrap().event {
         Event::Derive { .. } => {}
         other => panic!("unexpected event {other:?}"),
     }
@@ -1150,11 +1162,13 @@ fn a_tampered_chain_is_found() {
         "the log must not hold a secret"
     );
 
-    // Entries: grant, then a use and its done for each request.
+    // Entries: grant, then a use and its done for each request. A changed body is not the
+    // one the node signed.
+    assert!(matches!(opened(&s.node)[3].event, Event::Use { .. }));
     let mut edited = entries.clone();
-    match &mut edited[3].entry.event {
-        Event::Use { operation, .. } => *operation = "innocent".into(),
-        other => panic!("unexpected event {other:?}"),
+    match &mut edited[3].body {
+        Some(Body::Sealed(sealed)) => sealed.ct[0] ^= 1,
+        other => panic!("unexpected body {other:?}"),
     }
     assert_eq!(
         verify_chain(&edited, &key),
@@ -1396,9 +1410,9 @@ fn a_session_login_feeds_a_cookie_to_the_caller_request() {
     let second = text(&transport.sent[1]);
     assert!(second.starts_with("GET /orders HTTP/1.1\r\n"));
     assert!(second.contains("Cookie: sid=sess_0123456789abcdef\r\n"));
-    let uses = log_of(&s.node)
+    let uses = opened(&s.node)
         .iter()
-        .filter(|e| matches!(e.entry.event, Event::Use { .. }))
+        .filter(|e| matches!(e.event, Event::Use { .. }))
         .count();
     assert_eq!(uses, 2, "one entry per request");
 }
@@ -1702,18 +1716,18 @@ fn a_stream_logs_in_then_carries_the_caller() {
             b"a2 SELECT INBOX\r\n".to_vec()
         ]
     );
-    let entries = log_of(&s.node);
+    let entries = opened(&s.node);
     let stream = entries
         .iter()
         .rev()
-        .find(|e| matches!(e.entry.event, Event::Stream { .. }))
+        .find(|e| matches!(e.event, Event::Stream { .. }))
         .unwrap();
     assert!(
-        !serde_json::to_string(stream)
+        !serde_json::to_string(&log_of(&s.node))
             .unwrap()
             .contains("imap.example.com")
     );
-    match engine::log::open_detail(&user_key(), &stream.entry).unwrap() {
+    match engine::log::open_detail(&user_key(), stream).unwrap() {
         Some(Detail::Stream { host, port, .. }) => {
             assert_eq!((host.as_str(), port), ("imap.example.com", 993));
         }
@@ -2025,7 +2039,7 @@ fn a_clock_that_goes_back_keeps_the_chain_valid() {
     call_derive(&s.node, &s.record, "derive", b"x").unwrap();
     let entries = log_of(&s.node);
     verify_chain(&entries, &s.node.public_key()).unwrap();
-    assert_eq!(entries.last().unwrap().entry.time_ms, NOW + 5000);
+    assert_eq!(entries.last().unwrap().public.time_ms, NOW + 5000);
     // Behind the time the node started, nothing signed is accepted.
     clock.set(NOW - 1000);
     assert!(matches!(
@@ -2365,10 +2379,7 @@ fn calls_need_a_listed_caller_and_a_fresh_signature() {
             rule: "authorization used before"
         })
     );
-    let callers: Vec<String> = log_of(&s.node)
-        .iter()
-        .map(|e| e.entry.caller.clone())
-        .collect();
+    let callers: Vec<String> = opened(&s.node).iter().map(|e| e.caller.clone()).collect();
     assert_eq!(callers, ["", "app", "app"]);
 
     // The reader may use its own operation.
@@ -2547,17 +2558,15 @@ fn a_restarted_node_continues_its_chain_and_its_floors() {
         .record
         .unwrap();
     let before = log_of(&node);
+    let keys = keys_of(&node);
     drop(node);
 
-    let mut sink = MemorySink::new();
-    for entry in &before {
-        engine::log::LogSink::append(&mut sink, entry).unwrap();
-    }
     let node = Node::restore(
         NodeKey::from_bytes(&mut node_key.clone()),
-        sink,
+        MemorySink::holding(before.clone(), keys.clone()),
         &clock,
         &before,
+        &keys,
     )
     .unwrap();
     clock.set(now() + 2);
@@ -2577,7 +2586,8 @@ fn a_restarted_node_continues_its_chain_and_its_floors() {
     let after = log_of(&node);
     assert!(after.len() > before.len());
     verify_chain(&after, &node.public_key()).unwrap();
-    engine::log::verify_owner_chain(&after, OWNER, &node.public_key()).unwrap();
+    let mine = node.owner_entries(&after, OWNER).unwrap();
+    engine::log::verify_owner_chain(&mine, OWNER, &node.public_key()).unwrap();
 }
 
 #[test]
@@ -2941,11 +2951,12 @@ fn the_log_store_cannot_read_where_a_value_went() {
     let json = serde_json::to_string(&entries).unwrap();
     assert!(!json.contains("patients"), "{json}");
     assert!(!json.contains("api.example.com"), "{json}");
-    let used = entries
+    let opened = opened(&s.node);
+    let used = opened
         .iter()
-        .find(|e| matches!(e.entry.event, Event::Use { .. }))
+        .find(|e| matches!(e.event, Event::Use { .. }))
         .unwrap();
-    match engine::log::open_detail(&user_key(), &used.entry).unwrap() {
+    match engine::log::open_detail(&user_key(), used).unwrap() {
         Some(Detail::Use {
             path,
             host,
@@ -2959,7 +2970,7 @@ fn the_log_store_cannot_read_where_a_value_went() {
         other => panic!("unexpected detail {other:?}"),
     }
     assert_eq!(
-        engine::log::open_detail(&UserKey::from_bytes(&mut [9u8; 32]), &used.entry),
+        engine::log::open_detail(&UserKey::from_bytes(&mut [9u8; 32]), used),
         Err(Error::RecordOpen)
     );
 }
@@ -3082,6 +3093,7 @@ fn a_saved_grant_does_not_open_a_restarted_node() {
     node.revoke(&device.revoke(OWNER, &node.public_key(), issued()).unwrap())
         .unwrap();
     let full = log_of(&node);
+    let keys = keys_of(&node);
     drop(node);
 
     // The operator restarts with the log cut before the grant, or with all of it.
@@ -3092,6 +3104,7 @@ fn a_saved_grant_does_not_open_a_restarted_node() {
             sink_of(&full[..cut]),
             &clock,
             &full[..cut],
+            &keys,
         )
         .unwrap();
         assert!(
@@ -3119,8 +3132,9 @@ fn an_anchored_restore_refuses_a_cut_log() {
     call_derive(&node, &record, "derive", b"x").unwrap();
     let anchor = node.checkpoint().unwrap();
     let full = log_of(&node);
+    let keys = keys_of(&node);
     let restore = |entries: &[SignedEntry], anchor| {
-        Node::restore_anchored(key(), sink_of(entries), &clock, entries, anchor).map(|_| ())
+        Node::restore_anchored(key(), sink_of(entries), &clock, entries, &keys, anchor).map(|_| ())
     };
     restore(&full, &anchor).unwrap();
     let len = full.len() as u64;
@@ -3454,6 +3468,7 @@ fn a_clock_stepped_back_after_a_restart_opens_nothing_old() {
         NodeKey::from_bytes(&mut [9u8; 32]),
         MemorySink::new(),
         &clock,
+        &[],
         &[],
     )
     .unwrap();

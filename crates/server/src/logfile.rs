@@ -1,5 +1,6 @@
-//! A node log kept in files: an append-only JSONL file of signed entries ([`FileSink`]) and
-//! its latest checkpoint next to it ([`HeadFile`], [`head_path`]). `credentials serve` keeps
+//! A node log kept in files: an append-only JSONL file of signed entries ([`FileSink`]), the
+//! owners' log keys next to it ([`keys_path`]), and its latest checkpoint ([`HeadFile`],
+//! [`head_path`]). `credentials serve` keeps
 //! its log this way, and `credentials host` keeps the log of each enclave node the same way.
 //!
 //! One writer per log: a [`FileSink`] holds an exclusive lock on its file while it lives
@@ -20,7 +21,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use engine::Error as EngineError;
-use engine::log::{LogSink, SignedEntry, SignedHead};
+use engine::log::{KeyRecord, LogSink, SignedEntry, SignedHead};
 use serde::Serialize;
 
 use crate::{Hooks, Sink};
@@ -98,21 +99,18 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// An append-only JSONL file of signed entries. `append` returns `Ok` only after the line is
-/// written and `sync_data` returned.
-pub struct FileSink {
+/// One append-only JSONL file, opened for its one writer: `append` returns only after the
+/// line is written and `sync_data` returned.
+struct Lines {
     file: File,
     len: u64,
-    /// The last entry in the file (`Some(None)` for an empty file), or `None` when a write
-    /// failed and the file could not be cut back, so its end is unknown.
-    stored: Option<Option<SignedEntry>>,
 }
 
-impl FileSink {
-    /// Opens the log at `path` (created when missing) and reads every entry in it. A last
-    /// line without its newline is an entry whose write never completed, so never confirmed:
-    /// it is cut off.
-    pub fn open(path: &Path) -> Result<(Self, Vec<SignedEntry>), Error> {
+impl Lines {
+    /// Opens the file at `path` (created when missing) and reads every line of it as a `T`. A
+    /// last line without its newline is a write that never completed, so never confirmed: it
+    /// is cut off.
+    fn open<T: serde::de::DeserializeOwned>(path: &Path) -> Result<(Self, Vec<T>), Error> {
         let io = |source: io::Error| Error::Io {
             context: path.display().to_string(),
             source,
@@ -138,7 +136,7 @@ impl FileSink {
             .map_or(0, |i| i.saturating_add(1));
         if complete < bytes.len() {
             eprintln!(
-                "warning: {}: cutting an incomplete last line ({} bytes); its entry was never confirmed",
+                "warning: {}: cutting an incomplete last line ({} bytes); it was never confirmed",
                 path.display(),
                 bytes.len().saturating_sub(complete)
             );
@@ -146,32 +144,32 @@ impl FileSink {
                 .and_then(|()| file.sync_data())
                 .map_err(io)?;
         }
-        let mut entries = Vec::new();
+        let mut items = Vec::new();
         let lines = bytes.get(..complete).unwrap_or(&[]).split(|b| *b == b'\n');
         for (i, line) in lines.enumerate() {
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let entry: SignedEntry =
-                serde_json::from_slice(line).map_err(|source| Error::Entry {
-                    path: path.display().to_string(),
-                    line: i.saturating_add(1),
-                    source,
-                })?;
-            entries.push(entry);
+            let item: T = serde_json::from_slice(line).map_err(|source| Error::Entry {
+                path: path.display().to_string(),
+                line: i.saturating_add(1),
+                source,
+            })?;
+            items.push(item);
         }
-        let sink = Self {
-            file,
-            len: complete as u64,
-            stored: Some(entries.last().cloned()),
-        };
-        Ok((sink, entries))
+        Ok((
+            Self {
+                file,
+                len: complete as u64,
+            },
+            items,
+        ))
     }
-}
 
-impl LogSink for FileSink {
-    fn append(&mut self, entry: &SignedEntry) -> engine::Result<()> {
-        let mut line = serde_json::to_vec(entry).map_err(|_| EngineError::LogUnconfirmed)?;
+    /// Appends one line. On a failure it cuts back what may have been written and returns
+    /// whether the cut worked (`Err(true)`: the file ends where it did).
+    fn append<T: Serialize>(&mut self, item: &T) -> Result<(), bool> {
+        let mut line = serde_json::to_vec(item).map_err(|_| true)?;
         line.push(b'\n');
         let written = self
             .file
@@ -182,29 +180,92 @@ impl LogSink for FileSink {
         match written {
             Ok(()) => {
                 self.len = self.len.saturating_add(line.len() as u64);
-                self.stored = Some(Some(entry.clone()));
                 Ok(())
             }
             Err(e) => {
                 eprintln!("error: log write failed: {e}");
-                // Cut what may have been written, so the file ends with the last confirmed
-                // entry again.
                 let cut = self
                     .file
                     .set_len(self.len)
                     .and_then(|()| self.file.sync_data());
-                if cut.is_err() {
+                Err(cut.is_ok())
+            }
+        }
+    }
+}
+
+/// The path of the owners' log keys kept next to the log ([`engine::log::KeyRecord`]).
+pub fn keys_path(log: &Path) -> PathBuf {
+    let mut path = log.as_os_str().to_owned();
+    path.push(".keys.jsonl");
+    PathBuf::from(path)
+}
+
+/// What a log holds when it is opened.
+pub struct Stored {
+    /// Every entry, from the first.
+    pub entries: Vec<SignedEntry>,
+    /// The owners' log keys.
+    pub keys: Vec<KeyRecord>,
+}
+
+/// An append-only JSONL file of signed entries, and next to it ([`keys_path`]) a JSONL file
+/// of the owners' log keys. Both are synced before `append` and `put_key` return.
+pub struct FileSink {
+    entries: Lines,
+    keys: Lines,
+    /// The last entry in the file (`Some(None)` for an empty file), or `None` when a write
+    /// failed and the file could not be cut back, so its end is unknown.
+    stored: Option<Option<SignedEntry>>,
+}
+
+impl FileSink {
+    /// Opens the log at `path` and its key file (created when missing) and reads both.
+    pub fn open(path: &Path) -> Result<(Self, Stored), Error> {
+        let (entries, logged) = Lines::open::<SignedEntry>(path)?;
+        let (keys, records) = Lines::open::<KeyRecord>(&keys_path(path))?;
+        let sink = Self {
+            entries,
+            keys,
+            stored: Some(logged.last().cloned()),
+        };
+        Ok((
+            sink,
+            Stored {
+                entries: logged,
+                keys: records,
+            },
+        ))
+    }
+}
+
+impl LogSink for FileSink {
+    fn append(&mut self, entry: &SignedEntry) -> engine::Result<()> {
+        match self.entries.append(entry) {
+            Ok(()) => {
+                self.stored = Some(Some(entry.clone()));
+                Ok(())
+            }
+            Err(cut) => {
+                // When the cut failed, the end of the file is unknown.
+                if !cut {
                     self.stored = None;
                 }
                 Err(EngineError::LogUnconfirmed)
             }
         }
     }
+
+    fn put_key(&mut self, key: &KeyRecord) -> engine::Result<()> {
+        self.keys
+            .append(key)
+            .map_err(|_| EngineError::LogUnconfirmed)
+    }
 }
 
 impl Sink for FileSink {
     fn confirmed(&self) -> u64 {
-        self.len
+        self.entries.len
     }
 
     fn stored(&mut self) -> Option<Option<SignedEntry>> {
@@ -285,7 +346,7 @@ mod tests {
         let dir = scratch("lock");
         let log = dir.join("node.log");
         let (first, entries) = FileSink::open(&log).unwrap();
-        assert!(entries.is_empty());
+        assert!(entries.entries.is_empty() && entries.keys.is_empty());
         match FileSink::open(&log) {
             Err(Error::InUse { path }) => assert_eq!(path, log.display().to_string()),
             Err(other) => panic!("expected InUse, got {other}"),

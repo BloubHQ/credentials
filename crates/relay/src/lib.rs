@@ -25,7 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use engine::keys::NodePublicKey;
-use engine::log::{LogSink, SignedEntry, SignedHead};
+use engine::log::{KeyRecord, LogSink, SignedEntry, SignedHead};
 use serde::{Deserialize, Serialize};
 use transport::{Connector, Socket};
 
@@ -232,6 +232,9 @@ pub enum LogMessage {
     },
     /// An entry to append. Answered with [`LogReply::Confirmed`] once it is synced.
     Entry(SignedEntry),
+    /// The log key of an owner, to keep next to the log. Answered with
+    /// [`LogReply::Confirmed`] once it is synced.
+    Key(KeyRecord),
     /// A checkpoint to keep next to the log.
     Head(SignedHead),
 }
@@ -442,6 +445,17 @@ impl LogSink for RelaySink {
             }
         }
     }
+
+    fn put_key(&mut self, key: &KeyRecord) -> engine::Result<()> {
+        self.link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(&LogMessage::Key(key.clone()))
+            .map_err(|e| {
+                eprintln!("error: the host did not confirm a log key: {e}");
+                engine::Error::LogUnconfirmed
+            })
+    }
 }
 
 impl Sink for RelaySink {
@@ -474,6 +488,9 @@ pub trait LogStore: Send + Sync {
     /// Appends an entry to the log of `node` and syncs it.
     fn append(&self, node: &NodePublicKey, entry: &SignedEntry) -> Result<(), String>;
 
+    /// Keeps the log key of an owner next to the log of `node`, synced.
+    fn put_key(&self, node: &NodePublicKey, key: &KeyRecord) -> Result<(), String>;
+
     /// Keeps a checkpoint of the log of `node`.
     fn checkpoint(&self, node: &NodePublicKey, head: &SignedHead) -> Result<(), String>;
 }
@@ -498,6 +515,10 @@ pub fn serve_log<S: Read + Write, L: LogStore + ?Sized>(
             },
             (LogMessage::Hello { .. }, Some(_)) => LogReply::Refused("hello sent twice".into()),
             (LogMessage::Entry(entry), Some(node)) => match store.append(node, &entry) {
+                Ok(()) => LogReply::Confirmed,
+                Err(e) => LogReply::Refused(e),
+            },
+            (LogMessage::Key(key), Some(node)) => match store.put_key(node, &key) {
                 Ok(()) => LogReply::Confirmed,
                 Err(e) => LogReply::Refused(e),
             },
