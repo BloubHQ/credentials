@@ -2667,6 +2667,23 @@ fn renderings_and_responses_have_budgets() {
         "hex(".repeat(16),
         ")".repeat(16)
     );
+    // The bound is relative, so it holds on any machine (and under qemu): the time of a call
+    // that renders about 1 MiB (nine hex() of the same input), in the same process.
+    let nine = format!("{{{{ len({}$input{}) }}}}", "hex(".repeat(9), ")".repeat(9));
+    let one = setup(
+        &clock,
+        derive_policy(vec![secret("k")], &nine),
+        &[("k", b"0123456789")],
+    );
+    let mut calls: Vec<std::time::Duration> = (0..5)
+        .map(|_| {
+            let started = std::time::Instant::now();
+            call_derive(&one.node, &one.record, "derive", &[b'/'; 1024]).unwrap();
+            started.elapsed()
+        })
+        .collect();
+    calls.sort_unstable();
+    let call = calls[2];
     let s = setup(
         &clock,
         derive_policy(vec![secret("k")], &blowup),
@@ -2677,14 +2694,14 @@ fn renderings_and_responses_have_budgets() {
         call_derive(&s.node, &s.record, "derive", &[b'/'; 1024]),
         Err(Error::Budget { what: "bytes" })
     );
-    // Under emulation (the armv7 job runs on qemu) the bound is scaled by TEST_TIME_SCALE.
-    let scale: u64 = std::env::var("TEST_TIME_SCALE")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
+    // Unbounded, the blow-up would render 2^16 times the input; the budget
+    // (MAX_RENDER_BYTES, 128 MiB) stops it at about 128 such calls' work.
     let elapsed = started.elapsed();
-    assert!(elapsed.as_secs() < 10 * scale, "{elapsed:?}");
-    println!("budget refusal in {elapsed:?}");
+    println!("budget refusal in {elapsed:?}, one call {call:?}");
+    assert!(
+        elapsed < call * 1000,
+        "{elapsed:?} against {call:?} for one call"
+    );
 
     let policy = request_policy(
         vec![secret("token")],
