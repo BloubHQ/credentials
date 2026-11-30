@@ -59,6 +59,9 @@ before 1.0, minor versions may break formats and APIs.
   (median of 401 runs, old and new interleaved, a fresh buffer each, every frame used): 10-byte
   frames, 514-543 us before and 368-383 us now in 4 KiB reads (what the links read), 918-977 us
   and 382-397 us in 16 KiB reads; 1,202-byte frames in 4 KiB reads, 6.2-7.0 us and 5.5-6.2 us.
+- `continuity` no longer depends on `zeroize`, which it did not use (#50); the enclave image
+  file is the same size (24,551,510 bytes). `build/build.sh` prints the size of the image
+  file it writes.
 - Relay: the egress side of a datagram link sends each datagram straight from its read
   buffer (`relay::datagram::peek_datagram`) instead of copying it out first: one allocation
   less per datagram. The link as a whole gains little, since each datagram still costs a
