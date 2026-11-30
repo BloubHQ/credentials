@@ -380,6 +380,9 @@ jobs:
           test "$(wc -l <"$RUNNER_TEMP/fuzz/targets")" -eq "$(find fuzz_targets -name '*.rs' | wc -l)"
           while read -r target; do
             cp "target/x86_64-unknown-linux-gnu/release/$target" "$RUNNER_TEMP/fuzz/"
+            # Line tables, for file:line in the stack trace of a crash.
+            # (grep without -q reads to the end: no SIGPIPE for readelf under pipefail.)
+            readelf -S "$RUNNER_TEMP/fuzz/$target" | grep '\.debug_line' >/dev/null
           done <"$RUNNER_TEMP/fuzz/targets"
           # A tar keeps the executable bits, which the artifact zip does not; zstd, since the
           # binaries (with their debug info, for the stack traces of a crash) are about 2.5 GB.
@@ -440,8 +443,17 @@ jobs:
             # What `cargo fuzz run` runs (cargo-fuzz 0.13.2): its ASAN_OPTIONS, the artifacts
             # and corpus directories of the target.
             mkdir -p "corpus/$target" "artifacts/$target"
+            # -malloc_limit_mb: one allocation over 64 MB from an input of at most 4 KB (the
+            # default -max_len) is an amplification, such as a count from a server reply
+            # trusted for a preallocation (#52), and fails the run. The sandbox targets may
+            # grow a module's memory to sandbox::MAX_MEMORY (64 MiB) by design: 128 for them.
+            case "$target" in
+              sandbox_*) limit=128 ;;
+              *) limit=64 ;;
+            esac
             ASAN_OPTIONS=detect_odr_violation=0 "$bin/$target" \
-              -artifact_prefix="artifacts/$target/" -max_total_time="$FUZZ_SECONDS" "corpus/$target" </dev/null
+              -artifact_prefix="artifacts/$target/" -max_total_time="$FUZZ_SECONDS" \
+              -malloc_limit_mb="$limit" "corpus/$target" </dev/null
             echo "::endgroup::"
             ran=$((ran + 1))
           done <"$bin/targets"
