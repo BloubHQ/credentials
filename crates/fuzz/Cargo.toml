@@ -247,8 +247,3 @@ path = "fuzz_targets/dtls_client.rs"
 test = false
 doc = false
 bench = false
-
-# Line tables only: file and line in the stack traces of a crash, without the full debug
-# info that made the 32 binaries 2.48 GB.
-[profile.release]
-debug = "line-tables-only"
