@@ -2677,7 +2677,14 @@ fn renderings_and_responses_have_budgets() {
         call_derive(&s.node, &s.record, "derive", &[b'/'; 1024]),
         Err(Error::Budget { what: "bytes" })
     );
-    assert!(started.elapsed().as_secs() < 10);
+    // Under emulation (the armv7 job runs on qemu) the bound is scaled by TEST_TIME_SCALE.
+    let scale: u64 = std::env::var("TEST_TIME_SCALE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_secs() < 10 * scale, "{elapsed:?}");
+    println!("budget refusal in {elapsed:?}");
 
     let policy = request_policy(
         vec![secret("token")],
