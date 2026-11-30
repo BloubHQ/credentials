@@ -256,6 +256,6 @@ cp "$WORK/assembly/enclave.eif" "$OUT/enclave.eif"
     printf '}\n'
 } >"$OUT/measurements.json"
 
-say "wrote $OUT/enclave.eif (sha256 $(sha256_stdin <"$OUT/enclave.eif"))"
+say "wrote $OUT/enclave.eif ($(wc -c <"$OUT/enclave.eif" | tr -d ' ') bytes, sha256 $(sha256_stdin <"$OUT/enclave.eif"))"
 say "wrote $OUT/measurements.json"
 cat "$OUT/measurements.json"
