@@ -19,7 +19,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use engine::egress::{Arrived, Stream};
@@ -117,6 +117,26 @@ fn free_port() -> u16 {
 fn exchange(options: &[&str], dir: &std::path::Path, roots: &Arc<RootCertStore>) -> &'static str {
     let port = free_port();
     let mut server = serve(options, dir, port);
+    // What s_server prints, read as it comes: the test waits for the ping to be printed
+    // rather than killing the server right after the pong.
+    let printed = Arc::new(Mutex::new(Vec::new()));
+    let mut out = server.child.stdout.take().unwrap();
+    let reader = {
+        let printed = Arc::clone(&printed);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = out.read(&mut chunk) {
+                printed.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        })
+    };
+    let has_ping = |printed: &Mutex<Vec<u8>>| {
+        printed
+            .lock()
+            .unwrap()
+            .windows(14)
+            .any(|w| w == b"ping-from-node")
+    };
     let started = Instant::now();
     let mut stream = connect(port, roots, HOST)
         .unwrap_or_else(|e| panic!("{options:?}: no DTLS with s_server: {e}"));
@@ -138,18 +158,17 @@ fn exchange(options: &[&str], dir: &std::path::Path, roots: &Arc<RootCertStore>)
         got.windows(17).any(|w| w == b"pong-from-openssl"),
         "{options:?}: {got:?}"
     );
+    // The server may take the pong from its input before the ping from the socket.
+    let until = Instant::now() + Duration::from_secs(5);
+    while !has_ping(&printed) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     stream.close().unwrap();
     drop(stream);
     drop(input);
     let _ = server.child.kill();
-    let mut printed = String::new();
-    server
-        .child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_string(&mut printed)
-        .unwrap();
+    let _ = reader.join();
+    let printed = String::from_utf8_lossy(&printed.lock().unwrap()).into_owned();
     assert!(printed.contains("ping-from-node"), "{options:?}: {printed}");
     version
 }
