@@ -99,7 +99,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: armv7
-      - run: cargo test --locked --target armv7-unknown-linux-gnueabihf -p engine -p client
+      # Every test binary runs, so one failure does not hide the others.
+      - run: >-
+          cargo test --locked --no-fail-fast --target armv7-unknown-linux-gnueabihf
+          -p engine -p client
 
   # The OpenPGP signatures the engine writes, checked by implementations independent of it:
   # GnuPG for version 4 (RSA and EdDSA), OpenPGP.js for version 4 and version 6 (GnuPG does
