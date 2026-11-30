@@ -45,16 +45,18 @@ Rust names; Swift and Kotlin use the same names in camel case (`verifyNode`), Ja
 | `endorse_device(device_key, owner, identity_json, new_device_public_key)` | endorsement JSON | Adds another device of the owner on the node |
 | `retire_device(device_key, owner, identity_json, device_public_key)` | retirement JSON | Withdraws another device |
 | `sign_policy(device_key, policy_json)` | signed policy JSON | Signs a policy ([docs/policy.md](../../docs/policy.md)) |
+| `upgrade_policy(policy_json)` | `{"policy", "notes"}` JSON | Converts a policy of the format before steps (signed or not) into the step language; show the notes to the owner, who signs the policy again |
 | `seal_record(user_key, signed_policy_json, record_id, owner, fields: [Field])` | record JSON | Encrypts the values of a record; a typed record's values are checked against its kind first |
 | `rewrap_record(user_key, record_json, signed_policy_json)` | record JSON | The record under a new policy, one generation later |
 | `pin_record(device_key, record_json)` | pin JSON | Nodes refuse older generations of the record |
-| `sign_call(caller_key, caller, identity_json, record_json, operation, body_json)` | signed call JSON | A call of an app on a record |
+| `sign_call(caller_key, caller, identity_json, record_json, operation, body_json)` | signed call JSON | A call of an app on a record; `body_json` as in [Call bodies](#call-bodies) |
 | `sign_derive_call(caller_key, caller, identity_json, record_json, operation, input)` | signed call JSON | The same for a derivation of `input` |
 | `sign_describe_call(caller_key, caller, identity_json, record_json)` | signed call JSON | `describe` on a typed record: public fields and masks, never a secret field |
 | `summarize(policy_json, previous_policy_json?)` | summary JSON | Where each secret can go, what comes back, risk flags, and what widens over the previous version |
 | `policy_json_schema()` | `String` | The JSON Schema of the policy format |
 | `item_kinds()` | `String` | The reviewed kinds of item |
 | `sign_kind(device_key, kind_json)` | signed kind JSON | A custom kind of item |
+| `item_fill(binding_json, fill_json)` | fill JSON | The browser `fill` of a typed item from roles and selectors (`{"fields": [{"role": "password", "selector": "#pw"}], "submit": {"selector": "form"}}`), for the `send` of a policy |
 | `approval_lines(summary_json)` | `[String]` | What to show the owner before `approve`, one line per field of the summary (or of the pending reply): a delegated call first says the caller acts for a delegate, not for the owner |
 | `approval_hash(summary_json)` | `String` | The SHA-256 an approval signs (of a summary, or of the pending reply that carries it) |
 | `approve(device_key, identity_json, summary_json)` | approval JSON | Approves a summary that node built (or the `approval_required` reply as the node sent it), while it is open; for `POST /approve` |
@@ -72,15 +74,65 @@ Operations that wait). The app shows it on the owner's device, which answers or 
 then the app resumes:
 
 ```kotlin
-val reply = http.post("$url/call", signCall(callerKey, "app", identity, record, "pay", """{"kind": "http"}"""))
-val pending = reply.ok                                     // {"kind": "approval_required", "id", "summary"}
+import org.json.JSONObject
+
+val call = signCall(callerKey, "app", identity, record, "pay", """{"kind": "http"}""")  // a String
+val reply = JSONObject(http.post("$url/call", call))     // {"ok": ..., "record": ...}
+val pending = reply.getJSONObject("ok")                  // {"kind": "approval_required", "id", "summary"}
+val latest = if (reply.isNull("record")) record else reply.getJSONObject("record").toString()
 // On the owner's device: show every line (a delegated call says whom the caller acts for),
 // then approve.
-approvalLines(pending).forEach { ui.addLine(it) }
-http.post("$url/approve", approve(deviceKey, identity, pending))
-// Back in the app:
-http.post("$url/call", signResumeCall(callerKey, "app", identity, record, "pay", pending.id))
+approvalLines(pending.toString()).forEach { ui.addLine(it) }
+http.post("$url/approve", approve(deviceKey, identity, pending.toString()))
+// Back in the app, with the record the node handed back last:
+http.post("$url/call", signResumeCall(callerKey, "app", identity, latest, "pay", pending.getString("id")))
 ```
+
+Every function takes and returns JSON as a `String`; parse what the node answers with the
+platform's JSON library (`org.json`, `JSONSerialization`, `JSON.parse`).
+
+### Call bodies
+
+`body_json` of `sign_call` and `sign_delegated_call` is one of these, by the kind of the
+operation. Bytes are unpadded base64url, a `destination` is an object, and `headers` are
+`[name, value]` pairs (each a header the operation lists), not an object:
+
+```text
+{"kind": "http"}
+{"kind": "http", "request": {"method": "GET", "destination": {"host": "api.github.com", "port": 443}, "path": "/user", "headers": [["Accept", "application/vnd.github+json"]]}}
+{"kind": "http", "request": {"method": "POST", "destination": {"host": "api.example.com", "port": 443}, "path": "/v1/items", "headers": [["Content-Type", "application/json"]], "body": "eyJuYW1lIjoiYSJ9"}}
+{"kind": "derive", "input": "aGVsbG8"}
+{"kind": "stream", "destination": {"host": "imap.example.com", "port": 993}, "exchanges": [{"send": "YTEgTk9PUA0K", "until": ["DQo"]}]}
+{"kind": "session", "destination": {"host": "db.example.com", "port": 5432}, "commands": [{"name": "user_by_id", "params": ["42"]}]}
+{"kind": "session", "destination": {"host": "smtp.example.com", "port": 465}, "mail": [{"from": "a@example.com", "to": ["b@example.com"], "data": "U3ViamVjdDogaGkNCg0KaGVsbG8NCg"}]}
+{"kind": "socket"}
+```
+
+- `{"kind": "http"}` with no request is for an operation whose steps send only requests the
+  policy fixes; `request` is the caller's request when a step takes one (`body` is `$body`
+  to its templates, the `{name}` path parameters fill the operation's path).
+- `socket` (a WebSocket, with an optional `request` for the handshake) runs on
+  `POST /stream`, as does an SSH shell (`session` with no commands).
+- `derive`, `describe` and `resume` have their own functions: `sign_derive_call`,
+  `sign_describe_call` and `sign_resume_call`.
+
+A body that does not parse fails with `invalid_input` when it is signed; one that parses but
+breaks the operation's contract (a header it does not list, another host) is refused by the
+node.
+
+### A node on your machine
+
+`credentials serve` answers `GET /identity` but not `GET /attestation`: there is no Nitro
+document outside an enclave, so `verify_node` and `verify_attestation_reply` cannot make a
+`VerifiedNode`, and `grant`, `regrant` and `delegate` cannot be used against it. That is
+deliberate; the client has no way to seal a user key to a node it did not attest.
+
+To develop against a local node, the owner's side runs on the
+[CLI](../cli/README.md) (`keygen`, `policy sign`, `seal`, `grant --send` without
+`--attestation`, which warns), and the app uses the client only for what needs no
+attestation: `sign_call` and the other `sign_*_call` functions, with `identity_json` from
+`GET /identity`. The key files of the CLI are the client's key strings, so the same caller
+key works in both.
 
 `grant` takes a `VerifiedNode`, never a bare identity, and only `verify_node` and
 `verify_attestation_reply` make one; it must be at most five minutes old. So an app cannot

@@ -11,6 +11,7 @@ repository.workspace = true
 
 [dependencies]
 engine.workspace = true
+getrandom.workspace = true
 transport.workspace = true
 serde.workspace = true
 serde_json.workspace = true
