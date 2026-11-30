@@ -138,7 +138,7 @@ pub type ServerNode<S> = Node<S, SystemClock>;
 /// use std::net::{TcpListener, TcpStream};
 ///
 /// use engine::keys::NodeKey;
-/// use engine::log::{LogSink, MemorySink, SignedEntry};
+/// use engine::log::{KeyRecord, LogSink, MemorySink, SignedEntry};
 /// use engine::node::{Node, SystemClock};
 /// use server::{NoHooks, Options, Server, Sink};
 /// use transport::TlsTransport;
@@ -150,6 +150,10 @@ pub type ServerNode<S> = Node<S, SystemClock>;
 /// impl LogSink for Memory {
 ///     fn append(&mut self, entry: &SignedEntry) -> engine::Result<()> {
 ///         self.0.append(entry)
+///     }
+///
+///     fn put_key(&mut self, key: &KeyRecord) -> engine::Result<()> {
+///         self.0.put_key(key)
 ///     }
 /// }
 ///
@@ -810,6 +814,10 @@ mod tests {
     impl LogSink for TestSink {
         fn append(&mut self, entry: &SignedEntry) -> engine::Result<()> {
             self.0.append(entry)
+        }
+
+        fn put_key(&mut self, key: &engine::log::KeyRecord) -> engine::Result<()> {
+            self.0.put_key(key)
         }
     }
 

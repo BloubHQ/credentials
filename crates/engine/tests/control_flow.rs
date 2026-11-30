@@ -1046,12 +1046,11 @@ fn call(node: &TestNode<'_>, record: &Record, server: &mut FakeServer) -> Outcom
 }
 
 fn requests_logged(node: &TestNode<'_>) -> usize {
-    node.with_sink(|sink| {
-        sink.entries()
-            .iter()
-            .filter(|e| matches!(e.entry.event, Event::Use { .. }))
-            .count()
-    })
+    node.logged()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e.event, Event::Use { .. }))
+        .count()
 }
 
 fn reply(status: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {

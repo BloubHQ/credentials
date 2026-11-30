@@ -203,12 +203,12 @@ impl World {
     }
 
     fn events(&self, wanted: fn(&Event) -> bool) -> usize {
-        self.node.with_sink(|sink| {
-            sink.entries()
-                .iter()
-                .filter(|e| wanted(&e.entry.event))
-                .count()
-        })
+        self.node
+            .logged()
+            .unwrap()
+            .iter()
+            .filter(|e| wanted(&e.event))
+            .count()
     }
 }
 
@@ -531,6 +531,7 @@ fn waiting_operations_lapse_and_are_dropped_on_revoke_and_restart() {
         MemorySink::new(),
         SharedClock(w.clock.clone()),
         &entries,
+        &w.node.with_sink(|sink| sink.keys().to_vec()),
     )
     .unwrap();
     assert_eq!(restarted.waiting(), 0);
@@ -882,6 +883,7 @@ fn limits_are_per_merchant_signed_by_the_owner_and_survive_a_restart() {
             MemorySink::new(),
             SharedClock(w.clock.clone()),
             &entries,
+            &w.node.with_sink(|sink| sink.keys().to_vec()),
         )
         .unwrap(),
         node_key: w.node_key,

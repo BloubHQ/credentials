@@ -174,12 +174,12 @@ pub fn session_output(output: engine::Result<Output>) -> SessionOutput {
 }
 
 pub fn events(s: &Setup) -> Vec<Event> {
-    s.node.with_sink(|sink| {
-        sink.entries()
-            .iter()
-            .map(|e| e.entry.event.clone())
-            .collect()
-    })
+    s.node
+        .logged()
+        .unwrap()
+        .iter()
+        .map(|e| e.event.clone())
+        .collect()
 }
 
 /// The last `closed` entry: whether it ended well and why.

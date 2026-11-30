@@ -8,8 +8,9 @@
 //! Every line of the file is one signed entry. The verifier reads the file as a stream and
 //! checks the chain from its first entry, then prints the number of entries and the hash of the
 //! head. With `--head`, the chain must end exactly at that signed checkpoint of the node (a cut
-//! tail is found). With `--owner`, the file holds only the entries of one owner, as a node hands
-//! them to that owner (`engine::log::owner_entries`), and the verifier checks the chain of that
+//! tail is found). With `--owner`, the file holds only the entries of one owner, each with the
+//! key of its body, as a node hands them to that owner (`engine::node::Node::owner_entries`), and
+//! the verifier opens them and checks the chain of that
 //! owner. With `--user-key` (a file that holds the user key of the owner as unpadded URL-safe
 //! base64), it also prints every entry with its detail (where a value went), which only the
 //! owner can read. With `--next`, the chain goes on in the log of the node the first one
@@ -25,7 +26,10 @@ use std::io::{BufRead, BufReader};
 
 use engine::encoding::to_b64;
 use engine::keys::{NodePublicKey, UserKey};
-use engine::log::{ChainVerifier, Event, SignedEntry, SignedHead, open_detail, verify_owner_chain};
+use engine::log::{
+    ChainVerifier, Entry, Event, OwnerEntry, SignedEntry, SignedHead, open_detail,
+    verify_owner_chain,
+};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -57,9 +61,10 @@ Options (in any order, before or after the arguments):
                        the file; when it goes past the owner's last entry, a cut tail
                        of the owner's chain cannot be found: a warning says so and
                        --json sets \"owner_tail_unchecked\": true.
-  --owner <name>       The file holds the entries of one owner only, as a node hands
-                       them to that owner; check the chain of that owner. An entry of
-                       another owner is an error.
+  --owner <name>       The file holds the entries of one owner only, each with the key
+                       of its body, as a node hands them to that owner; open them and
+                       check the chain of that owner. An entry of another owner is an
+                       error.
   --user-key <file>    With --owner: a file with the user key of the owner (unpadded
                        URL-safe base64). Every entry is printed with its detail (where
                        a value went, what was sent), one JSON object per line.
@@ -211,20 +216,21 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
 }
 
 /// The entries of the file, one per non-empty line, with the line number of each.
-fn entries(
+fn entries<T: 'static>(
     path: &str,
-) -> Result<impl Iterator<Item = Result<(usize, SignedEntry), Failure>>, Failure> {
+    parse: fn(&str) -> serde_json::Result<T>,
+) -> Result<impl Iterator<Item = Result<(usize, T), Failure>>, Failure> {
     let file = File::open(path).map_err(|e| Failure::Usage(format!("read {path}: {e}")))?;
     Ok(BufReader::new(file)
         .lines()
         .enumerate()
-        .filter_map(|(i, line)| {
+        .filter_map(move |(i, line)| {
             let number = i + 1;
             match line {
                 Err(e) => Some(Err(Failure::Usage(format!("line {number}: {e}")))),
                 Ok(line) if line.trim().is_empty() => None,
                 Ok(line) => Some(
-                    serde_json::from_str::<SignedEntry>(&line)
+                    parse(&line)
                         .map(|entry| (number, entry))
                         .map_err(|e| Failure::Invalid(format!("line {number}: {e}"))),
                 ),
@@ -280,7 +286,7 @@ fn check_chain(
                 "{path}: the log before it does not end with a hand-over entry"
             )));
         }
-        for item in entries(path)? {
+        for item in entries(path, |line| serde_json::from_str::<SignedEntry>(line))? {
             let (line, signed) = item?;
             verifier.push(&signed).map_err(|e| {
                 let at = if options.next.is_empty() {
@@ -290,17 +296,17 @@ fn check_chain(
                 };
                 Failure::Invalid(format!("{at}: {}", entry_error(&e, 0)))
             })?;
-            if let Event::HandOver {
+            if let Some(Event::HandOver {
                 successor,
                 release,
                 statement_sha256,
                 owners,
                 grants,
                 ..
-            } = &signed.entry.event
+            }) = signed.open_content().map(|c| &c.event)
             {
                 summary.hand_overs.push(json!({
-                    "seq": signed.entry.seq,
+                    "seq": signed.seq(),
                     "successor": successor.log_key.to_b64(),
                     "release": release,
                     "statement_sha256": hex(&statement_sha256[..]),
@@ -333,25 +339,35 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Checks the chain of one owner and returns its entries.
+/// Checks the chain of one owner and returns its entries, opened.
 fn check_owner(
     options: &Options,
     owner: &str,
     key: NodePublicKey,
     summary: &mut Summary,
-) -> Result<Vec<SignedEntry>, Failure> {
+) -> Result<Vec<Entry>, Failure> {
     let mut all = Vec::new();
-    for item in entries(&options.log)? {
-        let (line, signed) = item?;
-        if signed.entry.owner != owner {
+    let mut opened = Vec::new();
+    for item in entries(&options.log, |line| {
+        serde_json::from_str::<OwnerEntry>(line)
+    })? {
+        let (line, owned) = item?;
+        let entry = owned.open().map_err(|e| {
+            Failure::Invalid(format!(
+                "entry {} (line {line}): its key does not open it ({e})",
+                owned.entry.seq()
+            ))
+        })?;
+        if entry.owner != owner {
             return Err(Failure::Invalid(format!(
                 "entry {} (line {line}) belongs to owner {:?}, not {owner:?}",
-                signed.entry.seq, signed.entry.owner
+                entry.seq, entry.owner
             )));
         }
-        all.push(signed);
+        all.push(owned);
+        opened.push(entry);
     }
-    let first_seq = all.first().map_or(0, |signed| signed.entry.seq);
+    let first_seq = all.first().map_or(0, |owned| owned.entry.seq());
     let head = verify_owner_chain(&all, owner, &key)
         .map_err(|e| Failure::Invalid(entry_error(&e, first_seq)))?;
     summary.entries = count(all.len());
@@ -363,10 +379,10 @@ fn check_owner(
             .map_err(|e| Failure::Invalid(format!("signed head: {e}")))?;
         let covered = all
             .last()
-            .map_or(0, |last| last.entry.seq.saturating_add(1));
+            .map_or(0, |last| last.entry.seq().saturating_add(1));
         summary.owner_tail_unchecked = checkpoint.len > covered;
         if let Some(last) = all.last() {
-            let seq = last.entry.seq;
+            let seq = last.entry.seq();
             let after = seq.saturating_add(1);
             if checkpoint.len < after {
                 return Err(Failure::Invalid(format!(
@@ -382,26 +398,29 @@ fn check_owner(
         }
         summary.checkpoint = Some(checkpoint);
     }
-    Ok(all)
+    Ok(opened)
 }
 
-/// The entries with their details, for the owner.
-fn details(path: &str, entries: &[SignedEntry]) -> Result<Vec<Value>, Failure> {
+/// The user key in the file at `path`.
+fn read_user_key(path: &str) -> Result<UserKey, Failure> {
     let text = std::fs::read_to_string(path)
         .map(Zeroizing::new)
         .map_err(|e| Failure::Usage(format!("read {path}: {e}")))?;
-    let user_key =
-        UserKey::from_b64(&text).map_err(|_| Failure::Usage(format!("{path}: not a user key")))?;
+    UserKey::from_b64(&text).map_err(|_| Failure::Usage(format!("{path}: not a user key")))
+}
+
+/// The entries with their details, for the owner.
+fn details(user_key: &UserKey, entries: &[Entry]) -> Result<Vec<Value>, Failure> {
     entries
         .iter()
-        .map(|signed| {
-            let detail = open_detail(&user_key, &signed.entry).map_err(|e| {
+        .map(|entry| {
+            let detail = open_detail(user_key, entry).map_err(|e| {
                 Failure::Usage(format!(
                     "entry {}: the user key does not open its detail ({e})",
-                    signed.entry.seq
+                    entry.seq
                 ))
             })?;
-            Ok(json!({ "entry": signed.entry, "detail": detail }))
+            Ok(json!({ "entry": entry, "detail": detail }))
         })
         .collect()
 }
@@ -412,9 +431,12 @@ fn check(options: &Options, summary: &mut Summary) -> Result<Vec<Value>, Failure
     match (&options.owner, &options.user_key) {
         (None, _) => check_chain(options, key, summary).map(|()| Vec::new()),
         (Some(owner), user_key) => {
+            // The user key is read before the log, so a missing or bad key file is a usage
+            // error (2) whatever the log holds.
+            let user_key = user_key.as_deref().map(read_user_key).transpose()?;
             let all = check_owner(options, owner, key, summary)?;
             match user_key {
-                Some(path) => details(path, &all),
+                Some(user_key) => details(&user_key, &all),
                 None => Ok(Vec::new()),
             }
         }

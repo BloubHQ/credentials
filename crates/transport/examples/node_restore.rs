@@ -21,19 +21,16 @@ use engine::call::{Body, Output, SignedCall};
 use engine::fields::Fields;
 use engine::grant::GrantTerms;
 use engine::keys::{CallerKey, DeviceKey, NodeKey, UserKey};
-use engine::log::{LogSink, MemorySink, SignedEntry, owner_entries, verify_owner_chain};
+use engine::log::{KeyRecord, MemorySink, SignedEntry, verify_owner_chain};
 use engine::node::{Node, SystemClock};
 use engine::policy::{Caller, FieldSpec, Input, Operation, Policy, RawInput};
 use engine::record::Record;
 use transport::TlsTransport;
 
-/// A sink that holds `entries`, as the durable store of a node does after a restart.
-fn sink_of(entries: &[SignedEntry]) -> Result<MemorySink, Error> {
-    let mut sink = MemorySink::new();
-    for entry in entries {
-        sink.append(entry)?;
-    }
-    Ok(sink)
+/// A sink that holds `entries` and the owners' log keys, as the durable store of a node
+/// does after a restart.
+fn sink_of(entries: &[SignedEntry], keys: &[KeyRecord]) -> MemorySink {
+    MemorySink::holding(entries.to_vec(), keys.to_vec())
 }
 
 type TestNode = Node<MemorySink, SystemClock>;
@@ -87,6 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("before the restart: mac {}", first);
     let anchor = node.checkpoint()?;
     let entries = node.with_sink(|sink| sink.entries().to_vec());
+    let keys = node.with_sink(|sink| sink.keys().to_vec());
     println!(
         "checkpoint: {} entries, kept where the operator cannot roll it back",
         anchor.len
@@ -96,7 +94,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 2. The restart: the same key, the entries of the sink, the checkpoint.
     let restart = |entries: &[SignedEntry]| -> Result<_, Box<dyn std::error::Error>> {
         let key = NodeKey::from_bytes(&mut node_key.to_bytes());
-        let node = Node::restore_anchored(key, sink_of(entries)?, SystemClock, entries, &anchor)?;
+        let sink = sink_of(entries, &keys);
+        let node = Node::restore_anchored(key, sink, SystemClock, entries, &keys, &anchor)?;
         Ok(node)
     };
     let node = restart(&entries)?;
@@ -129,7 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 5. The owner checks its own chain, from the entries the operator hands it.
     let all = node.with_sink(|sink| sink.entries().to_vec());
-    let mine = owner_entries(&all, "me");
+    let mine = node.owner_entries(&all, "me")?;
     verify_owner_chain(&mine, "me", &node.public_key())?;
     println!(
         "the owner's chain verifies: {} entries (credentials verify --owner me)",

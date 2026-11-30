@@ -361,12 +361,12 @@ impl SuccessorSide {
             &verified.statement.from,
             &package.predecessor,
         )?;
-        match &package.hand_over.entry.entry.event {
-            Event::HandOver {
+        match package.hand_over.entry.open_content().map(|c| &c.event) {
+            Some(Event::HandOver {
                 statement_sha256,
                 release,
                 ..
-            } if **statement_sha256 == verified.sha256 && *release == self.checks.release => {}
+            }) if **statement_sha256 == verified.sha256 && *release == self.checks.release => {}
             _ => {
                 return Err(Error::Protocol(
                     "the hand-over entry names another statement or release",

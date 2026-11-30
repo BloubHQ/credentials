@@ -333,6 +333,12 @@ Each entry is signed by the node and chained twice: to the entry before it, and 
 previous entry of the same owner. An owner can check its own entries without anyone else's,
 and a signed checkpoint (`SignedHead`) fixes the head so a cut tail shows.
 
+An entry has a public part (its position, time, an owner tag and the hash of its body),
+which the signature and the chain cover, and a body (owner, record, caller, act and the link to
+the owner's previous entry) sealed under a log key of the owner. The sink keeps those keys
+apart from the entries: deleting one makes that owner's history unreadable in the live store,
+while the chain still verifies. A backup of the keys made before still opens it.
+
 ```mermaid
 flowchart LR
     E0["#0 grant<br/>alice"] --> E1["#1 use<br/>alice/github"] --> E2["#2 grant<br/>bob"] --> E3["#3 done<br/>alice/github"] --> E4["#4 derive<br/>bob/eth"]
@@ -341,18 +347,19 @@ flowchart LR
     E4 --- H["SignedHead<br/>seq 4, hash, time"]
 ```
 
-Entries show who used which record, when, by which caller and for which operation. **Where**
-the value went and what was sent (host, path, body hash) is sealed to the owner's user key:
-the log store cannot read it, the owner can (`log::open_detail`, or
-`credentials verify --owner alice --user-key key.txt`). A node never acts without a confirmed entry: the
+Opened, entries show who used which record, when, by which caller and for which operation:
+the node reads them, and so does the owner from the entries the operator hands it with the key
+of each (`Node::owner_entries`). **Where** the value went and what was sent (host, path, body
+hash) is sealed once more, to the owner's user key: only the owner reads it
+(`log::open_detail`, or `credentials verify --owner alice --user-key key.txt`). A node never acts without a confirmed entry: the
 transport functions take a `Confirmed` that only `Log::commit` can make, after the sink
 returned `Ok`. If the sink fails, the log halts until it is reconciled.
 
 ```sh
 credentials verify log.jsonl <node-public-key>                   # the whole chain
 credentials verify log.jsonl <node-public-key> --head head.json  # must end at a signed checkpoint
-credentials verify log.jsonl <node-public-key> --owner alice     # one owner's chain
-credentials verify log.jsonl <node-public-key> --owner alice --user-key key.txt   # with the details
+credentials verify alice.jsonl <node-public-key> --owner alice   # one owner's chain, as handed over
+credentials verify alice.jsonl <node-public-key> --owner alice --user-key key.txt   # with the details
 credentials verify old.jsonl <old-node-key> --next new.jsonl     # one chain across a hand-over
 ```
 
