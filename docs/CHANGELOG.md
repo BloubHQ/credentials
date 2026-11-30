@@ -11,7 +11,10 @@ before 1.0, minor versions may break formats and APIs.
   `rand` 0.10, so `getrandom` 0.3 and `rand_core` 0.9 (and `rand_chacha`, `ppv-lite86`,
   `r-efi`, `wasip2`, `wit-bindgen`) leave the dependency tree; the enclave tree keeps one
   `rand_core` and two `getrandom` (0.2 for `ring`) (#50). The pinned toolchain (1.97.1) is
-  unchanged.
+  unchanged. The enclave image file: 24,551,510 bytes before, 24,547,414 now. A new CI job,
+  `dtls-interop`, makes DTLS with OpenSSL's `s_server` (3.5.5, DTLS 1.2) over loopback UDP and
+  sends records both ways; it passed on `dimpl` 0.8 and passes on 0.9 (handshake 210-212 ms on
+  both).
 - `curve25519-dalek` 5.0.0 -> 5.1.0, for RUSTSEC-2026-0620 (a scalar multiplication bug in
   its AVX-512 backend, published 2026-11-29); it comes in through `ed25519-dalek` and
   `spake2`. Our builds did not use that backend: the crate picks it only when the target
