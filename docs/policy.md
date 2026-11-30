@@ -897,7 +897,7 @@ What each kind does with them:
 
 | Server | Why | What to change |
 | --- | --- | --- |
-| MariaDB (RDS MariaDB included), MySQL 5.7, Aurora MySQL 2, a MySQL 8 account made with `mysql_native_password` or `sha256_password` | Only `caching_sha2_password` is offered: `mysql_native_password` is a SHA-1 challenge an eavesdropper of the scramble can attack offline, and MariaDB has no `caching_sha2_password` (its `client_ed25519` is not offered yet) | MySQL 8: `ALTER USER ... IDENTIFIED WITH caching_sha2_password BY '...'` |
+| MariaDB (RDS MariaDB included), MySQL 5.7, Aurora MySQL 2, a MySQL 8 account made with `mysql_native_password` or `sha256_password` | Only `caching_sha2_password` is offered: `mysql_native_password` is SHA-1 over a nonce the server chooses (a captured exchange is an offline dictionary attack), and MariaDB has no `caching_sha2_password` (its `client_ed25519` is not offered yet) | MySQL 8: `ALTER USER ... IDENTIFIED WITH caching_sha2_password BY '...'` |
 | PostgreSQL with the password stored as `md5` (the default before 14), pgbouncer with `auth_type=md5`, or `password` in `pg_hba.conf` | Only SCRAM-SHA-256 | `password_encryption = 'scram-sha-256'`, then set the password again; `scram-sha-256` in `pg_hba.conf` or pgbouncer |
 | TLS 1.0 or 1.1 only; TLS 1.2 without ECDHE and AEAD (Windows Server 2008 R2 and 2012 R2 with an RSA certificate: IIS, on-premises Exchange IMAP and SMTP); certificates signed with SHA-1 | rustls offers TLS 1.2 and 1.3 with ECDHE and AES-GCM or ChaCha20-Poly1305 only | Enable an `ECDHE_RSA_..._GCM` suite or TLS 1.3, or put a current TLS terminator in front |
 
