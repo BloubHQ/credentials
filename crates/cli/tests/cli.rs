@@ -668,6 +668,29 @@ fn policy_errors_name_the_place_in_the_document() {
         "{stderr}"
     );
     assert!(stderr.contains("near"), "{stderr}");
+    // Inside a step: the path goes on past `steps[N]`, into loops too.
+    let stderr = check(
+        r#"{"fields": [], "callers": [],
+            "operations": [{"name": "d", "steps": [
+                {"do": "open", "connection": "https", "destinations": [{"host": "a.example"}]},
+                {"do": "return"}]}]}"#,
+    );
+    assert!(
+        stderr.contains("operations[0].steps[0].destinations[0]: missing field `port`"),
+        "{stderr}"
+    );
+    let stderr = check(
+        r#"{"fields": [], "callers": [],
+            "operations": [{"name": "d", "steps": [
+                {"do": "open", "connection": "https", "destinations": [{"host": "a.example", "port": 443}]},
+                {"do": "repeat", "times": 2, "steps": [
+                    {"do": "send", "request": {"from": "fixed", "method": "GET", "path": "/"}, "nope": 1}]},
+                {"do": "return"}]}]}"#,
+    );
+    assert!(
+        stderr.contains("operations[0].steps[1].steps[0]: unknown field `nope`"),
+        "{stderr}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
