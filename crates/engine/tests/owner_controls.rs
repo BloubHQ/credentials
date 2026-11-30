@@ -382,13 +382,15 @@ fn a_delegate_cannot_exceed_its_delegation() {
         w.run(&plain, &mut site),
         Err(Error::CallerDenied { .. })
     ));
-    // A delegation id the node does not hold.
+    // A delegation id the node never held: answered as a wrong signature, so a call learns
+    // nothing of the owner's delegations (#140).
     let call = w.delegated_call("read", Body::http_fixed(), [0xAA; 16]);
     assert!(matches!(
         w.run(&call, &mut site),
-        Err(Error::DelegationUnknown)
+        Err(Error::CallerInvalid { .. })
     ));
-    // The owner's caller cannot borrow the delegation either: it is not in its policy.
+    // The owner's caller cannot borrow the delegation either: it is not in its policy, and a
+    // caller the delegated policy does not list learns nothing of it (#140).
     let borrowed = w
         .owner_app
         .sign_delegated_call_at(
@@ -403,7 +405,7 @@ fn a_delegate_cannot_exceed_its_delegation() {
         .unwrap();
     assert!(matches!(
         w.run(&borrowed, &mut site),
-        Err(Error::CallerDenied { .. })
+        Err(Error::CallerInvalid { .. })
     ));
     assert!(site.sent.is_empty(), "nothing reached the site");
 }
@@ -571,6 +573,106 @@ fn the_node_refuses_tampered_stale_or_foreign_delegations() {
             .delegate(&w.user_key(), &w.node.identity(), &w.record, short_wait)
             .is_err()
     );
+}
+
+#[test]
+fn only_the_delegate_learns_that_its_delegation_was_revoked() {
+    let mut site = Site::ok();
+    let w = World::new();
+    let d = w.delegate(w.narrow(), 0);
+    w.change(&d, Change::Revoke).unwrap();
+    // The delegate's own call: told the delegation is gone, so it asks again.
+    let own = w.delegated_call("read", Body::http_fixed(), d.id);
+    assert!(matches!(
+        w.run(&own, &mut site),
+        Err(Error::DelegationUnknown)
+    ));
+    // Anyone else naming the same id, under the delegate's caller name or another: the
+    // answer of a wrong signature, as for an id the node never held.
+    let stranger = CallerKey::generate();
+    for name in ["agent", "app"] {
+        let call = stranger
+            .sign_delegated_call_at(
+                name,
+                &w.node.public_key(),
+                w.record.clone(),
+                "read",
+                Body::http_fixed(),
+                w.now(),
+                Some(d.id),
+            )
+            .unwrap();
+        assert!(
+            matches!(w.run(&call, &mut site), Err(Error::CallerInvalid { .. })),
+            "{name}"
+        );
+    }
+    // A live delegation, called by someone without the delegate's key: the same answer.
+    let live = w.delegate(w.narrow(), 0);
+    let call = stranger
+        .sign_delegated_call_at(
+            "agent",
+            &w.node.public_key(),
+            w.record.clone(),
+            "read",
+            Body::http_fixed(),
+            w.now(),
+            Some(live.id),
+        )
+        .unwrap();
+    assert!(matches!(
+        w.run(&call, &mut site),
+        Err(Error::CallerInvalid { .. })
+    ));
+    // Once the delegation would have ended, the delegate too gets that answer.
+    w.advance(31 * 24 * HOUR);
+    let own = w.delegated_call("read", Body::http_fixed(), d.id);
+    assert!(matches!(
+        w.run(&own, &mut site),
+        Err(Error::CallerInvalid { .. })
+    ));
+    assert!(site.sent.is_empty(), "nothing reached the site");
+}
+
+#[test]
+fn an_owner_has_at_most_eight_devices_on_a_node() {
+    let w = World::new();
+    for _ in 1..engine::node::MAX_DEVICES {
+        w.advance(1);
+        let endorsement = w
+            .device
+            .endorse(
+                OWNER,
+                &w.node.public_key(),
+                &DeviceKey::generate().public(),
+                w.now(),
+            )
+            .unwrap();
+        w.node.add_device(&endorsement).unwrap();
+    }
+    w.advance(1);
+    let ninth = w
+        .device
+        .endorse(
+            OWNER,
+            &w.node.public_key(),
+            &DeviceKey::generate().public(),
+            w.now(),
+        )
+        .unwrap();
+    assert_eq!(
+        w.node.add_device(&ninth),
+        Err(Error::GrantInvalid {
+            rule: "an owner has at most 8 devices on a node"
+        })
+    );
+    // A device already known may be endorsed again.
+    w.advance(1);
+    let again = w
+        .device
+        .endorse(OWNER, &w.node.public_key(), &w.device.public(), w.now())
+        .unwrap();
+    w.node.add_device(&again).unwrap();
 }
 
 #[test]

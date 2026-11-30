@@ -7,6 +7,13 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- An owner has at most 8 devices on a node (`node::MAX_DEVICES`); a policy that verifies
+  under none is padded to 8 checks, so a forged policy costs the same whatever the node
+  knows of the owner (#140). A call naming a delegation the node never held, or one revoked,
+  is answered as a wrong signature (`caller_invalid`) unless the delegate signed it: only the
+  delegate learns `delegation_unknown`, from a tombstone kept until the delegation would have
+  ended. A delegated call is checked against the delegate's signature before anything of the
+  delegated policy is told.
 - A call is checked against the caller's signature before the policy's (#140): whoever holds
   a record but not its caller key gets `caller_invalid` in the same time, whether the node
   knows the owner or not, and whatever the owner's grant or record state. Before, an owner
