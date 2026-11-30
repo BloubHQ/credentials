@@ -261,13 +261,16 @@ jobs:
             os: macos-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      # The Android NDK: its clang builds ring's C code for Android and wasm32.
+      NDK_VERSION: 30.0.16248370
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: client-${{ matrix.platform }}
+          key: client-${{ matrix.platform }}-ndk-${{ env.NDK_VERSION }}
       - name: The version of wasm-bindgen in Cargo.lock
         if: matrix.platform == 'wasm'
         id: wasm-bindgen
@@ -282,9 +285,17 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         run: |
           if [ "$PLATFORM" != ios ]; then
-            # ring has C code: the clang of the NDK compiles it for wasm32 too.
-            export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+            # ring has C code: the clang of the NDK compiles it for wasm32 too. A pinned NDK
+            # (the runner image carries several, and changes its latest), installed when the
+            # image does not have it.
+            export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+            if [ ! -d "$ANDROID_NDK_HOME" ]; then
+              # Licences answered (a prompt would wait for the job timeout); the end of the
+              # output kept, for a failed install.
+              (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" | tail -n 5
+            fi
             bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            "$bin/clang" --version | head -1
             export CC_wasm32_unknown_unknown="$bin/clang" AR_wasm32_unknown_unknown="$bin/llvm-ar"
           fi
           if [ "$PLATFORM" = wasm ]; then
@@ -498,9 +509,38 @@ jobs:
           for dir in first second; do
             (
               cd "$dir"
-              export RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME/.rustup=/rustup"
+              . build/remap.sh "$PWD"
               cargo build --release --locked -p cli
             )
           done
           sha256sum first/target/release/credentials second/target/release/credentials
           cmp first/target/release/credentials second/target/release/credentials
+
+  # The Windows release binary, built as release.yml builds it, carries none of the build
+  # machine's paths (the checkout, CARGO_HOME, RUSTUP_HOME), in either separator form.
+  remap-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: remap-windows
+      - name: Build the CLI and look for the build paths in it
+        shell: bash
+        run: |
+          . build/remap.sh "$PWD"
+          printf '%s' "$CARGO_ENCODED_RUSTFLAGS" | tr '\037' ' '; echo
+          cargo build --release --locked -p cli
+          binary=target/release/credentials.exe
+          found=0
+          for path in "${REMAP_PATHS[@]}"; do
+            for form in "$path" "$(cygpath -w "$path")"; do
+              count=$(grep -a -c -F -- "$form" "$binary" || true)
+              echo "$form: $count"
+              if [ "$count" -ne 0 ]; then found=1; fi
+            done
+          done
+          test "$found" -eq 0
