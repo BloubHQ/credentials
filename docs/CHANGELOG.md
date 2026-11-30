@@ -7,6 +7,9 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- `curve25519-dalek` 5.0.0 -> 5.1.0, for RUSTSEC-2026-0620 (a scalar multiplication bug in
+  its AVX-512 backend, published 2026-11-29); it comes in through `ed25519-dalek` and
+  `spake2`.
 - Web client: a secret key returned to JavaScript (`generateKey`, `importKey`,
   `generateBackupKey`, `unwrapKeys`, `TransferReceiver.open`) is decoded from a borrow of the
   key in wasm memory, which is then wiped. Before, the returned `String` was freed from wasm
