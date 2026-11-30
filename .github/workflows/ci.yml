@@ -44,6 +44,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,7 +62,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # Installed from the image's package lists when they have it; otherwise the lists are
+      # refreshed, and a source that fails to refresh (the runner image carries third-party
+      # ones, such as packages.microsoft.com) does not fail the job when musl-tools still
+      # installs.
+      - run: sudo apt-get install -y musl-tools || { sudo apt-get update || true; sudo apt-get install -y musl-tools; }
       - run: rustup target add x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -324,13 +329,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.89 --profile minimal
+      - run: rustup toolchain install 1.89 1.92 --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: msrv-1.89
-      # The enclave crate needs Rust 1.92 (aws-nitro-enclaves-nsm-api); its image is built with
-      # rust-toolchain.toml.
+          key: msrv-1.89-1.92
+      # The enclave crate declares Rust 1.92 (aws-nitro-enclaves-nsm-api needs it); its image
+      # is built with rust-toolchain.toml (1.97.1). It is checked on 1.92 here.
       - run: cargo +1.89 test --workspace --exclude enclave --locked
+      - run: cargo +1.92 check -p enclave --locked
 
   fuzz-shard:
     # The targets are split over SHARDS jobs that run side by side (target i in shard i mod
@@ -348,31 +354,35 @@ jobs:
       FUZZ_SECONDS: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 300 || github.event_name == 'push' && 60 || 10 }}
       SHARD: ${{ matrix.shard }}
       SHARDS: 8
+      # A dated nightly (cargo-fuzz needs one), moved forward by hand.
+      NIGHTLY: nightly-2026-11-28
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install nightly --profile minimal
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-fuzz
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: crates/fuzz -> target
-          key: fuzz-nightly
+          key: fuzz-${{ env.NIGHTLY }}
+      # Built from its crates.io source (checked against the index checksums, with its own
+      # lockfile): the install-action manifest has no cargo-fuzz entry, and its fallback takes
+      # a prebuilt binary with no checksum of ours. The cache keeps ~/.cargo/bin, so this
+      # builds once per cache key.
+      - run: cargo install --locked cargo-fuzz@0.13.2
       - name: Run each fuzz target for FUZZ_SECONDS
         working-directory: crates/fuzz
         run: |
-          cargo +nightly fuzz build --fuzz-dir . --target x86_64-unknown-linux-gnu
+          cargo +"$NIGHTLY" fuzz build --fuzz-dir . --target x86_64-unknown-linux-gnu
           # Real attestation documents seed the parser target.
           mkdir -p corpus/attestation
           cp ../attest/tests/fixtures/*.cbor corpus/attestation/
           i=0
-          for target in $(cargo +nightly fuzz list --fuzz-dir .); do
+          for target in $(cargo +"$NIGHTLY" fuzz list --fuzz-dir .); do
             i=$((i + 1))
             if [ $(((i - 1) % SHARDS)) -ne "$SHARD" ]; then continue; fi
             echo "::group::$target"
-            cargo +nightly fuzz run --fuzz-dir . --target x86_64-unknown-linux-gnu "$target" -- -max_total_time="$FUZZ_SECONDS"
+            cargo +"$NIGHTLY" fuzz run --fuzz-dir . --target x86_64-unknown-linux-gnu "$target" -- -max_total_time="$FUZZ_SECONDS"
             echo "::endgroup::"
           done
       - name: Keep crashing inputs
@@ -402,11 +412,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Pinned versions (dependabot does not move these): the checksums are those of the
+      # install-action manifest.
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
-          tool: cargo-audit,cargo-deny
-      - run: cargo audit
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.0
+      # Every lockfile: the workspace, the JavaScript engine module (built into js.wasm, which
+      # the enclave runs) and the fuzz targets. A warning (unmaintained, unsound, yanked) fails
+      # too. The advisories taken, with their reasons, are in .cargo/audit.toml.
+      - run: cargo audit --deny warnings
+      - run: cargo audit --deny warnings --file crates/sandbox/js/Cargo.lock
+      - run: cargo audit --deny warnings --file crates/fuzz/Cargo.lock
+      # Licences, bans and sources of what ships: the workspace and the JavaScript engine
+      # module. The fuzz targets ship in nothing, so only their advisories are checked.
       - run: cargo deny --config .github/deny.toml check
+      - run: cargo deny --manifest-path crates/sandbox/js/Cargo.toml --config .github/deny.toml check
 
   reproducible:
     runs-on: ubuntu-latest
