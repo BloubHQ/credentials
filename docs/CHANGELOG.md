@@ -14,9 +14,12 @@ before 1.0, minor versions may break formats and APIs.
   sender's own key fails `policy_signature` in the same time with or without a known device
   (a decoy check stands in for a missing one). A call whose caller does not verify no longer
   drops an expired grant: the owner's caller is still told `grant_expired` first.
+- MySQL connections sign in to MariaDB with `client_ed25519` when the server switches to it
+  (#81): the node signs the server's 32-byte nonce with Ed25519 under the key MariaDB derives
+  from the password (checked against the public key MariaDB documents for `secret`). After
+  that switch, a request for the password in the clear is refused.
 - A PostgreSQL server that asks for MD5 or a cleartext password, and a MySQL server that
-  switches to `mysql_native_password`, `sha256_password`, `mysql_clear_password` or MariaDB's
-  `client_ed25519`, is refused with the cause and what to change on the server; docs/policy.md
+  switches to `mysql_native_password`, `sha256_password` or `mysql_clear_password`, is refused with the cause and what to change on the server; docs/policy.md
   lists the servers the node cannot sign in to (#81).
 - Error replies of the node server carry a stable `code` (`Error::code`, one per variant),
   the answering node's log key (`node`) and a request id (`request`: 64 random bits in hex,

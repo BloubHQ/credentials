@@ -1,5 +1,5 @@
-//! MySQL: TLS before the sign-in, `caching_sha2_password` only (fast and full
-//! authentication), prepared statements with every parameter bound, rows after the
+//! MySQL: TLS before the sign-in, `caching_sha2_password` (fast and full authentication) or
+//! MariaDB's `client_ed25519`, prepared statements with every parameter bound, rows after the
 //! reflection search.
 
 use engine::policy::FieldSpec;
@@ -10,6 +10,8 @@ use super::*;
 
 const PASSWORD: &[u8] = b"my-sql-pass-31z";
 const NONCE: [u8; 20] = *b"0123456789abcdefghij";
+/// The nonce of a switch to `client_ed25519`: 32 bytes, the last a NUL.
+const NONCE32: [u8; 32] = *b"0123456789abcdefghij0123456789a\0";
 
 const PROTOCOL_41: u32 = 0x200;
 const SSL: u32 = 0x800;
@@ -29,6 +31,10 @@ pub enum Misbehave {
     SwitchClear,
     /// Asks for a local file instead of running the statement.
     LocalInfile,
+    /// Answers the sign-in with an auth switch to MariaDB's `client_ed25519`.
+    SwitchEd25519,
+    /// Switches to `client_ed25519`, then asks for the password as caching_sha2_password does.
+    Ed25519ThenClear,
 }
 
 /// A MySQL server after TLS: it reads the handshake response and statements.
@@ -117,6 +123,22 @@ fn err(code: u16, state: &str, message: &str) -> Vec<u8> {
     out
 }
 
+/// The public key MariaDB stores for a password (`ed25519_password()`): the clamped first half
+/// of `SHA512(password)` times the base point.
+fn mariadb_public_key(password: &[u8]) -> ed25519_dalek::VerifyingKey {
+    let hash: [u8; 64] = sha2::Sha512::digest(password).into();
+    ed25519_dalek::VerifyingKey::from(&ed25519_dalek::hazmat::ExpandedSecretKey::from_bytes(&hash))
+}
+
+#[test]
+fn the_public_key_is_the_one_mariadb_documents() {
+    use base64::Engine as _;
+    // MariaDB's documentation: SELECT ed25519_password("secret").
+    let key = base64::engine::general_purpose::STANDARD_NO_PAD
+        .encode(mariadb_public_key(b"secret").as_bytes());
+    assert_eq!(key, "ZIgUREUg5PVgQ6LskhXmO+eZLS0nC8be6HPjYWR4YJY");
+}
+
 fn scramble(password: &[u8], nonce: &[u8]) -> Vec<u8> {
     let one = Sha256::digest(password);
     let two = Sha256::digest(one);
@@ -192,6 +214,14 @@ impl MysqlServer {
                 switch.extend_from_slice(b"mysql_clear_password\0");
                 self.send(&switch);
                 self.state = 9;
+                return;
+            }
+            Misbehave::SwitchEd25519 | Misbehave::Ed25519ThenClear => {
+                let mut switch = vec![0xfe];
+                switch.extend_from_slice(b"client_ed25519\0");
+                switch.extend_from_slice(&NONCE32);
+                self.send(&switch);
+                self.state = 3;
                 return;
             }
             _ => {}
@@ -344,6 +374,33 @@ impl Peer for MysqlServer {
                     }
                 }
                 2 => self.statement(&payload),
+                3 => {
+                    // client_ed25519: the signature of the nonce, under the public key MariaDB
+                    // keeps for the password.
+                    self.plugin = b"client_ed25519".to_vec();
+                    if self.misbehave == Misbehave::Ed25519ThenClear {
+                        self.send(&[0x01, 0x04]);
+                        self.state = 1;
+                        continue;
+                    }
+                    let signature = payload
+                        .as_slice()
+                        .try_into()
+                        .map(|b: [u8; 64]| ed25519_dalek::Signature::from_bytes(&b));
+                    let good = signature.is_ok_and(|signature| {
+                        mariadb_public_key(&self.password)
+                            .verify_strict(&NONCE32, &signature)
+                            .is_ok()
+                    });
+                    if good {
+                        self.signed_in = true;
+                        self.send(&ok(0));
+                        self.state = 2;
+                    } else {
+                        self.send(&err(1045, "28000", "Access denied"));
+                        self.state = 9;
+                    }
+                }
                 _ => {}
             }
         }
@@ -532,6 +589,44 @@ fn an_auth_switch_to_a_weaker_plugin_is_refused() {
         );
         assert!(fake.peer.prepared.is_empty());
     }
+}
+
+#[test]
+fn mariadb_signs_in_with_client_ed25519() {
+    let s = mysql_setup();
+    let mut server = MysqlServer::new(PASSWORD);
+    server.misbehave = Misbehave::SwitchEd25519;
+    let mut fake = fake(server, SERVER_CAPS);
+    let out = session_output(run(&s, &mut fake, vec![command("find", &["ann"])]));
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert!(fake.peer.signed_in);
+    assert_eq!(fake.peer.plugin, b"client_ed25519");
+    assert!(fake.peer.cleartext.is_none());
+    assert_eq!(fake.peer.executed, [vec![b"ann".to_vec()]]);
+    // A wrong password gives a signature the server refuses.
+    let mut server = MysqlServer::new(b"other");
+    server.misbehave = Misbehave::SwitchEd25519;
+    let mut fake = self::fake(server, SERVER_CAPS);
+    let result = run(&s, &mut fake, vec![command("find", &["ann"])]);
+    assert!(
+        matches!(result, Err(engine::Error::AuthRefused { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn after_a_switch_to_client_ed25519_the_password_is_not_sent() {
+    let s = mysql_setup();
+    let mut server = MysqlServer::new(PASSWORD);
+    server.misbehave = Misbehave::Ed25519ThenClear;
+    let mut fake = fake(server, SERVER_CAPS);
+    let result = run(&s, &mut fake, vec![command("find", &["ann"])]);
+    assert!(
+        matches!(result, Err(engine::Error::ResponseInvalid { .. })),
+        "{result:?}"
+    );
+    assert!(fake.peer.cleartext.is_none());
+    assert!(fake.peer.prepared.is_empty());
 }
 
 #[test]
