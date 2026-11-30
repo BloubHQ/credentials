@@ -18,11 +18,12 @@
     missing_docs
 )]
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use engine::egress::{Arrived, Stream};
@@ -31,7 +32,7 @@ use rcgen::{
 };
 use rustls::RootCertStore;
 use transport::dtls::{DtlsError, DtlsStream, Trust};
-use transport::udp::Udp;
+use transport::udp::{DatagramSocket, Udp};
 
 const HOST: &str = "dtls.test";
 /// What the example server answers to the first record it reads.
@@ -150,10 +151,57 @@ fn serve(options: &[&str], dir: &Path, port: u16) -> Server {
     server
 }
 
+/// A socket that notes the `message_seq` of every ClientHello it sends: one ClientHello is
+/// 0, the second after a HelloRetryRequest is 1 (retransmissions repeat a number).
+struct Hellos {
+    udp: Udp,
+    seen: Arc<Mutex<BTreeSet<u16>>>,
+}
+
+impl DatagramSocket for Hellos {
+    fn send(&mut self, datagram: &[u8]) -> std::io::Result<()> {
+        // A plaintext record (13-byte header) of a handshake (22), whose message is a
+        // ClientHello (1); message_seq follows the type and the 3-byte length.
+        let mut at = 0;
+        while let Some(record) = datagram.get(at..at + 13) {
+            // Past the plaintext records (content types 20 to 25), the rest is encrypted.
+            if !(20..=25).contains(&record[0]) {
+                break;
+            }
+            let length = usize::from(u16::from_be_bytes([record[11], record[12]]));
+            let body = datagram.get(at + 13..at + 13 + length).unwrap_or_default();
+            if record[0] == 22 && body.first() == Some(&1) && body.len() >= 6 {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .insert(u16::from_be_bytes([body[4], body[5]]));
+            }
+            at += 13 + length;
+        }
+        self.udp.send(datagram)
+    }
+
+    fn recv(&mut self, wait: Duration) -> std::io::Result<Option<Vec<u8>>> {
+        self.udp.recv(wait)
+    }
+}
+
 fn connect(port: u16, roots: &Arc<RootCertStore>, host: &str) -> Result<DtlsStream, DtlsError> {
+    connect_noting(port, roots, host, &Arc::default())
+}
+
+fn connect_noting(
+    port: u16,
+    roots: &Arc<RootCertStore>,
+    host: &str,
+    seen: &Arc<Mutex<BTreeSet<u16>>>,
+) -> Result<DtlsStream, DtlsError> {
     let address: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     DtlsStream::connect(
-        Box::new(Udp::connect(address).unwrap()),
+        Box::new(Hellos {
+            udp: Udp::connect(address).unwrap(),
+            seen: Arc::clone(seen),
+        }),
         Trust::new(Arc::clone(roots), host, &[], &[]),
         Duration::from_secs(2),
         Instant::now() + Duration::from_secs(10),
@@ -181,13 +229,15 @@ fn output(server: &mut Server) -> String {
     printed
 }
 
-/// A handshake with the server run with `options`, then a record each way.
-fn exchange(options: &[&str], dir: &Path, roots: &Arc<RootCertStore>) {
+/// A handshake with the server run with `options`, then a record each way. Returns how many
+/// ClientHellos the node sent: 2 after a HelloRetryRequest.
+fn exchange(options: &[&str], dir: &Path, roots: &Arc<RootCertStore>) -> usize {
     let suite = options.join(" ");
     let port = free_port();
     let mut server = serve(options, dir, port);
     let started = Instant::now();
-    let mut stream = match connect(port, roots, HOST) {
+    let seen = Arc::default();
+    let mut stream = match connect_noting(port, roots, HOST, &seen) {
         Ok(stream) => stream,
         Err(e) => panic!(
             "{suite}: no DTLS with wolfSSL: {e}\n{}",
@@ -195,7 +245,11 @@ fn exchange(options: &[&str], dir: &Path, roots: &Arc<RootCertStore>) {
         ),
     };
     let version = stream.version().unwrap();
-    eprintln!("{suite}: DTLS {version} in {:?}", started.elapsed());
+    let hellos = seen.lock().unwrap().len();
+    eprintln!(
+        "{suite}: DTLS {version} in {:?}, {hellos} ClientHello(s)",
+        started.elapsed()
+    );
     assert_eq!(version, "1.3", "{suite}");
     stream.write(b"ping-from-node").unwrap();
     let mut got = Vec::new();
@@ -218,6 +272,7 @@ fn exchange(options: &[&str], dir: &Path, roots: &Arc<RootCertStore>) {
         printed.contains("Client message: ping-from-node"),
         "{suite}: {printed}"
     );
+    hellos
 }
 
 /// DTLS 1.3 suites by IANA code point and wolfSSL's name.
@@ -245,7 +300,12 @@ fn records_cross_both_ways_with_wolfssl_over_dtls13() {
     let all = SUITES.map(|(_, name)| name).join(":");
     // The server takes P-256 only: the node's first key share is X25519, so this is a
     // HelloRetryRequest, with its cookie and the transcript restarted from a message hash.
-    exchange(&["-l", &all, "-Y"], &dir, &roots);
+    // Counted, not inferred from the time: the node sent a second ClientHello.
+    assert_eq!(
+        exchange(&["-l", &all, "-Y"], &dir, &roots),
+        2,
+        "no HelloRetryRequest"
+    );
     // A certificate for another name is refused.
     let port = free_port();
     let _server = serve(&["-l", &all], &dir, port);
