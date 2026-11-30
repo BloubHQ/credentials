@@ -401,17 +401,20 @@ fn check_owner(
     Ok(opened)
 }
 
-/// The entries with their details, for the owner.
-fn details(path: &str, entries: &[Entry]) -> Result<Vec<Value>, Failure> {
+/// The user key in the file at `path`.
+fn read_user_key(path: &str) -> Result<UserKey, Failure> {
     let text = std::fs::read_to_string(path)
         .map(Zeroizing::new)
         .map_err(|e| Failure::Usage(format!("read {path}: {e}")))?;
-    let user_key =
-        UserKey::from_b64(&text).map_err(|_| Failure::Usage(format!("{path}: not a user key")))?;
+    UserKey::from_b64(&text).map_err(|_| Failure::Usage(format!("{path}: not a user key")))
+}
+
+/// The entries with their details, for the owner.
+fn details(user_key: &UserKey, entries: &[Entry]) -> Result<Vec<Value>, Failure> {
     entries
         .iter()
         .map(|entry| {
-            let detail = open_detail(&user_key, entry).map_err(|e| {
+            let detail = open_detail(user_key, entry).map_err(|e| {
                 Failure::Usage(format!(
                     "entry {}: the user key does not open its detail ({e})",
                     entry.seq
@@ -428,9 +431,12 @@ fn check(options: &Options, summary: &mut Summary) -> Result<Vec<Value>, Failure
     match (&options.owner, &options.user_key) {
         (None, _) => check_chain(options, key, summary).map(|()| Vec::new()),
         (Some(owner), user_key) => {
+            // The user key is read before the log, so a missing or bad key file is a usage
+            // error (2) whatever the log holds.
+            let user_key = user_key.as_deref().map(read_user_key).transpose()?;
             let all = check_owner(options, owner, key, summary)?;
             match user_key {
-                Some(path) => details(path, &all),
+                Some(user_key) => details(&user_key, &all),
                 None => Ok(Vec::new()),
             }
         }

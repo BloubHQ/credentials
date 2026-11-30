@@ -484,7 +484,9 @@ fn exit_codes_separate_usage_from_an_invalid_log() {
         "{}",
         text(&out.stderr)
     );
-    let out = verify(&[log, &other, "--owner", "alice"]);
+    // With --owner the file is the owner's entries, as the operator hands them to the owner.
+    let owned = w.owned.to_str().unwrap();
+    let out = verify(&[owned, &other, "--owner", "alice"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
         text(&out.stderr).contains("is this the node's log public key?"),
