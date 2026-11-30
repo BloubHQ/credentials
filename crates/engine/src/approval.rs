@@ -139,6 +139,58 @@ impl ApprovalSummary {
         Ok(())
     }
 
+    /// The lines a device shows the owner before approving: every field the approval stands
+    /// for, in English, one per line, so a display that renders this list cannot leave one
+    /// out. A delegated call comes first: the caller acts for a delegate of the owner, not for
+    /// the owner. The node's own notes come last, each marked `Note:` so none reads as one of
+    /// the lines above.
+    pub fn lines(&self) -> Vec<String> {
+        // Every field, named: one added to the summary fails to compile here until it is shown
+        // (or said to need no showing).
+        let Self {
+            id: _,
+            node: _,
+            owner: _,
+            record_id,
+            generation,
+            caller,
+            delegate,
+            operation,
+            destination,
+            origin,
+            amount,
+            item,
+            lines,
+            created_ms: _,
+            expires_ms: _,
+        } = self;
+        let mut out = Vec::new();
+        if let Some(delegate) = delegate {
+            out.push(format!(
+                "Delegated: {caller} acts for {delegate}, whom you delegated to, not for you"
+            ));
+        }
+        out.push(format!("{caller} asks to run {operation}"));
+        out.push(format!("Item: {record_id} (generation {generation})"));
+        if let Some(destination) = destination {
+            out.push(format!("Connects to: {destination}"));
+        }
+        if let Some(origin) = origin {
+            out.push(format!("For: {origin}"));
+        }
+        if let Some(amount) = amount {
+            out.push(format!("Amount: {} {}", amount.value, amount.currency));
+        }
+        if let Some(item) = item {
+            out.push(format!("Kind: {}", item.kind));
+            for field in &item.fields {
+                out.push(format!("{}: {}", field.name, field.value));
+            }
+        }
+        out.extend(lines.iter().map(|line| format!("Note: {line}")));
+        out
+    }
+
     /// The SHA-256 of the canonical bytes of the summary: what the owner's device signs.
     pub fn sha256(&self) -> Result<[u8; 32]> {
         Ok(Sha256::digest(canonical(SUMMARY_DOMAIN, self)?).into())
