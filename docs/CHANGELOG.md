@@ -7,6 +7,13 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- Per-call CPU (#77): a node keeps the policies it verified, keyed by the SHA-256 of their
+  signed bytes and signature, with the devices that verified them. A call with a policy seen
+  before skips the signature checks and the rules, as long as the owner still has those
+  devices (4,096 policies at most). Patterns are compiled once and shared (64 of each kind
+  at most), in the rules and at run time. Release build, median of 2,001: a call 179-181 us
+  before, 134-136 us now; a derive with an input pattern 303-310 us before, 111-113 us now;
+  `Policy::validate` with three regex captures 49-52 us before, 6.2-6.3 us now.
 - A template that does not parse says why and where: an unknown function or variable by
   name, a wrong number of arguments (`hmac_sha256` takes 2 arguments, 1 given), an unclosed
   `{{` or string, a missing `)`, at the byte of the token. `Error::TemplateSyntax` gains

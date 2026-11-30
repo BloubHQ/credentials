@@ -677,3 +677,28 @@ fn payments_approvals_and_sessions_widen_when_loosened() {
     assert!(summary.contains("EUR"), "{summary}");
     assert!(summary.contains("approval"), "{summary}");
 }
+
+#[test]
+fn a_verified_policy_is_taken_again_only_with_its_signer_and_its_bytes() {
+    let device = DeviceKey::generate();
+    let other = DeviceKey::generate().public();
+    let policy = one(vec![FieldSpec::secret("k")], Operation::derive("op", "x"));
+    let signed = device.sign_policy(policy).unwrap();
+    let cache = VerifiedPolicies::default();
+    assert_eq!(
+        cache.verify(&signed, &[device.public()]).unwrap(),
+        &signed.policy
+    );
+    // Seen before, but the device that signed it is gone.
+    assert_eq!(cache.verify(&signed, &[other]), Err(Error::PolicySignature));
+    assert_eq!(cache.verify(&signed, &[]), Err(Error::PolicySignature));
+    // The same signature over other bytes.
+    let mut widened = signed.clone();
+    widened.policy.operations[0] = Operation::derive("op", "y");
+    assert_eq!(
+        cache.verify(&widened, &[device.public(), other]),
+        Err(Error::PolicySignature)
+    );
+    // With the signer still there, it is taken from the cache, and still with it.
+    assert!(cache.verify(&signed, &[other, device.public()]).is_ok());
+}

@@ -502,6 +502,8 @@ pub struct Node<S: LogSink, C: Clock> {
     handed_over: AtomicBool,
     /// The slots held for operations that may wait, while they run.
     holds: park::Holds,
+    /// Policies verified before, by their signed bytes.
+    policies: crate::policy::VerifiedPolicies,
 }
 
 impl<S: LogSink, C: Clock> Node<S, C> {
@@ -679,6 +681,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             live: live::Slots::default(),
             handed_over: AtomicBool::new(false),
             holds: park::Holds::default(),
+            policies: crate::policy::VerifiedPolicies::default(),
             state: Mutex::new(State {
                 log,
                 sink,
@@ -1159,9 +1162,9 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 if !devices.contains(&d.device) {
                     return Err(Error::DelegationUnknown);
                 }
-                d.policy.verify_any(&devices)?
+                self.policies.verify(&d.policy, &devices)?
             }
-            None => record.policy.verify_any(&devices)?,
+            None => self.policies.verify(&record.policy, &devices)?,
         };
         let label = match delegated {
             Some(d) => delegated_label(&d.delegate, &auth.caller),
