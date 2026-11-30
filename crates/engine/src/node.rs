@@ -509,7 +509,8 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     /// and payload its caller signed.
     ///
     /// The [crate example](crate) runs a call end to end. A call is refused unless the node
-    /// holds a grant of the record's owner, and the refusal is logged too:
+    /// holds a grant of the record's owner; refused that early, it leaves nothing in the log,
+    /// so a stranger cannot fill it:
     ///
     /// ```
     /// use engine::call::Body;
@@ -556,7 +557,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     /// let node = Node::new(NodeKey::generate(), MemorySink::new(), SystemClock);
     /// let call = app.sign_call("app", &node.public_key(), record, "mac", Body::derive(b"hi"))?;
     /// assert!(node.run(&call, &mut NoNetwork).result.is_err());
-    /// assert_eq!(node.with_sink(|sink| sink.entries().len()), 1);
+    /// assert_eq!(node.with_sink(|sink| sink.entries().len()), 0);
     /// # Ok(())
     /// # }
     /// ```
