@@ -275,11 +275,18 @@ jobs:
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
+          NDK_VERSION: 30.0.16248370
         run: |
           if [ "$PLATFORM" != ios ]; then
-            # ring has C code: the clang of the NDK compiles it for wasm32 too.
-            export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+            # ring has C code: the clang of the NDK compiles it for wasm32 too. A pinned NDK
+            # (the runner image carries several, and changes its latest), installed when the
+            # image does not have it.
+            export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+            if [ ! -d "$ANDROID_NDK_HOME" ]; then
+              "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
+            fi
             bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            "$bin/clang" --version | head -1
             export CC_wasm32_unknown_unknown="$bin/clang" AR_wasm32_unknown_unknown="$bin/llvm-ar"
           fi
           if [ "$PLATFORM" = wasm ]; then
