@@ -520,7 +520,15 @@ curl -s "http://127.0.0.1:8700/attestation?nonce=$(head -c 32 /dev/urandom | bas
 ```
 
 Start `credentials host` first or right after: the node connects to its log writer at boot and
-stops if it cannot. `credentials host` is described in [crates/host](crates/host).
+stops if it cannot.
+
+Request bodies are held at once up to a budget across all connections (32 MiB by default, in
+the enclave too; `--max-buffered` for `credentials serve`), so many large requests cannot
+exhaust the enclave's memory: past it a request is answered 503 before its body is kept.
+Measured (release build, Windows x86_64): 64 connections each holding a 4 MiB body bring the
+server process to 47-48 MiB with the budget, and to 274 MiB working set (522 MiB committed)
+without it. The other buffers (streams, browser fills, the sandbox) are not yet measured, so
+`--memory 1024` above is not a derived figure (#70). `credentials host` is described in [crates/host](crates/host).
 
 ### Hand over to a new release
 

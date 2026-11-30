@@ -516,6 +516,11 @@ struct ServeArgs {
     /// Largest request body, in bytes; a larger one is refused (413) before it is read.
     #[arg(long, value_name = "BYTES", default_value_t = serve::DEFAULT_MAX_BODY)]
     max_body: usize,
+    /// Bytes of request bodies held at once, across connections; past it a request is
+    /// answered 503 before its body is read. Memory for bodies is about three times this
+    /// (the bytes, the JSON read from them, the values decoded from that).
+    #[arg(long, value_name = "BYTES", default_value_t = serve::DEFAULT_MAX_BUFFERED)]
+    max_buffered: usize,
 }
 
 #[derive(Args)]
@@ -1308,6 +1313,7 @@ fn run(command: Command) -> Res<()> {
             threads: args.threads,
             max_connections: args.max_connections,
             max_body: args.max_body,
+            max_buffered: args.max_buffered,
         })
         // Whatever stops the server from starting or running is a key, log or socket
         // failure.

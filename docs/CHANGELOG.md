@@ -7,6 +7,13 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- Server: request bodies held at once, across connections, are bounded (#70):
+  `Options::max_buffered`, 32 MiB by default (`server::DEFAULT_MAX_BUFFERED`, eight bodies of
+  the largest size), `--max-buffered` for `credentials serve`. Room for a body is taken before
+  it is read and given back when its request is answered (`server::BodyBudget`); without
+  room, the body is read and dropped and the request is answered 503. `http::read_request`
+  takes the budget and returns the `Held` bytes with the request. Measured: 64 connections
+  each holding a 4 MiB body, 274 MiB working set and 522 MiB committed before, 47-48 MiB now.
 - Client packages: Android adds `armeabi-v7a`, and every `libclient.so` is linked with
   16 KiB page alignment (`-z max-page-size=16384`), which `build/client.sh` checks on each
   LOAD segment, for Google Play's requirement on apps for Android 15; the iOS XCFramework's
