@@ -7,6 +7,11 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- DTLS 1.3 is tested against a second implementation (#121): the `dtls-interop` job builds
+  wolfSSL's example server (v5.9.4-stable, pinned by commit) and makes a handshake and a
+  record each way with each DTLS 1.3 suite, a HelloRetryRequest (a server that takes P-256
+  only), and a certificate for another name. `transport::dtls::dtls13_suites` lists the
+  suites offered, so the test covers each one.
 - Minimum Rust 1.89 (was 1.88), for `dimpl` 0.9 (was 0.8), the DTLS stack: it moves to
   `rand` 0.10, so `getrandom` 0.3 and `rand_core` 0.9 (and `rand_chacha`, `ppv-lite86`,
   `r-efi`, `wasip2`, `wit-bindgen`) leave the dependency tree; the enclave tree keeps one

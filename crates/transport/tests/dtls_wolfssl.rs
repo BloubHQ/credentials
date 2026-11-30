@@ -103,13 +103,26 @@ fn server_path() -> PathBuf {
     PathBuf::from(std::env::var("WOLFSSL_SERVER").expect("WOLFSSL_SERVER"))
 }
 
-/// The example server on `port`, DTLS 1.3 only, with the suites `suites` (`:`-separated);
+/// The wolfSSL tree the server was built in (`<root>/examples/server/server`). The server
+/// runs there: it looks for the tree from its working directory, and exits without it.
+fn wolfssl_root() -> PathBuf {
+    let path = server_path();
+    path.ancestors()
+        .nth(3)
+        .expect("WOLFSSL_SERVER is <root>/examples/server/server")
+        .to_path_buf()
+}
+
+/// The example server on `port`, DTLS 1.3 only, with `options` (the suites, maybe a group);
 /// returns once it is listening (it writes its ready file then).
-fn serve(suites: &str, dir: &Path, port: u16) -> Server {
+fn serve(options: &[&str], dir: &Path, port: u16) -> Server {
     let ready = dir.join(format!("ready-{port}"));
     let _ = std::fs::remove_file(&ready);
     let child = Command::new(server_path())
-        .args(["-u", "-v", "4", "-d", "-l", suites, "-p"])
+        .current_dir(wolfssl_root())
+        .args(["-u", "-v", "4", "-d"])
+        .args(options)
+        .arg("-p")
         .arg(port.to_string())
         .arg("-c")
         .arg(dir.join("leaf.pem"))
@@ -128,8 +141,7 @@ fn serve(suites: &str, dir: &Path, port: u16) -> Server {
         let exited = server.child.try_wait().ok().flatten();
         if exited.is_some() || Instant::now() >= until {
             panic!(
-                "the server did not get ready ({exited:?}):
-{}",
+                "the server did not get ready ({exited:?}):\n{}",
                 output(&mut server)
             );
         }
@@ -169,10 +181,11 @@ fn output(server: &mut Server) -> String {
     printed
 }
 
-/// A handshake with the server allowing only `suite`, then a record each way.
-fn exchange(suite: &str, dir: &Path, roots: &Arc<RootCertStore>) {
+/// A handshake with the server run with `options`, then a record each way.
+fn exchange(options: &[&str], dir: &Path, roots: &Arc<RootCertStore>) {
+    let suite = options.join(" ");
     let port = free_port();
-    let mut server = serve(suite, dir, port);
+    let mut server = serve(options, dir, port);
     let started = Instant::now();
     let mut stream = match connect(port, roots, HOST) {
         Ok(stream) => stream,
@@ -207,12 +220,18 @@ fn exchange(suite: &str, dir: &Path, roots: &Arc<RootCertStore>) {
     );
 }
 
-/// The DTLS 1.3 suites the transport offers, by wolfSSL's names.
-const SUITES: [&str; 3] = [
-    "TLS13-AES128-GCM-SHA256",
-    "TLS13-AES256-GCM-SHA384",
-    "TLS13-CHACHA20-POLY1305-SHA256",
+/// DTLS 1.3 suites by IANA code point and wolfSSL's name.
+const SUITES: [(u16, &str); 3] = [
+    (0x1301, "TLS13-AES128-GCM-SHA256"),
+    (0x1302, "TLS13-AES256-GCM-SHA384"),
+    (0x1303, "TLS13-CHACHA20-POLY1305-SHA256"),
 ];
+
+#[test]
+fn the_suites_tested_are_the_ones_the_transport_offers() {
+    let tested: Vec<u16> = SUITES.iter().map(|(code, _)| *code).collect();
+    assert_eq!(tested, transport::dtls::dtls13_suites());
+}
 
 #[test]
 #[ignore = "needs a wolfSSL example server built with DTLS 1.3; run by the dtls-interop job"]
@@ -220,12 +239,16 @@ fn records_cross_both_ways_with_wolfssl_over_dtls13() {
     let dir = std::env::temp_dir().join(format!("dtls-wolfssl-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let roots = certificates(&dir);
-    for suite in SUITES {
-        exchange(suite, &dir, &roots);
+    for (_, suite) in SUITES {
+        exchange(&["-l", suite], &dir, &roots);
     }
+    let all = SUITES.map(|(_, name)| name).join(":");
+    // The server takes P-256 only: the node's first key share is X25519, so this is a
+    // HelloRetryRequest, with its cookie and the transcript restarted from a message hash.
+    exchange(&["-l", &all, "-Y"], &dir, &roots);
     // A certificate for another name is refused.
     let port = free_port();
-    let _server = serve(&SUITES.join(":"), &dir, port);
+    let _server = serve(&["-l", &all], &dir, port);
     let refused = connect(port, &roots, "other.test").map(|_| ());
     assert_eq!(
         refused,
