@@ -121,6 +121,8 @@ case "$platform" in
       lib="$target_dir/$triple/release/libclient.so"
       # Every LOAD segment aligned to at least 16 KiB, or the build fails.
       aligns=$("$bin/llvm-readelf" -lW "$lib" | awk '$1 == "LOAD" { print $NF }')
+      # No LOAD segment read (a tool that failed or printed another layout) is no check made.
+      [ -n "$aligns" ] || { echo "$abi: no LOAD segment read from $lib" >&2; exit 1; }
       echo "$abi: LOAD segment alignment $(echo $aligns)" >&2
       for align in $aligns; do
         if [ $((align)) -lt 16384 ]; then
