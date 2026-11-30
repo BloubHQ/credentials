@@ -29,6 +29,10 @@ pub const BAD_SIGNATURE: &str = concat!(
     "the node is given (a SignedCall keeps them together)"
 );
 
+/// A caller key no caller has, made at random once: [`Authorization::refuse`] checks against it.
+static DECOY_CALLER: std::sync::LazyLock<CallerPublicKey> =
+    std::sync::LazyLock::new(|| CallerKey::generate().public());
+
 /// Largest difference between the time of an authorization and the clock of the node.
 pub const MAX_SKEW_MS: u64 = 5 * 60 * 1000;
 
@@ -271,6 +275,17 @@ impl Authorization {
             .map_err(|_| Error::CallerInvalid {
                 rule: BAD_SIGNATURE,
             })
+    }
+
+    /// The refusal of a call the node has no caller key to check against: it is checked
+    /// against a key no caller has, so it takes the time of a wrong signature and reads as one.
+    pub(crate) fn refuse(&self, call: &Call<'_>) -> Error {
+        match self.verify(&DECOY_CALLER, call) {
+            Err(refused) => refused,
+            Ok(()) => Error::CallerInvalid {
+                rule: BAD_SIGNATURE,
+            },
+        }
     }
 }
 

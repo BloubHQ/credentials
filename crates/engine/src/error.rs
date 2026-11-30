@@ -548,6 +548,7 @@ impl Error {
             Error::LogHalted => "log_halted",
             Error::LogMismatch => "log_mismatch",
             Error::LogBehindAnchor { .. } => "log_behind_anchor",
+            Error::LogUnreadable { .. } => "log_unreadable",
             Error::ChainBroken { .. } => "chain_broken",
             Error::EntrySignature { .. } => "entry_signature",
             Error::HandedOver => "handed_over",

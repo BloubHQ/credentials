@@ -30,6 +30,26 @@ before 1.0, minor versions may break formats and APIs.
   only (`log::OwnerEntry`); `verify_owner_chain` and `credentials verify --owner` read those.
   `Node::logged` and `Node::open_log` give the operator's view. The signing domains are
   `entry/v3` and `entry-hash/v3`: logs written before do not verify with this release.
+- 32-bit platforms answer as 64-bit ones do (#139). `slice` takes a start or length past what
+  the platform can index as out of range, not as "not a number". An RLP input's item pointer
+  takes indexes below 65536, so a policy a 64-bit node accepts is not refused by a 32-bit
+  client. A new CI job runs the `engine` and `client` tests on armv7 under qemu-user.
+- Per-call CPU (#77): a node keeps the policies it verified, keyed by the SHA-256 of their
+  signed bytes and signature, with the devices that verified them. A call with a policy seen
+  before skips the signature checks and the rules, as long as the owner still has those
+  devices (4,096 policies at most). Patterns are compiled once and shared (64 of each kind
+  at most), in the rules and at run time. Release build, median of 2,001: a call 179-181 us
+  before, 134-136 us now; a derive with an input pattern 303-310 us before, 111-113 us now;
+  `Policy::validate` with three regex captures 49-52 us before, 6.2-6.3 us now.
+- An owner has at most 8 devices on a node (`node::MAX_DEVICES`); a policy that verifies
+  under none is padded to 8 checks, so a forged policy costs the same whatever the node
+  knows of the owner (#140). The cap applies to new endorsements: an owner with more than 8
+  devices before it keeps them on restore, and the time of a forged policy for that owner
+  grows with its device count. A call naming a delegation the node never held, or one revoked,
+  is answered as a wrong signature (`caller_invalid`) unless the delegate signed it: only the
+  delegate learns `delegation_unknown`, from a tombstone kept until the delegation would have
+  ended. A delegated call is checked against the delegate's signature before anything of the
+  delegated policy is told.
 - A call is checked against the caller's signature before the policy's (#140): whoever holds
   a record but not its caller key gets `caller_invalid` in the same time, whether the node
   knows the owner or not, and whatever the owner's grant or record state. Before, an owner
