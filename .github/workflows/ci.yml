@@ -423,6 +423,8 @@ jobs:
       - run: cargo audit --deny warnings
       - run: cargo audit --deny warnings --file crates/sandbox/js/Cargo.lock
       - run: cargo audit --deny warnings --file crates/fuzz/Cargo.lock
+      # The fuzz targets take the crate versions that ship.
+      - run: build/fuzz-lock.sh check
       # Licences, bans and sources of what ships: the workspace and the JavaScript engine
       # module. The fuzz targets ship in nothing, so only their advisories are checked.
       - run: cargo deny --config .github/deny.toml check
