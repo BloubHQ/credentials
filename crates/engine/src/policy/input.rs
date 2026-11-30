@@ -333,13 +333,16 @@ impl Input {
                     return Some("item pointers must be unique");
                 }
                 for item in &rlp.items {
+                    // Indexes are bounded the same on every platform: a 32-bit client and a
+                    // 64-bit node accept the same pointers (#139).
                     let index_ok = tokens(&item.pointer).is_some_and(|t| {
-                        t.iter().all(|i| {
-                            i.parse::<usize>().is_ok() && (i == "0" || !i.starts_with('0'))
-                        })
+                        t.iter()
+                            .all(|i| i.parse::<u16>().is_ok() && (i == "0" || !i.starts_with('0')))
                     });
                     if !index_ok {
-                        return Some("an item pointer is a list of indexes, such as /3");
+                        return Some(
+                            "an item pointer is a list of indexes below 65536, such as /3",
+                        );
                     }
                     let hex_ok = item
                         .equals
@@ -974,6 +977,24 @@ mod rlp {
                 decimal(&[0x36, 0x35, 0xc9, 0xad, 0xc5, 0xde, 0xa0, 0x00, 0x00]),
                 "1000000000000000000000"
             );
+        }
+
+        #[test]
+        fn rlp_pointers_are_bounded_alike_on_every_platform() {
+            let input = |pointer: &str| {
+                Input::Rlp(RlpInput {
+                    prefix: None,
+                    items: vec![RlpItem::any(pointer)],
+                })
+            };
+            assert_eq!(input("/65535/0").fault(), None);
+            for pointer in ["/65536", "/4294967296", "/18446744073709551616", "/01"] {
+                assert_eq!(
+                    input(pointer).fault(),
+                    Some("an item pointer is a list of indexes below 65536, such as /3"),
+                    "{pointer}"
+                );
+            }
         }
 
         #[test]

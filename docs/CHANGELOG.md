@@ -12,6 +12,10 @@ before 1.0, minor versions may break formats and APIs.
   record each way with each DTLS 1.3 suite, a HelloRetryRequest (a server that takes P-256
   only), and a certificate for another name. `transport::dtls::dtls13_suites` lists the
   suites offered, so the test covers each one.
+- 32-bit platforms answer as 64-bit ones do (#139). `slice` takes a start or length past what
+  the platform can index as out of range, not as "not a number". An RLP input's item pointer
+  takes indexes below 65536, so a policy a 64-bit node accepts is not refused by a 32-bit
+  client. A new CI job runs the `engine` and `client` tests on armv7 under qemu-user.
 - Per-call CPU (#77): a node keeps the policies it verified, keyed by the SHA-256 of their
   signed bytes and signature, with the devices that verified them. A call with a policy seen
   before skips the signature checks and the rules, as long as the owner still has those
