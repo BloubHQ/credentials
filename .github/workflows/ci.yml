@@ -326,7 +326,7 @@ jobs:
         if: matrix.platform == 'wasm'
         id: wasm-bindgen
         run: echo "version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
         if: matrix.platform == 'wasm'
         with:
           tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
@@ -539,7 +539,7 @@ jobs:
           persist-credentials: false
       # Pinned versions (dependabot does not move these): the checksums are those of the
       # install-action manifest.
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
         with:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.0
       # Every lockfile: the workspace, the JavaScript engine module (built into js.wasm, which
