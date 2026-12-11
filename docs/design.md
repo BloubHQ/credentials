@@ -319,7 +319,7 @@ client tool -> credentials tunnel -> (signed call, TLS) -> node: authenticate, t
 | --- | --- |
 | SSH, SFTP, SCP | SSH client (`russh`); host key pinned in the item; caller gets exec / shell / sftp channels |
 | PostgreSQL | startup + SCRAM-SHA-256 / MD5 / cleartext over TLS, then relay |
-| MySQL, MariaDB | handshake + `caching_sha2_password` / `mysql_native_password`, then relay |
+| MySQL, MariaDB | handshake + `caching_sha2_password` / MariaDB's `client_ed25519`, then relay |
 | MongoDB | SCRAM-SHA-256 in OP_MSG, then relay |
 | Redis | `AUTH` / `HELLO`, then relay |
 | MSSQL | TDS login7 (SQL auth; NTLM later in the same module) |
