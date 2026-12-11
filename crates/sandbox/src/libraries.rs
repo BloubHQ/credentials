@@ -19,7 +19,7 @@ pub const LIBRARIES: [&str; 2] = ["lenprefix8", JS];
 pub const JS: &str = "js";
 
 /// The SHA-256 of `libraries/js.wasm`, as `build/js-module.sh` prints it.
-pub const JS_SHA256: &str = "04840a0942cb3fd5fe41ea4c962a62d74189bea093b751af23697e5afd4be61e";
+pub const JS_SHA256: &str = "c96abe1e060175dcff7a16113397edb52a5194276252b20a85c8c63e746bc81d";
 
 const LENPREFIX8: &[u8] = include_bytes!("../libraries/lenprefix8.wasm");
 const JS_MODULE: &[u8] = include_bytes!("../libraries/js.wasm");
