@@ -15,17 +15,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use engine::call::Body;
+use engine::caller::CallTerms;
 use engine::egress::{ClientIdentity, Transport};
 use engine::fields::Fields;
-use engine::grant::{GrantTerms, LogBucket};
+use engine::grant::{GrantTerms, LogBucket, NodeIdentity};
 use engine::keys::{CallerKey, DeviceKey, NodeKey, UserKey};
 use engine::log::{ChainVerifier, Event, KeyRecord, LogSink, OwnerCopy, SignedEntry};
 use engine::node::{Node, Successor, SystemClock};
 use engine::policy::{Caller, Destination, FieldSpec, Input, Operation, Policy, RawInput};
 use engine::record::Record;
 use lockedlog::{
-    Bucket, Credentials, Error, HistoryError, Lock, LockedSink, MAX_BATCH_ENTRIES, ObjectHistory,
-    ObjectStore, Stops, Version, resume,
+    Bucket, Credentials, Error, Follower, HistoryError, Lock, LockedSink, MAX_BATCH_ENTRIES,
+    ObjectHistory, ObjectStore, Stops, Version, resume,
 };
 use server::Sink;
 
@@ -38,6 +39,13 @@ struct Objects {
     silent: AtomicBool,
     delay: Duration,
     writes: AtomicUsize,
+    /// The operator put a delete marker over every object: `create` sees none, and adds a
+    /// second version.
+    hidden: AtomicBool,
+    /// Listings of terms fail.
+    terms_down: AtomicBool,
+    more: Mutex<Vec<(String, Vec<u8>)>>,
+    creating: Mutex<()>,
 }
 
 impl ObjectStore for Objects {
@@ -67,6 +75,22 @@ impl ObjectStore for Objects {
         }
         Ok(())
     }
+
+    fn create(&self, key: &str, body: &[u8]) -> Result<bool, Error> {
+        // The store decides one at a time.
+        let _one = self.creating.lock().unwrap();
+        if !self.held.lock().unwrap().contains_key(key) {
+            return self.put(key, body, Lock::Compliance).map(|()| true);
+        }
+        if self.down.load(Ordering::SeqCst) {
+            return Err(Error::NoTime);
+        }
+        if self.hidden.load(Ordering::SeqCst) {
+            self.more.lock().unwrap().push((key.into(), body.to_vec()));
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 impl ObjectHistory for Objects {
@@ -74,6 +98,18 @@ impl ObjectHistory for Objects {
         if self.down.load(Ordering::SeqCst) {
             return Err(Error::NoTime);
         }
+        if prefix.contains("/terms/") && self.terms_down.load(Ordering::SeqCst) {
+            return Err(Error::NoTime);
+        }
+        let more = self.more.lock().unwrap();
+        let more = more
+            .iter()
+            .enumerate()
+            .filter(|(_, (key, _))| key.starts_with(prefix) && key.as_str() > after)
+            .map(|(at, (key, _))| Version {
+                key: key.clone(),
+                id: format!("more-{at}"),
+            });
         let held = self.held.lock().unwrap();
         Ok(held
             .keys()
@@ -84,10 +120,15 @@ impl ObjectHistory for Objects {
                 key: key.clone(),
                 id: "1".into(),
             })
+            .chain(more)
             .collect())
     }
 
     fn get(&self, version: &Version) -> Result<Vec<u8>, Error> {
+        if let Some(at) = version.id.strip_prefix("more-") {
+            let at: usize = at.parse().unwrap();
+            return Ok(self.more.lock().unwrap()[at].1.clone());
+        }
         Ok(self.held.lock().unwrap()[&version.key].0.clone())
     }
 }
@@ -158,7 +199,7 @@ impl Transport for NoNetwork {
 
 fn node(objects: &Arc<Objects>, copy: HostCopy) -> Node<LockedSink<HostCopy>, SystemClock> {
     let key = NodeKey::generate();
-    let store: Arc<dyn ObjectStore> = Arc::clone(objects) as _;
+    let store: Arc<dyn ObjectHistory> = Arc::clone(objects) as _;
     let sink = LockedSink::start(store, key.public(), copy).unwrap();
     Node::new(key, sink, SystemClock).with_log_bucket(bucket().id())
 }
@@ -345,7 +386,7 @@ fn a_host_that_lost_its_answer_gets_each_entry_once() {
 fn a_bucket_that_refuses_stops_the_start() {
     let objects = Arc::new(Objects::default());
     objects.down.store(true, Ordering::SeqCst);
-    let store: Arc<dyn ObjectStore> = objects;
+    let store: Arc<dyn ObjectHistory> = objects;
     let started = LockedSink::start(store, NodeKey::generate().public(), HostCopy::default());
     assert!(started.is_err());
 }
@@ -509,6 +550,26 @@ fn a_write_names_its_lock_and_its_owner() {
     assert!(locked.contains("x-amz-object-lock-mode;x-amz-object-lock-retain-until-date;"));
     assert!(locked.ends_with("\r\n\r\n{}"));
     assert!(!requests[1].1.contains("object-lock"));
+}
+
+#[test]
+fn a_new_object_is_written_only_where_there_is_none() {
+    const MET: &str = "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 46\r\n\r\n<Error><Code>PreconditionFailed</Code></Error>";
+    let (store, wire, _) = s3(&[OK, OK, MET, DENIED, DENIED], None);
+    store.put("a", b"{}", Lock::Compliance).unwrap();
+    assert!(store.create("a", b"{}").unwrap());
+    assert!(!store.create("a", b"{}").unwrap());
+    // An object that is there is an answer: nothing is asked twice.
+    assert_eq!(wire.requests.lock().unwrap().len(), 3);
+    assert!(store.create("a", b"{}").is_err());
+    let requests = wire.requests.lock().unwrap();
+    assert!(!requests[0].1.contains("if-none-match"));
+    let new = &requests[1].1;
+    assert!(new.contains("if-none-match: *\r\n"), "{new}");
+    assert!(new.contains("x-amz-object-lock-mode: COMPLIANCE\r\n"));
+    // Signed, so nobody on the way drops the condition.
+    let signed = new.split("SignedHeaders=").nth(1).unwrap();
+    assert!(signed.split(',').next().unwrap().contains("if-none-match"));
 }
 
 #[test]
@@ -832,4 +893,278 @@ fn a_revocation_reaches_the_other_nodes_of_the_bucket_as_a_locked_object() {
     // A bucket that cannot be listed is found out at the start.
     objects.down.store(true, Ordering::SeqCst);
     assert!(Stops::new(Arc::clone(&objects)).is_err());
+}
+
+type Any = Node<Box<dyn Sink>, SystemClock>;
+
+/// A standby `node` admitted: the node it will be, its reader, and what it was admitted as.
+fn standby<S: LogSink>(
+    objects: &Arc<Objects>,
+    node: &Node<S, SystemClock>,
+) -> (Any, Follower<Objects>, NodeIdentity) {
+    let lends = Node::new(NodeKey::generate(), HostCopy::default(), SystemClock)
+        .with_log_bucket(bucket().id());
+    let seat = node.admit_standby(&lends.identity()).unwrap();
+    let key = lends.take_seat(&node.identity(), &seat).unwrap();
+    let store = Arc::new(Stops::new(Arc::clone(objects)).unwrap());
+    let next = Node::new(key, Box::new(HostCopy::default()) as _, SystemClock)
+        .with_log_bucket(bucket().id())
+        .with_stops(store);
+    assert_eq!(next.identity(), node.identity());
+    let follower = Follower::new(Arc::clone(objects), node.public_key());
+    (next, follower, lends.identity())
+}
+
+/// Longer than a write to the store of a test.
+const WAIT: Duration = Duration::from_millis(300);
+
+fn take_place(next: &Any, follower: &Follower<Objects>, as_: &NodeIdentity) {
+    let copy = HostCopy::default();
+    follower
+        .take_place(next, as_, copy, WAIT, |sink| Box::new(sink) as _)
+        .unwrap();
+    // What was signed before is refused.
+    thread::sleep(Duration::from_millis(5));
+}
+
+fn shared_node(objects: &Arc<Objects>) -> Node<LockedSink<HostCopy>, SystemClock> {
+    node(objects, HostCopy::default())
+        .with_stops(Arc::new(Stops::new(Arc::clone(objects)).unwrap()))
+}
+
+#[test]
+fn a_standby_goes_on_where_a_dead_node_stopped() {
+    let objects = Arc::new(Objects::default());
+    let first = shared_node(&objects);
+    let owners = ["alice", "bob", "carol", "dave", "erin"].map(owner);
+    let [alice, bob, carol, dave, erin] = &owners;
+    // Before the standby and after it, and one that does not let its grant move.
+    for who in [alice, carol] {
+        grant(&first, who).unwrap();
+        mac(&first, who).unwrap();
+    }
+    let terms = GrantTerms::new("dave", Duration::from_secs(3600))
+        .pin(&dave.record)
+        .without_successor();
+    let sealed = dave.device.grant(&dave.user_key, &first.identity(), terms);
+    first.grant(&sealed.unwrap()).unwrap();
+    let (next, follower, id) = standby(&objects, &first);
+    assert_eq!(
+        follower.catch_up(&next).unwrap(),
+        first.checkpoint().unwrap().len
+    );
+    for who in [bob, erin] {
+        grant(&first, who).unwrap();
+        mac(&first, who).unwrap();
+    }
+    thread::sleep(Duration::from_millis(5));
+    let revoke = |who: &Owner| {
+        let now = engine::node::now_ms();
+        let revocation = who
+            .device
+            .revoke(&who.record.owner, &first.public_key(), now);
+        first.revoke(&revocation.unwrap()).unwrap();
+    };
+    revoke(carol);
+    revoke(erin);
+    let once = Body::derive(b"once");
+    let sign = |body: &Body| {
+        bob.app
+            .sign_call_with(
+                "app",
+                &first.public_key(),
+                bob.record.clone(),
+                "mac",
+                body.clone(),
+                engine::node::now_ms(),
+                CallTerms {
+                    idempotency_key: Some("order-1"),
+                    ..CallTerms::default()
+                },
+            )
+            .unwrap()
+    };
+    let _ = first.run(&sign(&once), &mut NoNetwork).result.unwrap();
+    // The entry of the end of a call may still be on its way.
+    first.checkpoint().unwrap();
+
+    take_place(&next, &follower, &id);
+    for who in [alice, bob] {
+        mac(&next, who).unwrap();
+    }
+    for who in [carol, dave, erin] {
+        assert_eq!(mac(&next, who), Err(engine::Error::NoGrant));
+    }
+    // It ran at the node before: not again.
+    let repeated = next.run(&sign(&once), &mut NoNetwork).result;
+    assert_eq!(repeated.err().unwrap().code(), "call_repeated");
+    // New owners, old ones again.
+    thread::sleep(Duration::from_millis(5));
+    grant(&next, carol).unwrap();
+    mac(&next, carol).unwrap();
+
+    // The node before was only cut off: it does nothing any more.
+    assert_eq!(mac(&first, alice), Err(engine::Error::HandedOver));
+    assert_eq!(grant(&first, alice), Err(engine::Error::HandedOver));
+    assert!(first.checkpoint().is_err());
+    // One chain, for whoever reads the bucket.
+    let mut chain = ChainVerifier::new(next.public_key());
+    for entry in &objects.entries() {
+        chain.push(entry).unwrap();
+    }
+    chain.matches(&next.checkpoint().unwrap()).unwrap();
+
+    // And a standby of the standby, which reads the whole log.
+    let (third, follower, id) = standby(&objects, &next);
+    drop(next);
+    take_place(&third, &follower, &id);
+    for who in [alice, bob, carol] {
+        mac(&third, who).unwrap();
+    }
+}
+
+#[test]
+fn of_two_nodes_with_one_key_one_acts() {
+    // The operator keeps both running, and hides every object, so S3 takes what each writes.
+    for hidden in [false, true] {
+        let objects = Arc::new(Objects::default());
+        let first = shared_node(&objects);
+        let alice = owner("alice");
+        grant(&first, &alice).unwrap();
+        let (next, follower, id) = standby(&objects, &first);
+        mac(&first, &alice).unwrap();
+        first.checkpoint().unwrap();
+        objects.hidden.store(hidden, Ordering::SeqCst);
+        take_place(&next, &follower, &id);
+        for _ in 0..3 {
+            assert!(mac(&first, &alice).is_err());
+            mac(&next, &alice).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_node_with_a_standby_acts_only_while_it_knows_its_place() {
+    let objects = Arc::new(Objects::default());
+    let node = shared_node(&objects);
+    let alice = owner("alice");
+    grant(&node, &alice).unwrap();
+    objects.terms_down.store(true, Ordering::SeqCst);
+    // Without a standby nobody asks.
+    mac(&node, &alice).unwrap();
+    let lends = Node::new(NodeKey::generate(), HostCopy::default(), SystemClock)
+        .with_log_bucket(bucket().id());
+    let refused = node.admit_standby(&lends.identity());
+    assert_eq!(refused, Err(engine::Error::LogUnconfirmed));
+    objects.terms_down.store(false, Ordering::SeqCst);
+    until(|| reconcile(&node) && node.admit_standby(&lends.identity()).is_ok());
+    mac(&node, &alice).unwrap();
+    objects.terms_down.store(true, Ordering::SeqCst);
+    assert_eq!(mac(&node, &alice), Err(engine::Error::LogUnconfirmed));
+    objects.terms_down.store(false, Ordering::SeqCst);
+    until(|| reconcile(&node) && mac(&node, &alice).is_ok());
+}
+
+#[test]
+fn a_place_taken_under_load_loses_no_act_that_was_confirmed() {
+    let objects = Arc::new(Objects {
+        delay: Duration::from_millis(3),
+        ..Objects::default()
+    });
+    let first = shared_node(&objects);
+    let alice = owner("alice");
+    grant(&first, &alice).unwrap();
+    let (next, follower, id) = standby(&objects, &first);
+    let acts = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                while mac(&first, &alice).is_ok() {
+                    acts.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+        thread::sleep(Duration::from_millis(200));
+        take_place(&next, &follower, &id);
+    });
+    mac(&next, &alice).unwrap();
+    let entries = objects.entries();
+    let mut chain = ChainVerifier::new(next.public_key());
+    for entry in &entries {
+        chain.push(entry).unwrap();
+    }
+    chain.matches(&next.checkpoint().unwrap()).unwrap();
+    let name = OwnerCopy::name_for(&alice.user_key, &next.public_key()).unwrap();
+    let key = format!(
+        "nodes/{}/owners/{}.json",
+        next.public_key().to_b64(),
+        engine::encoding::to_b64(&name)
+    );
+    let copy: OwnerCopy = serde_json::from_slice(&objects.held.lock().unwrap()[&key].0).unwrap();
+    let reader = copy.open(&alice.user_key, &next.public_key()).unwrap();
+    let logged = reader
+        .owner_entries(&entries)
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e.open().unwrap().event, Event::Derive { .. }))
+        .count();
+    let acts = acts.load(Ordering::SeqCst);
+    println!("{acts} acts before the place was taken, {logged} entries");
+    assert!(
+        acts > 0 && logged > acts,
+        "{logged} entries for {acts} acts"
+    );
+}
+
+#[test]
+fn a_seat_is_for_one_standby_of_the_same_bucket() {
+    let objects = Arc::new(Objects::default());
+    let node = shared_node(&objects);
+    let lends = |bucket: Option<&str>| {
+        let node = Node::new(NodeKey::generate(), HostCopy::default(), SystemClock);
+        match bucket {
+            Some(bucket) => node.with_log_bucket(bucket.parse::<LogBucket>().unwrap().id()),
+            None => node,
+        }
+    };
+    let here = "ap-northeast-2/123456789012/credentials-log";
+    for elsewhere in [None, Some("us-east-1/123456789012/credentials-log")] {
+        assert!(node.admit_standby(&lends(elsewhere).identity()).is_err());
+    }
+    let (one, other) = (lends(Some(here)), lends(Some(here)));
+    let seat = node.admit_standby(&one.identity()).unwrap();
+    assert!(other.take_seat(&node.identity(), &seat).is_err());
+    assert!(one.take_seat(&other.identity(), &seat).is_err());
+    assert!(one.take_seat(&node.identity(), &seat).is_ok());
+    // Nothing the node keeps for a standby shows a key to whoever reads the bucket.
+    let alice = owner("alice");
+    grant(&node, &alice).unwrap();
+    let held = objects.held.lock().unwrap();
+    let kept: Vec<_> = held.iter().filter(|(k, _)| k.contains("/kept/")).collect();
+    assert_eq!(kept.len(), 2, "a log key and a grant");
+    assert!(kept.iter().all(|(_, (_, lock))| *lock == Lock::None));
+}
+
+#[test]
+#[ignore = "a measurement: cargo test --release -p lockedlog -- --ignored --nocapture"]
+fn how_fast_a_standby_reads() {
+    const ACTS: usize = 20_000;
+    let objects = Arc::new(Objects::default());
+    let node = shared_node(&objects);
+    let alice = owner("alice");
+    grant(&node, &alice).unwrap();
+    let (next, follower, _) = standby(&objects, &node);
+    thread::scope(|scope| {
+        for _ in 0..16 {
+            scope.spawn(|| (0..ACTS / 16).for_each(|_| mac(&node, &alice).unwrap()));
+        }
+    });
+    let (count, bytes) = (objects.entries().len(), {
+        let held = objects.held.lock().unwrap();
+        let entries = held.iter().filter(|(k, _)| k.contains("/entries/"));
+        entries.map(|(_, (body, _))| body.len()).sum::<usize>()
+    });
+    let start = Instant::now();
+    follower.catch_up(&next).unwrap();
+    println!("{count} entries, {bytes} bytes: {:?}", start.elapsed());
 }

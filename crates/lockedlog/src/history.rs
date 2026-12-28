@@ -8,11 +8,12 @@
 use std::sync::Arc;
 
 use engine::keys::NodePublicKey;
-use engine::log::{ChainVerifier, SignedEntry};
+use engine::log::{ChainVerifier, Event, SignedEntry};
 use server::Sink;
 
 use crate::s3::{Error, ObjectStore};
 use crate::sink::{LockedSink, MAX_BATCH_ENTRIES, entries_prefix};
+use crate::terms::Term;
 
 /// One version of an object.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,7 +90,13 @@ pub fn resume<I: Sink + 'static>(
         }
         entries.extend(added);
     }
-    let sink = LockedSink::resume(store, node, copy, entries.last().cloned())?;
+    let term = Term::newest(store.as_ref(), &node)?;
+    // A standby may still take the place of a node that admitted one.
+    let guarded = entries
+        .iter()
+        .filter_map(SignedEntry::open_content)
+        .any(|content| matches!(content.event, Event::Standby { .. }));
+    let sink = LockedSink::resume(store, node, copy, entries.last().cloned(), term, guarded)?;
     Ok((sink, count))
 }
 

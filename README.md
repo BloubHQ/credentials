@@ -543,8 +543,8 @@ stops if it cannot.
 Create the bucket with versioning and Object Lock (`aws s3api create-bucket
 --object-lock-enabled-for-bucket ...`), without a default retention, block public access, and
 give the role of the instance `s3:PutObject` and `s3:PutObjectRetention` on `nodes/*` and
-`stops/*` of it and `s3:ListBucketVersions` on the bucket, no
-more. Then start the host with it:
+`stops/*` of it, `s3:GetObjectVersion` on `nodes/*` (to compare what a write met, and for a
+standby) and `s3:ListBucketVersions` on the bucket, no more. Then start the host with it:
 
 ```sh
 credentials host --enclave-cid 16 --log-dir /var/lib/credentials \
@@ -569,8 +569,7 @@ credentials verify log.jsonl <node-public-key> --user-key key.txt --owner-copy <
 
 `credentials serve` takes the same `--log-bucket` and `--log-credentials`. It keeps its key
 across restarts, so it also reads the bucket at start: entries that `--log` lacks, because an
-older copy of it was put back, are added again before the node acts. Its role needs
-`s3:GetObjectVersion` on `nodes/*` besides the permissions above.
+older copy of it was put back, are added again before the node acts.
 
 **One revocation for every node.** Nodes that share a bucket share what owners take back. A
 revocation, or the withdrawal of a device, that one node accepted is stored under `stops/` as a
@@ -578,6 +577,12 @@ locked object, and every node asks for new ones before each use of a key, while 
 that use is being stored. So it adds a request to S3 per use and little time. A node that gets
 no answer uses no key. The name of the object carries a MAC under a key derived from the user
 key: the operator can neither forge a stop nor remove one.
+
+**A standby for a node that dies.** A second enclave of the same image, on another instance
+with the same bucket, follows the log of a node and takes its place when it is gone, with the
+same keys: owners and callers do nothing, and limits, revocations and idempotency keys go on.
+Only one of the two can act, also when the first was only cut off. How to set it up, and how
+long the stop is: [A standby](docs/operations.md#a-standby).
 
 An owner that must not depend on the operator keeping `owners/<name>.json` downloads it while
 the node runs. An entry whose act was refused because S3 did not confirm in time can still

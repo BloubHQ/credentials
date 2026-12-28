@@ -24,6 +24,8 @@ const MAX_ANSWER: usize = 64 * 1024;
 const MAX_LISTING: usize = 4 * 1024 * 1024;
 /// Most bytes of an object of entries: a batch ends with the entry that passes its size.
 const MAX_OBJECT: usize = 4 * crate::sink::MAX_BATCH_BYTES;
+/// The answer of S3 when there is an object already.
+const PRECONDITION_FAILED: u16 = 412;
 /// Most characters of the error code of S3 kept for a message.
 const MAX_CODE: usize = 64;
 
@@ -66,6 +68,11 @@ pub trait ObjectStore: Send + Sync {
     /// Stores an object under `key` (letters, digits, `/`, `-`, `_` and `.` only) and returns
     /// `Ok` only when the store confirmed it. Writing the same object again is harmless.
     fn put(&self, key: &str, body: &[u8], lock: Lock) -> Result<(), Error>;
+
+    /// Stores a locked object unless there is one under `key`; `Ok(false)` when there is. It
+    /// may be this very write, when its answer was lost. A delete marker over the object hides
+    /// it: S3 then stores a second version and says nothing.
+    fn create(&self, key: &str, body: &[u8]) -> Result<bool, Error>;
 }
 
 /// The credentials of the operator for the bucket, asked for when the node needs new ones.
@@ -172,6 +179,12 @@ impl<T: Transport> Bucket<T> {
                 status: 400 | 401 | 403,
                 ..
             }) => self.forget_credentials(),
+            Err(
+                e @ Error::Refused {
+                    status: PRECONDITION_FAILED,
+                    ..
+                },
+            ) => return Err(e),
             Err(Error::Refused { .. } | Error::Transport(_)) => {}
             Err(e @ (Error::Credentials(_) | Error::NoTime | Error::Answer(_))) => return Err(e),
         }
@@ -181,8 +194,30 @@ impl<T: Transport> Bucket<T> {
 
 impl<T: Transport + Send> ObjectStore for Bucket<T> {
     fn put(&self, key: &str, body: &[u8], lock: Lock) -> Result<(), Error> {
-        let ask = Ask::Put { key, body, lock };
+        let ask = Ask::Put {
+            key,
+            body,
+            lock,
+            new: false,
+        };
         self.send(&ask, MAX_ANSWER).map(|_| ())
+    }
+
+    fn create(&self, key: &str, body: &[u8]) -> Result<bool, Error> {
+        let ask = Ask::Put {
+            key,
+            body,
+            lock: Lock::Compliance,
+            new: true,
+        };
+        match self.send(&ask, MAX_ANSWER) {
+            Ok(_) => Ok(true),
+            Err(Error::Refused {
+                status: PRECONDITION_FAILED,
+                ..
+            }) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -294,6 +329,8 @@ enum Ask<'a> {
         key: &'a str,
         body: &'a [u8],
         lock: Lock,
+        /// Only if there is no object under the key.
+        new: bool,
     },
     /// An object, or the bucket itself when `key` is empty.
     Get { key: &'a str, query: String },
@@ -324,7 +361,10 @@ fn request(
         ("x-amz-date", date.clone()),
         ("x-amz-expected-bucket-owner", bucket.account.clone()),
     ];
-    if let Ask::Put { lock, .. } = ask {
+    if let Ask::Put { lock, new, .. } = ask {
+        if *new {
+            headers.push(("if-none-match", "*".into()));
+        }
         headers.push(("content-type", "application/json".to_string()));
         headers.push(("x-amz-checksum-sha256", STANDARD.encode(digest)));
         headers.push(("x-amz-server-side-encryption", "AES256".into()));

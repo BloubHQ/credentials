@@ -52,7 +52,8 @@ reaches the node through it, so once it exited with 0 nothing runs in the enclav
 | --- | --- | --- |
 | A newer release | Start its enclave beside the old one, `credentials hand-over --from-cid A --to-cid B --statement successor.json --bundle successor.sigstore.json`, point `credentials host` at the new one, then stop the old one | nothing to do, except grants made `without_successor` |
 | The instance must go (maintenance, retirement, another size) | Start the same image on another instance and hand over to it, as below | nothing to do, except grants made `without_successor` |
-| The node crashed, or the instance is gone | Start a new node | grant again; an app that checks the successor statement can do it in the background (`regrant`) |
+| The node crashed, or the instance is gone, and it had a [standby](#a-standby) | nothing: the standby takes its place. Admit a new standby | nothing to do, except grants made `without_successor` |
+| The same without a standby | Start a new node | grant again; an app that checks the successor statement can do it in the background (`regrant`) |
 
 One `credentials host` keeps the logs of every enclave on its instance and relays their egress,
 but forwards clients to one (`--enclave-cid`). So the order for a newer release is:
@@ -99,7 +100,68 @@ attestation documents and ciphertext only.
 Move the clients (DNS, load balancer) once the command says `handed over`, and keep both log
 directories: the log goes on in the new one.
 
+## A standby
+
+A hand-over needs the old node to be alive. A standby is for the day it is not: an enclave of
+the same image, on another instance (better in another zone) with the same `--log-bucket`, that
+reads the log of the node as it grows. When the node is gone it becomes that node, with the same
+key, `GET /identity` and log. Owners grant nothing again, callers sign as before, and limits,
+revocations, floors and idempotency keys go on. Lost are operations that wait for a code or an
+approval, open connections, and grants made `without_successor`.
+
+1. On the second instance, start the enclave and its host. The address is that of the
+   `credentials host` of the node, not of a load balancer; `--listen` of the node must be
+   reachable from here:
+
+   ```sh
+   credentials host --enclave-cid 16 --log-dir /var/lib/credentials --listen 0.0.0.0:8700 \
+     --log-bucket ap-northeast-2/123456789012/credentials-log --standby-of 10.0.1.10:8700
+   ```
+
+2. Have the node admit it, through a tunnel as for a hand-over [to another
+   instance](#to-another-instance). On the second instance:
+
+   ```sh
+   credentials hand-over --to-cid 16 --listen 127.0.0.1:8702
+   ```
+
+   and on the one of the node, which goes on serving:
+
+   ```sh
+   credentials standby admit --cid 16 --to 127.0.0.1:8702
+   ```
+
+   Each enclave checks that the other runs its own image. The log of the node names the standby.
+3. Put both hosts behind a load balancer that asks `GET /identity`. A standby answers nothing
+   there until it is the node.
+
+**How long the stop is.** The host of the standby asks the node every 2 seconds, and finds it
+gone when it answered nothing for `--standby-after` (15 seconds by default), after it had
+answered before. The standby then waits 20 seconds, so that no write of the node before is still
+on its way, and reads the last entries: with the defaults some 40 seconds, plus what the load
+balancer needs. This is the sum of the waits, not a measurement on instances. `credentials
+standby take-place --cid 16` on the second instance skips the first wait.
+
+**A wrong guess does no harm but the stop.** When the node was only cut off, it finds with its
+next write that its place was taken and answers `handed_over` from then on. It never acts beside
+the new one: S3 takes one object of a name, and before each act a node with a standby asks the
+bucket whether another began a term.
+
+**Afterwards**, terminate the enclave of the node before, and admit a new standby. The old
+instance can run it, with a new enclave.
+
+- A standby that is new to an old log reads it from the start. Measured with a store in memory
+  (release build, Windows x86_64): 20,002 entries, 17 MB, in 1.2 seconds. With S3 each object is
+  a request, 16 side by side; that is not measured. Admit it long before it is needed: its
+  enclave prints a line when it has a seat, and warns while it cannot read the log.
+- A standby whose enclave restarted knows nothing: admit it again.
+- The log file on the second instance starts where its enclave took the place. The whole log is
+  in the bucket.
+- While the bucket does not answer, nothing takes a place, as no node acts then.
+
 ## So that a stop needs no owner
+
+- A node with a [standby](#a-standby) goes on after a stop of some 40 seconds.
 
 - An owner that grants to two nodes keeps working when one stops without a hand-over; the app
   sends its calls to the node that answers. See [several nodes](#several-nodes).
@@ -140,7 +202,8 @@ server {
 
 - **One node per owner.** Each owner grants to one node, chosen by the service (for example by
   a hash of the owner, kept in a table so it does not move when nodes are added). Limits are
-  exact. When the node stops without a hand-over, its owners wait until they grant again.
+  exact. When the node stops without a hand-over, its [standby](#a-standby) goes on; without
+  one its owners wait until they grant again.
 - **One bucket for all.** Give the nodes of one service the same `--log-bucket`: then a
   revocation, or a withdrawn device, sent to any one of them holds at all of them once it was
   answered with success. Otherwise send it to each.

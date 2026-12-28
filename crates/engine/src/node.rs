@@ -58,6 +58,7 @@ mod live;
 mod park;
 mod proto;
 mod repeats;
+mod standby;
 mod stopped;
 mod waits;
 
@@ -73,6 +74,7 @@ use repeats::{Claim, Repeats};
 pub use repeats::{
     KEPT_MS, MAX_ANSWERS, MAX_ANSWERS_PER_OWNER, MAX_REPEATS, MAX_REPEATS_PER_OWNER,
 };
+pub use standby::{MAX_STANDBYS, Seat};
 
 pub use crate::caller::{CallerExchange, DESCRIBE};
 pub use crate::response::Response;
@@ -314,6 +316,8 @@ struct Grant {
     allow_successor: bool,
     /// Among how many nodes the owner divides its limits.
     nodes: u32,
+    /// The number of its entry.
+    seq: u64,
 }
 
 /// What a node keeps about an owner after its grants end: the devices it knows and the issue
@@ -402,6 +406,7 @@ struct State<S> {
     revoked: HashMap<(String, [u8; 16]), delegate::Tombstone>,
     /// Set once this node handed over to a successor: the node takes no act after it.
     handed_over: Option<handover::Done>,
+    standbys: standby::Standbys,
 }
 
 impl<S: LogSink> State<S> {
@@ -806,6 +811,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 repeats: Repeats::default(),
                 revoked: HashMap::new(),
                 handed_over: None,
+                standbys: standby::Standbys::default(),
             }),
         }
     }
@@ -843,155 +849,174 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                         seq: signed.public.seq,
                     });
                 };
-                let e = &opened;
-                match &e.event {
-                    Event::Use {
-                        generation,
-                        idempotency,
-                        ..
-                    }
-                    | Event::Stream {
-                        generation,
-                        idempotency,
-                        ..
-                    }
-                    | Event::Derive {
-                        generation,
-                        idempotency,
-                        ..
-                    } => {
-                        state.raise(&e.owner, &e.record_id, *generation);
-                        if let Some(call) = idempotency {
-                            state.repeats.restore(&e.owner, call, e.time_ms);
-                        }
-                    }
-                    Event::Describe { generation }
-                    | Event::Update { generation, .. }
-                    | Event::Approve { generation, .. }
-                    | Event::Pin { generation } => {
-                        state.raise(&e.owner, &e.record_id, *generation);
-                    }
-                    Event::Spend {
-                        generation, sealed, ..
-                    } => {
-                        state.raise(&e.owner, &e.record_id, *generation);
-                        let spend: crate::limits::Spend =
-                            node.state_key
-                                .open(&e.owner, &e.record_id, park::SPEND, sealed)?;
-                        state
-                            .limits
-                            .entry((e.owner.clone(), e.record_id.clone()))
-                            .or_default()
-                            .record(spend, e.time_ms);
-                    }
-                    Event::Limits {
-                        issued_ms, sealed, ..
-                    } => {
-                        let rules: Vec<crate::limits::LimitRule> =
-                            node.state_key
-                                .open(&e.owner, &e.record_id, park::LIMITS, sealed)?;
-                        state
-                            .limits
-                            .entry((e.owner.clone(), e.record_id.clone()))
-                            .or_default()
-                            .set(rules, *issued_ms);
-                    }
-                    Event::Answer { .. } => {}
-                    Event::Grant {
-                        device,
-                        issued_ms,
-                        pins,
-                        stops,
-                        ..
-                    } => {
-                        state.know_device(&e.owner, *device);
-                        if let Some(sealed) = stops {
-                            let watch = node.open_watch(&e.owner, sealed)?;
-                            state.owners.entry(e.owner.clone()).or_default().watch = Some(watch);
-                        }
-                        state.issued(&e.owner, *issued_ms);
-                        for pin in pins {
-                            state.raise(&e.owner, &pin.record_id, pin.generation);
-                        }
-                    }
-                    Event::Device { device, issued_ms } => {
-                        state.know_device(&e.owner, *device);
-                        state.issued(&e.owner, *issued_ms);
-                    }
-                    Event::Retire {
-                        device,
-                        issued_ms,
-                        by,
-                        stop,
-                    } => {
-                        state.withdraw(&e.owner, device, *by);
-                        state.issued(&e.owner, *issued_ms);
-                        state.stop_seen(&e.owner, stop.unwrap_or(0));
-                    }
-                    Event::Revoke {
-                        issued_ms, stop, ..
-                    } => {
-                        state.issued(&e.owner, *issued_ms);
-                        state.stop_seen(&e.owner, stop.unwrap_or(0));
-                        delegate::bury_owner(&mut state, &e.owner, e.time_ms);
-                    }
-                    Event::Delegate {
-                        issued_ms, sealed, ..
-                    } => {
-                        state.issued(&e.owner, *issued_ms);
-                        delegate::restore(&mut state, &node.seal, &node.state_key, e, sealed)?;
-                    }
-                    Event::AccessRequest { id, opens_ms } => {
-                        // The entry under the delegate (no record) repeats the owner's.
-                        if !e.record_id.is_empty()
-                            && let Some(slot) = state.delegations.get_mut(&(e.owner.clone(), *id))
-                        {
-                            slot.opens_ms = Some(*opens_ms);
-                        }
-                    }
-                    Event::Undelegate {
-                        id,
-                        revoke,
-                        issued_ms,
-                        ..
-                    } => {
-                        if !e.record_id.is_empty() {
-                            state.issued(&e.owner, *issued_ms);
-                            let key = (e.owner.clone(), *id);
-                            if *revoke {
-                                delegate::bury(&mut state, key, e.time_ms);
-                            } else if let Some(slot) = state.delegations.get_mut(&key) {
-                                slot.opens_ms = None;
-                            }
-                        }
-                    }
-                    Event::Delegated { .. } | Event::Vend { .. } => {}
-                    Event::HandOver { .. } => {
-                        // The chain of this node ended there: it stays stopped.
-                        state.handed_over = Some(handover::Done::restored(signed.hash()?));
-                        node.handed_over.store(true, Ordering::Release);
-                    }
-                    Event::Continue { .. } => {}
-                    Event::Carry(carried) => {
-                        handover::restore_carry(
-                            &mut state,
-                            &node.state_key,
-                            &e.owner,
-                            (&carried.devices, &carried.retired, carried.issued_ms),
-                            &carried.pins,
-                            &carried.limits,
-                        )?;
-                        state.repeats.take(&e.owner, &carried.calls);
-                        if let Some(sealed) = &carried.stops {
-                            let watch = node.open_watch(&e.owner, sealed)?;
-                            state.owners.entry(e.owner.clone()).or_default().watch = Some(watch);
-                        }
-                    }
-                    Event::Done { .. } | Event::Closed { .. } => {}
-                }
+                node.replay(&mut state, signed, &opened)?;
             }
         }
         Ok(node)
+    }
+
+    /// Does to the state what the entry `e` (`signed`, opened) says was done.
+    fn replay(
+        &self,
+        state: &mut State<S>,
+        signed: &SignedEntry,
+        e: &crate::log::Entry,
+    ) -> Result<()> {
+        match &e.event {
+            Event::Use {
+                generation,
+                idempotency,
+                ..
+            }
+            | Event::Stream {
+                generation,
+                idempotency,
+                ..
+            }
+            | Event::Derive {
+                generation,
+                idempotency,
+                ..
+            } => {
+                state.raise(&e.owner, &e.record_id, *generation);
+                if let Some(call) = idempotency {
+                    state.repeats.restore(&e.owner, call, e.time_ms);
+                }
+            }
+            Event::Describe { generation }
+            | Event::Update { generation, .. }
+            | Event::Approve { generation, .. }
+            | Event::Pin { generation } => {
+                state.raise(&e.owner, &e.record_id, *generation);
+            }
+            Event::Spend {
+                generation, sealed, ..
+            } => {
+                state.raise(&e.owner, &e.record_id, *generation);
+                let spend: crate::limits::Spend =
+                    self.state_key
+                        .open(&e.owner, &e.record_id, park::SPEND, sealed)?;
+                state
+                    .limits
+                    .entry((e.owner.clone(), e.record_id.clone()))
+                    .or_default()
+                    .record(spend, e.time_ms);
+            }
+            Event::Limits {
+                issued_ms, sealed, ..
+            } => {
+                let rules: Vec<crate::limits::LimitRule> =
+                    self.state_key
+                        .open(&e.owner, &e.record_id, park::LIMITS, sealed)?;
+                state
+                    .limits
+                    .entry((e.owner.clone(), e.record_id.clone()))
+                    .or_default()
+                    .set(rules, *issued_ms);
+            }
+            Event::Answer { .. } => {}
+            Event::Grant {
+                device,
+                issued_ms,
+                pins,
+                stops,
+                ..
+            } => {
+                state.know_device(&e.owner, *device);
+                if let Some(sealed) = stops {
+                    let watch = self.open_watch(&e.owner, sealed)?;
+                    state.owners.entry(e.owner.clone()).or_default().watch = Some(watch);
+                }
+                state.issued(&e.owner, *issued_ms);
+                state.follow_grant(&e.owner, e.seq);
+                for pin in pins {
+                    state.raise(&e.owner, &pin.record_id, pin.generation);
+                }
+            }
+            Event::Device { device, issued_ms } => {
+                state.know_device(&e.owner, *device);
+                state.issued(&e.owner, *issued_ms);
+            }
+            Event::Retire {
+                device,
+                issued_ms,
+                by,
+                stop,
+            } => {
+                state.withdraw(&e.owner, device, *by);
+                state.issued(&e.owner, *issued_ms);
+                state.stop_seen(&e.owner, stop.unwrap_or(0));
+            }
+            Event::Revoke {
+                issued_ms, stop, ..
+            } => {
+                state.issued(&e.owner, *issued_ms);
+                state.stop_seen(&e.owner, stop.unwrap_or(0));
+                state.end_grant(&e.owner, e.time_ms);
+            }
+            Event::Delegate {
+                issued_ms, sealed, ..
+            } => {
+                state.issued(&e.owner, *issued_ms);
+                delegate::restore(state, &self.seal, &self.state_key, e, sealed)?;
+            }
+            Event::AccessRequest { id, opens_ms } => {
+                // The entry under the delegate (no record) repeats the owner's.
+                if !e.record_id.is_empty()
+                    && let Some(slot) = state.delegations.get_mut(&(e.owner.clone(), *id))
+                {
+                    slot.opens_ms = Some(*opens_ms);
+                }
+            }
+            Event::Undelegate {
+                id,
+                revoke,
+                issued_ms,
+                ..
+            } => {
+                if !e.record_id.is_empty() {
+                    state.issued(&e.owner, *issued_ms);
+                    let key = (e.owner.clone(), *id);
+                    if *revoke {
+                        delegate::bury(state, key, e.time_ms);
+                    } else if let Some(slot) = state.delegations.get_mut(&key) {
+                        slot.opens_ms = None;
+                    }
+                }
+            }
+            Event::Delegated { .. } | Event::Vend { .. } => {}
+            Event::HandOver { .. } => {
+                // The chain of this node ended there: it stays stopped.
+                state.handed_over = Some(handover::Done::restored(signed.hash()?));
+                self.handed_over.store(true, Ordering::Release);
+            }
+            Event::Continue { .. } => {}
+            Event::Carry(carried) => {
+                handover::restore_carry(
+                    state,
+                    &self.state_key,
+                    &e.owner,
+                    (&carried.devices, &carried.retired, carried.issued_ms),
+                    &carried.pins,
+                    &carried.limits,
+                )?;
+                state.repeats.take(&e.owner, &carried.calls);
+                if carried.grant_expires_ms.is_some() {
+                    state.follow_grant(&e.owner, e.seq);
+                }
+                if let Some(sealed) = &carried.stops {
+                    let watch = self.open_watch(&e.owner, sealed)?;
+                    state.owners.entry(e.owner.clone()).or_default().watch = Some(watch);
+                }
+            }
+            Event::Standby { standby } => {
+                state.standbys.admit(**standby);
+                state.log.keeps_on();
+            }
+            Event::TookPlace { standby } => state.standbys.took_place(standby),
+            Event::Done { .. } | Event::Closed { .. } => {}
+        }
+        Ok(())
     }
 
     /// [`Node::restore`], refusing `entries` that end before `anchor`, the last checkpoint
@@ -1208,6 +1233,14 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             .as_ref()
             .map(|watch| self.seal_watch(owner, watch))
             .transpose()?;
+        let grant = Grant {
+            user_key: Arc::new(user_key),
+            expires_ms,
+            allow_successor: terms.allow_successor,
+            nodes: terms.nodes,
+            seq: state.log.len(),
+        };
+        state.keep_grant(&self.state_key, owner, &grant)?;
         state.commit(
             now,
             (owner, "", ""),
@@ -1225,15 +1258,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         for pin in &terms.pins {
             state.raise(owner, &pin.record_id, pin.generation);
         }
-        state.grants.insert(
-            owner.to_string(),
-            Grant {
-                user_key: Arc::new(user_key),
-                expires_ms,
-                allow_successor: terms.allow_successor,
-                nodes: terms.nodes,
-            },
-        );
+        state.grants.insert(owner.to_string(), grant);
         Ok(())
     }
 

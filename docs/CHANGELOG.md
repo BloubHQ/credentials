@@ -25,6 +25,17 @@ before 1.0, minor versions may break formats and APIs.
 - Owners read their entries without the node: `log::OwnerCopy`, the owner's log key sealed to
   its user key (`LogSink::put_owner_copy`), and `credentials verify --user-key --owner-copy`.
 
+- A standby (`docs/operations.md`, "A standby"): an enclave of the same image on another
+  instance that takes the place of a node that died, with its keys, so owners grant nothing
+  again and callers sign as before. Limits, revocations, floors and idempotency keys go on.
+  `credentials host --standby-of HOST:PORT` (`--standby-after`, 15 s by default),
+  `credentials standby admit` and `credentials standby take-place`. Needs a log bucket: a node
+  writes an entry only where there is none, and once it has a standby it confirms nothing after
+  another node began a term (`terms/`, locked). `engine::node::{Seat, MAX_STANDBYS}`,
+  `Node::{admit_standby, take_seat, follow, take_place}`, `lockedlog::{Follower, TERM_WAIT}`,
+  `continuity::wire::{Standby, admit, take_place}`; log entries `standby` and `took_place`. The
+  role of the instance now also needs `s3:GetObjectVersion` on `nodes/*`. Not run against S3 or
+  on Nitro hardware yet.
 - One revocation for every node: nodes that share a log bucket share revocations and withdrawn
   devices (`engine::stops`, `Node::with_stops`, `lockedlog::Stops`). A node asks the bucket
   before each use of a key and before it takes the word of a device, and does neither while

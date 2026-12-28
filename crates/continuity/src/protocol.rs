@@ -34,8 +34,9 @@ use std::sync::{Mutex, PoisonError};
 
 use attest::Measurement;
 use engine::grant::NodeIdentity;
+use engine::keys::NodeKey;
 use engine::log::{Event, LogSink};
-use engine::node::{Clock, HandOver, Node, Successor, TakenOver};
+use engine::node::{Clock, HandOver, Node, Seat, Successor, TakenOver};
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -224,6 +225,19 @@ pub struct Package {
     pub hand_over: HandOver,
 }
 
+/// Message 3 when the node goes on and admits the other as its standby.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admission {
+    /// The node.
+    pub node: NodeIdentity,
+    /// Its attestation document over the offer's nonce.
+    #[serde(with = "b64")]
+    pub document: Vec<u8>,
+    /// The key of the node, sealed to the standby.
+    pub seat: Seat,
+}
+
 fn fresh_nonce() -> Result<[u8; NONCE_LEN]> {
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|_| Error::Protocol("no random source"))?;
@@ -341,6 +355,35 @@ impl Predecessor {
     }
 }
 
+impl Predecessor {
+    /// Message 3 of a node that goes on: checks that the offer comes from an enclave of its own
+    /// image, and admits it as a standby ([`Node::admit_standby`]). The challenge is spent,
+    /// also on failure.
+    pub fn admit<S: LogSink, C: Clock, A: Attester + ?Sized>(
+        &self,
+        node: &Node<S, C>,
+        attester: &A,
+        offer: &Offer,
+        now: u64,
+    ) -> Result<Admission> {
+        let issued = take(&self.issued, now)?;
+        let allowed = Allowed::by(&self.checks, None, attester)?;
+        self.checks.peer(
+            &offer.document,
+            &issued.nonce,
+            &allowed.to,
+            &offer.successor,
+        )?;
+        let seat = node.admit_standby(&offer.successor)?;
+        let document = attest_self(attester, &node.identity(), &offer.nonce)?;
+        Ok(Admission {
+            node: node.identity(),
+            document,
+            seat,
+        })
+    }
+}
+
 /// What the successor remembers between its offer and the package.
 struct Offered {
     predecessor: NodeIdentity,
@@ -404,6 +447,30 @@ impl SuccessorSide {
             document,
             nonce: nonce.to_vec(),
         })
+    }
+
+    /// Message 4 of a standby: checks that the node runs its own image, and returns the key of
+    /// the node ([`Node::take_seat`]). `lends` is the node whose identity the offer named. The
+    /// offer is spent, also on failure.
+    pub fn take_seat<S: LogSink, C: Clock>(
+        &self,
+        lends: &Node<S, C>,
+        admission: &Admission,
+        now: u64,
+    ) -> Result<NodeKey> {
+        let issued = take(&self.issued, now)?;
+        if issued.context.signed || admission.node != issued.context.predecessor {
+            return Err(Error::Protocol(
+                "the admission comes from another node than the challenge",
+            ));
+        }
+        self.checks.peer(
+            &admission.document,
+            &issued.nonce,
+            &issued.context.allowed.from,
+            &admission.node,
+        )?;
+        Ok(lends.take_seat(&admission.node, &admission.seat)?)
     }
 
     /// Message 4: checks the package and takes over. The offer is spent, also on failure.

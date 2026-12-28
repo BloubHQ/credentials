@@ -547,11 +547,11 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                     stops,
                 })),
             )?;
-            take.push((sealed, watch));
+            take.push((sealed, watch, written.seq()));
         }
         // The last entry is stored only after all before it.
         written.confirm()?;
-        for (carried, (sealed, watch)) in package.owners.iter().zip(take) {
+        for (carried, (sealed, watch, seq)) in package.owners.iter().zip(take) {
             restore_carry(
                 state,
                 &self.state_key,
@@ -571,6 +571,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                         expires_ms: grant.expires_ms,
                         allow_successor: true,
                         nodes: grant.nodes,
+                        seq,
                     },
                 );
             }

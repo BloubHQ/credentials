@@ -300,6 +300,18 @@ pub enum Event {
     /// What a successor took over for one owner from its predecessor (boxed: the largest
     /// event, and a rare one).
     Carry(Box<Carried>),
+    /// The node admitted a standby: an enclave of its own image that holds the key of the node
+    /// and may take its place ([`crate::node::Node::admit_standby`]).
+    Standby {
+        /// The keys the standby attested, not those it signs entries with.
+        standby: Box<NodeIdentity>,
+    },
+    /// A standby took the place of the node: this entry and the next ones are its, signed with
+    /// the same key.
+    TookPlace {
+        /// The standby, as its [`Event::Standby`] entry names it.
+        standby: Box<NodeIdentity>,
+    },
     /// How the act of an earlier entry ended.
     Done {
         /// The sequence number of the act.
@@ -915,37 +927,51 @@ impl LogKeys {
 
     /// Takes the key records the sink holds.
     fn load(&mut self, records: &[KeyRecord]) -> Result<()> {
-        use chacha20poly1305::aead::{Aead, Payload};
         for record in records {
-            let plain = Zeroizing::new(
-                detail_cipher(&self.wrap)?
-                    .decrypt(
-                        &Nonce::from(record.sealed.nonce),
-                        Payload {
-                            msg: &record.sealed.ct,
-                            aad: &record.kid,
-                        },
-                    )
-                    .map_err(|_| Error::KeyInvalid)?,
-            );
-            let content: KeyContent =
-                serde_json::from_slice(&plain).map_err(|_| Error::Encoding)?;
-            let key = OwnerKey::new(record.kid, Secret::new(content.key))?;
-            self.by_owner.insert(content.owner.clone(), key);
+            let (owner, key) = self.open(record)?;
+            self.by_owner.insert(owner, key);
         }
         Ok(())
     }
 
+    fn open(&self, record: &KeyRecord) -> Result<(String, OwnerKey)> {
+        use chacha20poly1305::aead::{Aead, Payload};
+        let plain = Zeroizing::new(
+            detail_cipher(&self.wrap)?
+                .decrypt(
+                    &Nonce::from(record.sealed.nonce),
+                    Payload {
+                        msg: &record.sealed.ct,
+                        aad: &record.kid,
+                    },
+                )
+                .map_err(|_| Error::KeyInvalid)?,
+        );
+        let content: KeyContent = serde_json::from_slice(&plain).map_err(|_| Error::Encoding)?;
+        let key = OwnerKey::new(record.kid, Secret::new(content.key))?;
+        Ok((content.owner.clone(), key))
+    }
+
     /// Makes a key for `owner` and has the sink store it.
-    fn create<S: LogSink>(&mut self, sink: &mut S, owner: &str) -> Result<()> {
-        use chacha20poly1305::aead::{Aead, Generate as _, Payload};
+    fn create<S: LogSink>(&mut self, sink: &mut S, owner: &str) -> Result<KeyRecord> {
+        use chacha20poly1305::aead::Generate as _;
         let kid: [u8; 12] = Nonce::generate().into();
         let mut key = Secret::new([0u8; 32]);
         UnwrapErr(SysRng).fill_bytes(key.expose_mut());
+        let key = OwnerKey::new(kid, key)?;
+        let record = self.seal(owner, &key)?;
+        sink.put_key(&record)?;
+        self.by_owner.insert(owner.to_string(), key);
+        Ok(record)
+    }
+
+    fn seal(&self, owner: &str, key: &OwnerKey) -> Result<KeyRecord> {
+        use chacha20poly1305::aead::{Aead, Generate as _, Payload};
+        let kid = key.kid;
         let plain = Zeroizing::new(
             serde_json::to_vec(&KeyContent {
                 owner: owner.to_string(),
-                key: *key.expose(),
+                key: *key.key.expose(),
             })
             .map_err(|_| Error::Encoding)?,
         );
@@ -959,13 +985,10 @@ impl LogKeys {
                 },
             )
             .map_err(|_| Error::Encoding)?;
-        let key = OwnerKey::new(kid, key)?;
-        sink.put_key(&KeyRecord {
+        Ok(KeyRecord {
             kid,
             sealed: SealedDetail { nonce, ct },
-        })?;
-        self.by_owner.insert(owner.to_string(), key);
-        Ok(())
+        })
     }
 }
 
@@ -1135,6 +1158,17 @@ pub trait LogSink {
         Ok(())
     }
 
+    /// Stores what a standby needs besides the log, before any entry written after it is
+    /// confirmed. From the first call on, the sink also makes sure that no other node of the
+    /// same key took the place of this one before it confirms an entry. The default refuses:
+    /// such a sink cannot have a standby.
+    fn keep(&mut self, kept: &Kept) -> Result<()> {
+        let _ = kept;
+        Err(Error::HandOverInvalid {
+            rule: "only a log in a bucket can have a standby",
+        })
+    }
+
     /// Takes one entry and returns the receipt of its storage, so the entries of acts that run
     /// side by side can be stored together. A sink that takes an entry must store it or fail
     /// for good: it never drops it and takes a later one. The default stores it at once
@@ -1149,7 +1183,47 @@ pub trait LogSink {
     }
 }
 
+/// What a node with a standby keeps next to its log, sealed under its own key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Kept {
+    /// The number of the next entry when it was kept: a reader of the log needs it from there
+    /// on, or from the start if it is about an earlier entry.
+    pub at: u64,
+    /// What is kept.
+    pub item: KeptItem,
+}
+
+/// See [`Kept`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum KeptItem {
+    /// The log key of an owner.
+    Key(KeyRecord),
+    /// The user key of a grant.
+    Grant {
+        /// The entry of the grant.
+        seq: u64,
+        /// The key, which only the node and its standbys open.
+        sealed: SealedDetail,
+    },
+}
+
+impl Kept {
+    /// A name of its own: letters, digits, `-` and `_`.
+    pub fn name(&self) -> String {
+        match &self.item {
+            KeptItem::Key(record) => format!("key-{}", crate::encoding::to_b64(&record.kid)),
+            KeptItem::Grant { seq, .. } => format!("grant-{seq}"),
+        }
+    }
+}
+
 impl<S: LogSink + ?Sized> LogSink for Box<S> {
+    fn keep(&mut self, kept: &Kept) -> Result<()> {
+        (**self).keep(kept)
+    }
+
     fn append(&mut self, entry: &SignedEntry) -> Result<()> {
         (**self).append(entry)
     }
@@ -1241,6 +1315,17 @@ pub struct Log {
     owner_heads: HashMap<String, [u8; 32]>,
     /// An entry the sink did not confirm, and its owner.
     pending: Option<(SignedEntry, String)>,
+    /// A standby follows: the sink keeps the log key of every new owner.
+    keeps: bool,
+    /// On a standby.
+    follow: Option<Follow>,
+}
+
+/// How a standby reads the log of its node.
+struct Follow {
+    chain: ChainVerifier,
+    /// The tag of the next entry of each owner.
+    expected: HashMap<[u8; TAG_LEN], String>,
 }
 
 impl Log {
@@ -1255,6 +1340,8 @@ impl Log {
             last_time: 0,
             owner_heads: HashMap::new(),
             pending: None,
+            keeps: false,
+            follow: None,
         }
     }
 
@@ -1402,6 +1489,101 @@ impl Log {
         self.key.public()
     }
 
+    pub(crate) fn node_key(&self) -> &NodeKey {
+        &self.key
+    }
+
+    fn create_key<S: LogSink>(&mut self, sink: &mut S, owner: &str) -> Result<()> {
+        let record = self.keys.create(sink, owner)?;
+        if self.keeps {
+            let kept = Kept {
+                at: self.next_seq,
+                item: KeptItem::Key(record),
+            };
+            if let Err(e) = sink.keep(&kept) {
+                // The next entry of the owner makes another key.
+                self.keys.by_owner.remove(owner);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Has the sink keep the log key of every owner, and of every new one from now on.
+    pub(crate) fn keep_keys<S: LogSink>(&mut self, sink: &mut S) -> Result<()> {
+        for (owner, key) in &self.keys.by_owner {
+            sink.keep(&Kept {
+                at: self.next_seq,
+                item: KeptItem::Key(self.keys.seal(owner, key)?),
+            })?;
+        }
+        self.keeps = true;
+        Ok(())
+    }
+
+    /// The node a standby became, or one that restarts, goes on keeping.
+    pub(crate) fn keeps_on(&mut self) {
+        self.keeps = true;
+    }
+
+    fn following(&mut self) -> &mut Follow {
+        let node = self.key.public();
+        self.follow.get_or_insert_with(|| Follow {
+            chain: ChainVerifier::new(node),
+            expected: HashMap::new(),
+        })
+    }
+
+    /// Takes a log key the node kept, unless it is known.
+    pub(crate) fn follow_key(&mut self, record: &KeyRecord) -> Result<()> {
+        let (owner, key) = self.keys.open(record)?;
+        if self.keys.by_owner.contains_key(&owner) {
+            return Ok(());
+        }
+        let tag = key.tag(0)?;
+        self.following().expected.insert(tag, owner.clone());
+        self.keys.by_owner.insert(owner, key);
+        Ok(())
+    }
+
+    /// Verifies the next entry of the chain, moves past it and returns it opened.
+    pub(crate) fn follow(&mut self, signed: &SignedEntry) -> Result<Entry> {
+        let seq = signed.public.seq;
+        let node = self.key.public();
+        let follow = self.following();
+        if follow.chain.is_empty() && is_continue(signed) {
+            follow.chain = ChainVerifier::continued(node, signed);
+        }
+        follow.chain.push(signed)?;
+        let (owner, content) = match signed.open_content() {
+            Some(content) => (String::new(), content.clone()),
+            None => {
+                let unreadable = Error::LogUnreadable { seq };
+                let (Ok(tag), Some(Body::Sealed(sealed))) = (
+                    <[u8; TAG_LEN]>::try_from(signed.public.tag.as_slice()),
+                    &signed.body,
+                ) else {
+                    return Err(unreadable);
+                };
+                let Some(owner) = follow.expected.remove(&tag) else {
+                    return Err(unreadable);
+                };
+                let key = self.keys.by_owner.get(&owner).ok_or(Error::KeyInvalid)?;
+                let content = open_sealed(&key.entry_key(seq)?, &signed.public, sealed)?;
+                if content.owner != owner {
+                    return Err(Error::LogMismatch);
+                }
+                let next = key.next.checked_add(1).ok_or(Error::LogMismatch)?;
+                let tag = key.tag(next)?;
+                self.following().expected.insert(tag, owner.clone());
+                (owner, content)
+            }
+        };
+        self.next_seq = seq;
+        self.advance(signed, &owner)?;
+        Ok(entry_of(&signed.public, content))
+    }
+
     /// True after an unconfirmed entry, until [`Log::reconcile`].
     pub fn is_halted(&self) -> bool {
         self.pending.is_some()
@@ -1466,7 +1648,7 @@ impl Log {
             return Err(Error::LogHalted);
         }
         if !self.keys.by_owner.contains_key(owner) {
-            self.keys.create(sink, owner)?;
+            self.create_key(sink, owner)?;
         }
         let node = self.key.public();
         let name = OwnerCopy::name_for(user_key, &node)?;
@@ -1509,7 +1691,7 @@ impl Log {
         let (owner, record_id, caller) = who;
         if !owner.is_empty() && !self.keys.by_owner.contains_key(owner) {
             // Nothing was written: the log does not halt.
-            self.keys.create(sink, owner)?;
+            self.create_key(sink, owner)?;
         }
         let content = Content {
             owner_prev: self.owner_heads.get(owner).copied().unwrap_or([0; 32]),
@@ -1541,9 +1723,16 @@ impl Log {
             signature,
             body: Some(body),
         };
-        let Ok(receipt) = sink.write(&signed) else {
-            self.pending = Some((signed, owner.to_string()));
-            return Err(Error::LogUnconfirmed);
+        let receipt = match sink.write(&signed) {
+            Ok(receipt) => receipt,
+            Err(e) => {
+                self.pending = Some((signed, owner.to_string()));
+                // Another node of the same key goes on with the chain: this one never does.
+                return Err(match e {
+                    Error::HandedOver => e,
+                    _ => Error::LogUnconfirmed,
+                });
+            }
         };
         self.advance(&signed, owner)?;
         Ok((signed, Written { seq, receipt }))

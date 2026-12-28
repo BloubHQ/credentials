@@ -902,6 +902,21 @@ As built (part 10):
 - **Crash path**: `client::verify_successor` checks a newer node against the statement of the
   release the owner granted to, then `client::regrant` grants under the owner's
   `SuccessorPolicy` (`Automatic`, `AskOwner`, `Never`).
+- **Standby** (a node that dies without a hand-over): the node admits an enclave of its own
+  image beforehand. Messages 1 to 4 are those of a same-image hand-over, but message 3 carries
+  the node key sealed to the standby (`Seat`, HPKE, both identities as additional data) and the
+  node goes on. It writes a `Standby` entry, and keeps from then on under `nodes/<key>/kept/`
+  what a reader of the log alone lacks: the owners' log keys and the user keys of its grants,
+  sealed under its state key. The standby replays entries and kept items (`Node::follow`) and
+  takes no act. Keeping the same key is the point: a signed call, a grant and a limit name the
+  node, so nothing has to be signed again.
+- **One of two with the same key**: entries are written with `If-None-Match: *`, so S3 takes one
+  object per place in the log. An operator can defeat that with a delete marker over the object.
+  So a standby first stores a locked `terms/<n>` object, whose versions are listed whatever
+  covers them, waits until every write begun before is confirmed or never will be
+  (`TERM_WAIT`, 20 s), reads the rest, and writes a `TookPlace` entry. A node with a standby
+  lists the terms beside each write and confirms nothing once there is a newer one, or while it
+  cannot know.
 - **Keys on a new phone**: `client::wrap_keys` (format `credentials-key-backup/v1`,
   XChaCha20-Poly1305 under a random backup key the app keeps in iCloud Keychain or Google
   Block Store; no passphrase mode, as a memorable passphrase is guessable offline from the

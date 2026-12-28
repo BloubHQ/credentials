@@ -10,7 +10,9 @@
 //!   workflow identity compiled into the node, and a pinned Rekor key (signed entry timestamp
 //!   and inclusion proof);
 //! - [`release`]: the order of releases, so no hand-over goes to an older one;
-//! - [`protocol`]: the four messages between the two nodes, each attesting the other.
+//! - [`protocol`]: the four messages between the two nodes, each attesting the other; the
+//!   same messages admit a standby of the same image, which takes the place of a node that
+//!   died ([`wire::Standby`]).
 //!
 //! The `client` crate uses the same checks when an owner re-grants to a successor after the
 //! old node is gone, and `credentials verify` when it checks a chain across a hand-over.
@@ -32,7 +34,9 @@ mod x509;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use protocol::{Attester, Challenge, Checks, Offer, Package, Predecessor, SuccessorSide};
+pub use protocol::{
+    Admission, Attester, Challenge, Checks, Offer, Package, Predecessor, SuccessorSide,
+};
 pub use statement::{
     SignedStatement, Statement, VerifiedStatement, verify_measurements, verify_statement,
 };

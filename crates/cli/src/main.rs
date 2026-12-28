@@ -129,6 +129,10 @@ enum Command {
     /// statement, of the same image without one. Both enclaves check each other's attestation;
     /// this program only carries the messages.
     HandOver(HandOverArgs),
+    /// A second enclave of the same image, on another instance, that follows a node and takes
+    /// its place when it dies (docs/operations.md, "A standby").
+    #[command(subcommand)]
+    Standby(StandbyCommand),
     /// Node information.
     #[command(subcommand)]
     Node(NodeCommand),
@@ -334,6 +338,31 @@ struct HandOverArgs {
     /// Its Sigstore bundle (`successor.sigstore.json`).
     #[arg(long, value_name = "FILE", requires = "statement")]
     bundle: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum StandbyCommand {
+    /// On the instance of the node: has it admit an enclave that `credentials host
+    /// --standby-of` started. Both check that the other runs their own image. The node goes on.
+    Admit {
+        /// The vsock CID of the enclave of the node.
+        #[arg(long)]
+        cid: u32,
+        /// The instance of the standby, where `credentials hand-over --listen` runs, as
+        /// host:port.
+        #[arg(long, value_name = "HOST:PORT", required_unless_present = "to_cid")]
+        to: Option<String>,
+        /// The vsock CID of a standby on this instance.
+        #[arg(long, conflicts_with = "to")]
+        to_cid: Option<u32>,
+    },
+    /// On the instance of the standby: has it take the place of its node now, without waiting
+    /// for `credentials host` to find the node gone. The node takes no act from then on.
+    TakePlace {
+        /// The vsock CID of the enclave of the standby.
+        #[arg(long)]
+        cid: u32,
+    },
 }
 
 #[derive(Args)]
@@ -641,6 +670,15 @@ struct HostArgs {
     /// balancer can reach --listen: the header is believed.
     #[arg(long)]
     proxy_protocol: bool,
+    /// Start the enclave as a standby of the node behind this address (host:port of its
+    /// `credentials host`, not of a load balancer). Once the node admitted it (`credentials
+    /// standby admit`) it follows its log, and takes its place when the node is silent.
+    #[arg(long, value_name = "HOST:PORT", requires = "log_bucket")]
+    standby_of: Option<String>,
+    /// How long the node must be silent.
+    #[arg(long, value_name = "SECONDS", default_value_t = 15, requires = "standby_of",
+          value_parser = clap::value_parser!(u64).range(5..=3600))]
+    standby_after: u64,
     /// On SIGTERM or SIGINT the host takes no new connection, waits for those the node still
     /// serves and exits; it cuts what is still open after this many seconds.
     #[arg(long, value_name = "SECONDS", default_value_t = serve::DEFAULT_DRAIN_SECS)]
@@ -1124,6 +1162,36 @@ fn hand_over(args: &HandOverArgs) -> Res<()> {
     }
 }
 
+fn standby(command: &StandbyCommand) -> Res<()> {
+    let (result, done) = match command {
+        StandbyCommand::Admit { cid, to, to_cid } => {
+            let to = match (to, to_cid) {
+                (Some(address), _) => host::To::Address(address.clone()),
+                (None, Some(cid)) => host::To::Cid(*cid),
+                (None, None) => return Err(Failure::usage("give --to or --to-cid")),
+            };
+            (
+                host::admit_standby(*cid, &to),
+                "admitted: the standby reads the log of the node now",
+            )
+        }
+        StandbyCommand::TakePlace { cid } => (
+            host::take_place(*cid),
+            "the standby takes the place of its node: it answers in about 20 seconds",
+        ),
+    };
+    match result {
+        Ok(()) => {
+            eprintln!("{done}");
+            Ok(())
+        }
+        Err(host::HandOverError::Host(e @ host::Error::Unsupported)) => {
+            Err(Failure::usage(e.to_string()))
+        }
+        Err(e) => Err(Failure::new(1, e.to_string())),
+    }
+}
+
 fn revoke(args: &RevokeArgs) -> Res<()> {
     let device = device_key(&args.device)?;
     let node: NodeIdentity = files::read_json(&args.node)?;
@@ -1498,6 +1566,9 @@ fn run(command: Command) -> Res<()> {
                 max_connections: args.max_connections,
                 max_per_client: args.max_per_client,
                 proxy_protocol: args.proxy_protocol,
+                standby_of: args
+                    .standby_of
+                    .map(|node| (node, Duration::from_secs(args.standby_after))),
             };
             host::run(&config, move |drain| {
                 stop.drain_and_exit(limit, |limit| drain.drain(limit))
@@ -1508,6 +1579,7 @@ fn run(command: Command) -> Res<()> {
             })
         }
         Command::HandOver(args) => hand_over(&args),
+        Command::Standby(command) => standby(&command),
         Command::Node(NodeCommand::Identity { key, url, out }) => {
             node_identity(key.as_deref(), url.as_deref(), out.as_deref())
         }

@@ -674,3 +674,109 @@ fn a_node_that_did_something_refuses_before_the_old_one_stops() {
     assert!(!s.old.is_handed_over());
     grant(&s.old, "carol", true);
 }
+
+/// A log in memory that keeps what a standby needs, as a log in a bucket does.
+#[derive(Default)]
+struct Keeps(MemorySink, Vec<engine::log::Kept>);
+
+impl engine::log::LogSink for Keeps {
+    fn append(&mut self, entry: &engine::log::SignedEntry) -> engine::Result<()> {
+        self.0.append(entry)
+    }
+
+    fn put_key(&mut self, key: &engine::log::KeyRecord) -> engine::Result<()> {
+        self.0.put_key(key)
+    }
+
+    fn keep(&mut self, kept: &engine::log::Kept) -> engine::Result<()> {
+        self.1.push(kept.clone());
+        Ok(())
+    }
+}
+
+fn in_bucket(key: NodeKey) -> Node<Keeps, SystemClock> {
+    let bucket: engine::grant::LogBucket = "us-east-1/123456789012/logs".parse().unwrap();
+    Node::new(key, Keeps::default(), SystemClock).with_log_bucket(bucket.id())
+}
+
+/// Admits a standby whose enclave runs `runs` to a node of `image`, over the frames of the
+/// host, and has it called.
+fn admitted(
+    nitro: &TestNitro,
+    node: &Node<Keeps, SystemClock>,
+    image: &Measurement,
+    runs: &Measurement,
+) -> Result<Option<(NodeKey, engine::grant::NodeIdentity)>, Error> {
+    use continuity::wire::{Service, Standby, admit, take_place};
+    let sigstore = TestSigstore::new();
+    let checks = |release: &str| checks(nitro, &sigstore, release);
+    let lends = in_bucket(NodeKey::generate());
+    let standby = Standby::new(&lends, nitro.enclave(runs), checks(&runs.release));
+    let service = Service::new(node, nitro.enclave(image), checks(&image.release));
+    let listener = |name| (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), name);
+    let ((to_node, _), (to_standby, _)) = (listener("node"), listener("standby"));
+    let dial = |to: &std::net::TcpListener| {
+        std::net::TcpStream::connect(to.local_addr().unwrap()).unwrap()
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| service.serve(&mut to_node.accept().unwrap().0));
+        scope.spawn(|| {
+            for _ in 0..2 {
+                let _ = standby.serve(&mut to_standby.accept().unwrap().0);
+            }
+        });
+        // Not before it follows a node.
+        let early = take_place(&mut dial(&to_standby));
+        assert!(matches!(early, Err(Error::Refused(_))));
+        let result = admit(&mut dial(&to_node), &mut dial(&to_standby));
+        assert!(!standby.is_called());
+        result
+    })?;
+    let seat = standby.seat();
+    assert!(standby.seat().is_none(), "once");
+    std::thread::scope(|scope| {
+        scope.spawn(|| standby.serve(&mut to_standby.accept().unwrap().0));
+        take_place(&mut dial(&to_standby)).unwrap();
+    });
+    assert!(standby.is_called());
+    Ok(seat)
+}
+
+#[test]
+fn a_node_admits_a_standby_of_its_own_image_and_goes_on() {
+    let nitro = TestNitro::new();
+    let image = measurement("v1.0.0", 1);
+    let node = in_bucket(NodeKey::generate());
+    let (key, identity) = admitted(&nitro, &node, &image, &image).unwrap().unwrap();
+    assert_eq!(
+        (key.public(), identity),
+        (node.public_key(), node.identity())
+    );
+    assert!(!node.is_handed_over());
+    // The standby follows it.
+    let device = DeviceKey::generate();
+    let terms = GrantTerms::new("alice", Duration::from_secs(3600));
+    std::thread::sleep(Duration::from_millis(2));
+    let sealed = device.grant(&UserKey::generate(), &node.identity(), terms);
+    node.grant(&sealed.unwrap()).unwrap();
+    let next = in_bucket(key);
+    let (entries, kept) = node.with_sink(|s| (s.0.entries().to_vec(), s.1.clone()));
+    assert_eq!((entries.len(), kept.len()), (2, 2));
+    next.follow(&kept, &entries).unwrap();
+    assert_eq!(next.next_entry().unwrap(), 2);
+}
+
+#[test]
+fn no_other_image_gets_the_key_of_a_node() {
+    let nitro = TestNitro::new();
+    let image = measurement("v1.0.0", 1);
+    let node = in_bucket(NodeKey::generate());
+    // Another build under the same name, and a newer release.
+    for runs in [measurement("v1.0.0", 9), measurement("v1.1.0", 9)] {
+        assert!(matches!(
+            admitted(&nitro, &node, &image, &runs),
+            Err(Error::Refused(_))
+        ));
+    }
+    assert!(node.with_sink(|s| s.0.entries().is_empty() && s.1.is_empty()));
+}

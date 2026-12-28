@@ -254,6 +254,9 @@ pub enum LogReply {
         /// The bucket the node must store its log in, if the operator has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bucket: Option<LogBucket>,
+        /// The enclave starts as a standby, not as a node.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        standby: bool,
     },
     /// Credentials for the log bucket.
     Credentials(Credentials),
@@ -337,6 +340,7 @@ pub struct LogLink {
     node: NodePublicKey,
     open: Option<(Box<dyn Socket>, LineReader)>,
     bucket: Option<LogBucket>,
+    standby: bool,
 }
 
 impl LogLink {
@@ -350,6 +354,7 @@ impl LogLink {
             node,
             open: None,
             bucket: None,
+            standby: false,
         };
         let last = link.reopen()?;
         Ok((link, last))
@@ -363,8 +368,13 @@ impl LogLink {
         let mut reader = LineReader::new(MAX_LOG_LINE);
         write_json(&mut socket, &LogMessage::Hello { node: self.node })?;
         match reader.read_json(&mut socket)? {
-            Some(LogReply::Ready { last, bucket }) => {
+            Some(LogReply::Ready {
+                last,
+                bucket,
+                standby,
+            }) => {
                 self.bucket = bucket;
+                self.standby = standby;
                 self.open = Some((socket, reader));
                 Ok(last.map(|last| *last))
             }
@@ -393,6 +403,11 @@ impl LogLink {
     /// The bucket the host named when the link was opened. A node reads it once, at its start.
     pub fn bucket(&self) -> Option<&LogBucket> {
         self.bucket.as_ref()
+    }
+
+    /// Whether the host wants this enclave to start as a standby.
+    pub fn standby(&self) -> bool {
+        self.standby
     }
 
     /// Asks the host for credentials for the log bucket.
@@ -541,6 +556,11 @@ pub trait LogStore: Send + Sync {
         None
     }
 
+    /// Whether the enclave starts as a standby.
+    fn standby(&self) -> bool {
+        false
+    }
+
     /// Credentials for [`LogStore::bucket`].
     fn credentials(&self) -> Result<Credentials, String> {
         Err("this host has no log bucket".into())
@@ -562,6 +582,7 @@ pub fn serve_log<S: Read + Write, L: LogStore + ?Sized>(
                     LogReply::Ready {
                         last: last.map(Box::new),
                         bucket: store.bucket(),
+                        standby: store.standby(),
                     }
                 }
                 Err(e) => LogReply::Refused(e),
