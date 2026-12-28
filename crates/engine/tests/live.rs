@@ -79,6 +79,7 @@ fn setup(operations: Vec<Operation>) -> Setup {
             generation: 1,
         }],
         allow_successor: true,
+        nodes: 1,
     };
     let sealed = device
         .grant(

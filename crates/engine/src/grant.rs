@@ -271,6 +271,25 @@ pub struct GrantTerms {
     /// on and keep their signature.
     #[serde(default = "allow", skip_serializing_if = "is_allowed")]
     pub allow_successor: bool,
+    /// Among how many nodes the owner divides its limits: this node lets each caller make, and
+    /// each item pay in a day or 30 days without approval, one part in `nodes` of what the
+    /// policy and the spending limits say (rounded down). Nodes do not know of each other, so
+    /// an owner that grants to several says so here, and no limit is passed over all of them.
+    /// 1 to [`MAX_NODES`]; absent from the signed terms when 1, as `allow_successor` when on.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub nodes: u32,
+}
+
+/// Most nodes a grant may divide limits among.
+pub const MAX_NODES: u32 = 64;
+
+fn one() -> u32 {
+    1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde calls it with a reference
+fn is_one(nodes: &u32) -> bool {
+    *nodes == 1
 }
 
 fn allow() -> bool {
@@ -298,6 +317,7 @@ impl GrantTerms {
             issued_ms,
             pins: Vec::new(),
             allow_successor: true,
+            nodes: 1,
         }
     }
 
@@ -307,6 +327,23 @@ impl GrantTerms {
     pub fn without_successor(mut self) -> Self {
         self.allow_successor = false;
         self
+    }
+
+    /// The owner grants to `nodes` nodes, this one included: each enforces its part of the
+    /// limits ([`GrantTerms::nodes`]). When the number changes, grant to all of them again.
+    #[must_use]
+    pub fn one_of(mut self, nodes: u32) -> Self {
+        self.nodes = nodes;
+        self
+    }
+
+    /// Checks the number of nodes.
+    pub(crate) fn check_nodes(&self) -> Result<()> {
+        if (1..=MAX_NODES).contains(&self.nodes) {
+            Ok(())
+        } else {
+            Err(invalid("a grant is one of 1 to 64 nodes"))
+        }
     }
 
     /// Pins `record` at its generation: the node will refuse any older copy of it.
@@ -394,6 +431,7 @@ impl DeviceKey {
         if terms.pins.len() > MAX_PINS {
             return Err(invalid("too many pins"));
         }
+        terms.check_nodes()?;
         let device = self.public();
         let signature = self.sign(&grant_message(&terms, &node.log_key, &device, user_key)?);
         let body = serde_json::to_vec(&GrantBody {

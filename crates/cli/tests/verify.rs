@@ -71,6 +71,7 @@ fn write_log(name: &str) -> Written {
                     record_id: "rec".into(),
                     generation: 1,
                 }],
+                nodes: 1,
             },
         )
         .unwrap();

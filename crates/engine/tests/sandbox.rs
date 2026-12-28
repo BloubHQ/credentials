@@ -229,6 +229,7 @@ fn setup(clock: &TestClock, policy: Policy) -> Setup<'_> {
             record_id: "rec-1".into(),
             generation: 1,
         }],
+        nodes: 1,
     };
     let sealed = device
         .grant(

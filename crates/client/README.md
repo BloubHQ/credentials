@@ -32,11 +32,12 @@ Rust names; Swift and Kotlin use the same names in camel case (`verifyNode`), Ja
 | `verify_attestation_reply(reply_json, nonce, measurements_json)` | `VerifiedNode` | The same, on the `{identity, document}` answer of `GET /attestation` |
 | `VerifiedNode::release()`, `module_id()`, `timestamp_ms()`, `verified_ms()`, `pcr(index)`, `identity_json()`, `log_key()` | | What the verified document states |
 | `grant(device_key, user_key, node: VerifiedNode, owner, valid_for_secs, pins_json)` | sealed grant JSON | Grants the node the user key; pins each record given. The node may hand the grant over to a node of a newer release signed by the release workflow |
+| `grant_as_one_of(..., nodes)` | sealed grant JSON | The same, by an owner that grants to `nodes` nodes (1 to 64): each enforces its part of the limits, so all together stay within them |
 | `grant_without_successor(...)` (same arguments) | sealed grant JSON | The same, but the grant never moves to a successor node |
 | `verify_successor(document, nonce, statement, bundle, previous_release, identity_json, trusted_root_json?)` | `VerifiedNode` | When the node the owner granted to is gone: verifies a node of a newer release against the signed successor statement of `previous_release` (`successor.json`, `successor.sigstore.json`) |
 | `VerifiedNode::keeps_log_in(region, bucket, account)` | `Bool` | Whether the attested node stores its log in this S3 bucket under Object Lock before it acts; check it before every grant, to a successor too |
 | `VerifiedNode::successor_of()` | `String?` | The release a successor-verified node succeeds |
-| `regrant(device_key, user_key, node, owner, valid_for_secs, pins_json, policy: SuccessorPolicy, owner_approved)` | sealed grant JSON | Grants to a node from `verify_successor` if the owner's policy allows: `Automatic`, `AskOwner` (needs `owner_approved`), `Never` |
+| `regrant(device_key, user_key, node, owner, valid_for_secs, pins_json, policy: SuccessorPolicy, owner_approved, nodes)` | sealed grant JSON | Grants to a node from `verify_successor` if the owner's policy allows: `Automatic`, `AskOwner` (needs `owner_approved`), `Never`. `nodes` as in `grant_as_one_of`, 1 for one node |
 | `generate_backup_key()` | `String` | A random backup key, for the platform's end-to-end encrypted store only |
 | `wrap_keys(backup_key, owner, keys: [BackedUpKey])` | backup blob JSON | The keys encrypted under the backup key (format `credentials-key-backup/v1`) |
 | `unwrap_keys(backup_key, owner, blob)` | `[BackedUpKey]` | The keys of a blob, for its owner only |
@@ -168,7 +169,7 @@ val nonce = nonce()
 val reply = http.get("$url/attestation?nonce=${nonce.toB64()}")
 val node = verifySuccessor(document, nonce, successorJson, bundleJson, "v1.0.0", identity, null)
 val sealed = regrant(deviceKey, userKey, node, "alice", 3600uL, listOf(recordJson),
-                     SuccessorPolicy.ASK_OWNER, ownerApproved = askTheOwner(node.release()))
+                     SuccessorPolicy.ASK_OWNER, ownerApproved = askTheOwner(node.release()), nodes = 1u)
 ```
 
 `verify_successor` refuses a downgrade, a statement of another release than `previous_release`,

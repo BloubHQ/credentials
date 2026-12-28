@@ -294,6 +294,11 @@ struct GrantArgs {
     /// node of a newer release signed by the release workflow (docs/design.md, section 10).
     #[arg(long)]
     no_successor: bool,
+    /// The number of nodes the owner grants to, this one included (1 to 64). Each enforces its
+    /// part of the limits of callers and of the spending per day and 30 days, rounded down.
+    #[arg(long, value_name = "N", default_value_t = 1,
+          value_parser = clap::value_parser!(u32).range(1..=i64::from(engine::grant::MAX_NODES)))]
+    nodes: u32,
     #[command(flatten)]
     deliver: Deliver,
 }
@@ -1001,7 +1006,7 @@ fn grant(args: &GrantArgs) -> Res<()> {
     if let Some(bucket) = &args.log_bucket {
         attestation::check_log_bucket(&node, bucket)?;
     }
-    let mut terms = GrantTerms::new(&args.owner, args.valid);
+    let mut terms = GrantTerms::new(&args.owner, args.valid).one_of(args.nodes);
     if args.no_successor {
         terms = terms.without_successor();
     }

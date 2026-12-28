@@ -110,6 +110,7 @@ fn build(policy: Policy, values: Vec<(String, Vec<u8>)>) -> Setup {
             generation: 1,
         }],
         allow_successor: true,
+        nodes: 1,
     };
     let sealed = device
         .grant(

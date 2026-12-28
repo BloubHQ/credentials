@@ -198,6 +198,29 @@ pub fn grant(
     )?)
 }
 
+/// [`crate::grant_as_one_of`]: a grant by an owner that grants to `nodes` nodes, each with its
+/// part of the limits.
+#[wasm_bindgen(js_name = grantAsOneOf)]
+pub fn grant_as_one_of(
+    device_key: String,
+    user_key: String,
+    node: &JsVerifiedNode,
+    owner: String,
+    valid_for_secs: u32,
+    pins_json: Vec<String>,
+    nodes: u32,
+) -> Result<String> {
+    Ok(crate::grant_as_one_of(
+        device_key,
+        user_key,
+        Arc::clone(&node.0),
+        owner,
+        u64::from(valid_for_secs),
+        pins_json,
+        nodes,
+    )?)
+}
+
 /// [`crate::grant_without_successor`]: a grant the node never hands over to a successor.
 #[wasm_bindgen(js_name = grantWithoutSuccessor)]
 pub fn grant_without_successor(
@@ -253,6 +276,7 @@ pub fn regrant(
     pins_json: Vec<String>,
     policy: crate::SuccessorPolicy,
     owner_approved: bool,
+    nodes: u32,
 ) -> Result<String> {
     Ok(crate::regrant(
         device_key,
@@ -263,6 +287,7 @@ pub fn regrant(
         pins_json,
         policy,
         owner_approved,
+        nodes,
     )?)
 }
 

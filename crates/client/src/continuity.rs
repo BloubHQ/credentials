@@ -139,7 +139,8 @@ pub fn verify_successor(
 /// Re-grants to a successor `node` (from [`verify_successor`]) after the old node is gone,
 /// as [`crate::grant`] does, if `policy` allows: [`SuccessorPolicy::Automatic`] always,
 /// [`SuccessorPolicy::AskOwner`] only with `owner_approved`, [`SuccessorPolicy::Never`]
-/// never. The grant allows a further successor.
+/// never. The grant allows a further successor. `nodes` is the number of nodes the owner
+/// grants to (1 for one node, see [`crate::grant_as_one_of`]).
 #[cfg_attr(not(target_arch = "wasm32"), uniffi::export)]
 #[allow(clippy::too_many_arguments)]
 pub fn regrant(
@@ -151,6 +152,7 @@ pub fn regrant(
     pins_json: Vec<String>,
     policy: SuccessorPolicy,
     owner_approved: bool,
+    nodes: u32,
 ) -> Result<String> {
     let refused = if node.successor_of.is_none() {
         Some("this node was not verified as a successor (verify_successor): grant to it with grant")
@@ -180,5 +182,6 @@ pub fn regrant(
         valid_for_secs,
         pins_json,
         true,
+        nodes,
     )
 }

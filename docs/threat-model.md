@@ -376,6 +376,10 @@ These remain by design; each is listed in the README.
   `grant_without_successor`. The compiled Sigstore trust root is the public instance's (from its
   TUF repository on 2026-11-26); a change of Sigstore's roots needs a new release, and only its
   Rekor v1 log is read.
+- **Limits are counted by each node.** Nodes do not know of each other, and the operator could
+  hide one from another. An owner that grants to several signs their number into each grant
+  (`GrantTerms::nodes`) and each node enforces that part only. An owner that grants to N nodes
+  without saying so allows up to N times the limits.
 - **The operator chooses the peer of a hand-over.** Without a statement a node hands over to
   any enclave that runs its own image, also in another account: the code that holds the grants
   is the same, the operator of the host may be another. The operator could always stop the

@@ -735,6 +735,7 @@ fn node_setup(pins: &[String]) -> (Node<MemorySink, SystemClock>, Record, Caller
                     record_id: "coap".into(),
                     generation: record.generation,
                 }],
+                nodes: 1,
             },
         )
         .unwrap();

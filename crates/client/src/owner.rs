@@ -175,6 +175,7 @@ pub fn grant(
         valid_for_secs,
         pins_json,
         true,
+        1,
     )
 }
 
@@ -197,9 +198,37 @@ pub fn grant_without_successor(
         valid_for_secs,
         pins_json,
         false,
+        1,
     )
 }
 
+/// [`grant`] by an owner that grants to `nodes` nodes (1 to 64), so that one of them can
+/// stop. Nodes do not know of each other: each lets a caller make, and an item pay in a day or
+/// 30 days without approval, one part in `nodes` of its limit, rounded down, so all of them
+/// together stay within it. When the number changes, grant to each of them again.
+#[cfg_attr(not(target_arch = "wasm32"), uniffi::export)]
+pub fn grant_as_one_of(
+    device_key: String,
+    user_key: String,
+    node: Arc<VerifiedNode>,
+    owner: String,
+    valid_for_secs: u64,
+    pins_json: Vec<String>,
+    nodes: u32,
+) -> Result<String> {
+    grant_with(
+        device_key,
+        user_key,
+        &node,
+        owner,
+        valid_for_secs,
+        pins_json,
+        true,
+        nodes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn grant_with(
     device_key: String,
     user_key: String,
@@ -208,6 +237,7 @@ pub(crate) fn grant_with(
     valid_for_secs: u64,
     pins_json: Vec<String>,
     allow_successor: bool,
+    nodes: u32,
 ) -> Result<String> {
     // Both key strings are read (and erased) before either can fail.
     let device = keys::device_key(device_key);
@@ -224,6 +254,10 @@ pub(crate) fn grant_with(
         });
     }
     let mut terms = GrantTerms::at(&owner, now, Duration::from_secs(valid_for_secs));
+    if !(1..=engine::grant::MAX_NODES).contains(&nodes) {
+        return Err(ClientError::input("a grant is one of 1 to 64 nodes"));
+    }
+    terms = terms.one_of(nodes);
     if !allow_successor {
         terms = terms.without_successor();
     }

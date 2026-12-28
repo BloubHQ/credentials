@@ -25,6 +25,13 @@ before 1.0, minor versions may break formats and APIs.
 - Owners read their entries without the node: `log::OwnerCopy`, the owner's log key sealed to
   its user key (`LogSink::put_owner_copy`), and `credentials verify --user-key --owner-copy`.
 
+- Limits over several nodes (#74): `GrantTerms::one_of` (`credentials grant --nodes`,
+  `client::grant_as_one_of`, `grantAsOneOf`) says to how many nodes the owner grants, and each
+  enforces its part of the limits of callers and of the spending per day and 30 days.
+  `client::regrant` takes `nodes`. Grants to one node are signed as before.
+- An address per node (#74): the server answers under `/node/<its key>/` too, and 421
+  (`other_node`) under the key of another, so a proxy can choose the node by the path. Routing
+  and the two shapes of a deployment are in `docs/operations.md`.
 - A node hands over to a node of its own image without a successor statement, and to one on
   another instance (#71): `credentials hand-over --to HOST:PORT`, `--listen` on the other
   side; `--statement` and `--bundle` are optional. `continuity`: the statement arguments are

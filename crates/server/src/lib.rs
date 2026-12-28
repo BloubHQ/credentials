@@ -85,6 +85,39 @@ pub const fn half(threads: usize, streams: usize) -> Shares {
     }
 }
 
+/// The path under which a server answers for one node: `/node/<its key>/call` is `/call` of
+/// that node, so a proxy in front of several can choose by the path.
+pub const NODE_PATH: &str = "/node/";
+
+/// The node key and the rest of a path under [`NODE_PATH`].
+fn addressed(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix(NODE_PATH)?;
+    let at = rest.find('/')?;
+    Some(rest.split_at(at))
+}
+
+/// The request without the address of this node (`key`), if it has it.
+fn at_node(mut request: Request, key: &str) -> Request {
+    if let Some((node, rest)) = addressed(&request.path)
+        && node == key
+    {
+        request.path = rest.to_string();
+    }
+    request
+}
+
+/// Whether `path` is under the address of a node that is not this one.
+fn names_another(path: &str, key: &str) -> bool {
+    addressed(path).is_some_and(|(node, _)| node != key)
+}
+
+fn other_node() -> Value {
+    json!({
+        "error": "this address names another node; the call was not run",
+        "code": "other_node",
+    })
+}
+
 /// How often a stopping server looks whether its requests ended.
 const DRAIN_POLL: Duration = Duration::from_millis(20);
 
@@ -710,8 +743,16 @@ impl<S: Sink, T: Transport, C: Clock> Shared<S, T, C> {
 
     fn handle<N: Connection>(&self, mut stream: N) {
         let request_id = request_id();
+        let key = self.node.public_key().to_b64();
         let (status, mut body, label) =
-            match http::read_request(&mut stream, self.options.max_body, &self.bodies) {
+            match http::read_request(&mut stream, self.options.max_body, &self.bodies)
+                .map(|(request, held)| (at_node(request, &key), held))
+            {
+                Ok((request, _held)) if names_another(&request.path, &key) => (
+                    421,
+                    other_node(),
+                    format!("{} (another node)", request.method),
+                ),
                 Ok((request, held)) if request.method == "POST" && request.path == "/stream" => {
                     // The body is needed only to read the call: neither it nor its room in
                     // the budget is held while the call streams.
@@ -1274,6 +1315,53 @@ mod tests {
             .map(|_| shared.fills.try_lease().unwrap())
             .collect();
         assert_eq!(run(&call), 403);
+    }
+
+    #[test]
+    fn an_address_that_names_a_node_reaches_that_node_only() {
+        let server = server(NoHooks);
+        let key = server.node().public_key().to_b64();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = Arc::new(server);
+        {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || server.run(listener.incoming()));
+        }
+        let ask = |method: &str, path: &str| {
+            use std::io::{Read, Write};
+            let mut client = std::net::TcpStream::connect(address).unwrap();
+            write!(
+                client,
+                "{method} {path} HTTP/1.1\r\nContent-Length: 2\r\n\r\n{{}}"
+            )
+            .unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        let mine = ask("GET", &format!("/node/{key}/identity"));
+        assert!(mine.starts_with("HTTP/1.1 200"), "{mine}");
+        assert!(mine.contains(&key), "{mine}");
+        // The act is reached under the address too: its body is refused, not its path.
+        for act in ["call", "stream", "revoke"] {
+            let reply = ask("POST", &format!("/node/{key}/{act}"));
+            assert!(reply.starts_with("HTTP/1.1 400"), "{act}: {reply}");
+        }
+        let other = NodeKey::generate().public().to_b64();
+        for path in [
+            format!("/node/{other}/identity"),
+            format!("/node/{other}/stream"),
+            "/node//identity".to_string(),
+            format!("/node/{other}/node/{key}/identity"),
+        ] {
+            let reply = ask("POST", &path);
+            assert!(reply.starts_with("HTTP/1.1 421"), "{path}: {reply}");
+            assert!(reply.contains("\"other_node\""), "{path}: {reply}");
+            // It says which node answered, so a proxy that is out of date can be found.
+            assert!(reply.contains(&key), "{path}: {reply}");
+        }
+        assert!(ask("GET", &format!("/node/{key}")).starts_with("HTTP/1.1 404"));
     }
 
     #[test]

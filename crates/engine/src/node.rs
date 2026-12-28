@@ -311,6 +311,8 @@ struct Grant {
     expires_ms: u64,
     /// The owner lets a hand-over move this grant to a successor release.
     allow_successor: bool,
+    /// Among how many nodes the owner divides its limits.
+    nodes: u32,
 }
 
 /// What a node keeps about an owner after its grants end: the devices it knows and the issue
@@ -449,6 +451,11 @@ impl<S: LogSink> State<S> {
         if !o.devices.contains(&device) {
             o.devices.push(device);
         }
+    }
+
+    /// Among how many nodes `owner` divides its limits: never 0.
+    fn nodes(&self, owner: &str) -> u32 {
+        self.grants.get(owner).map_or(1, |g| g.nodes.max(1))
     }
 
     fn is_retired(&self, owner: &str, device: &DevicePublicKey) -> bool {
@@ -1141,6 +1148,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 rule: "too many pins",
             });
         }
+        terms.check_nodes()?;
         for pin in &terms.pins {
             check_name(&pin.record_id)?;
         }
@@ -1186,6 +1194,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 user_key: Arc::new(user_key),
                 expires_ms,
                 allow_successor: terms.allow_successor,
+                nodes: terms.nodes,
             },
         );
         Ok(())
@@ -1532,6 +1541,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             state.repeats.room(&record.owner)?;
         }
         if let Some(limit) = caller.limit {
+            let count = limit.count / state.nodes(&record.owner);
             let key = (record.owner.clone(), record.id.clone(), label.clone());
             let calls = state.calls.entry(key).or_default();
             while calls
@@ -1540,7 +1550,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             {
                 calls.pop_front();
             }
-            if calls.len() >= usize::try_from(limit.count).unwrap_or(usize::MAX) {
+            if calls.len() >= usize::try_from(count).unwrap_or(usize::MAX) {
                 return Err(Error::RateLimited);
             }
             calls.push_back(now);

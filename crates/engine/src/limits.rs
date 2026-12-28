@@ -322,7 +322,9 @@ impl Ledger {
             .fold(0u128, |sum, (_, s)| sum.saturating_add(s.amount()))
     }
 
-    pub fn verdict(&mut self, spend: &Spend, now: u64) -> Verdict {
+    /// What the rules say of `spend`, when the owner divides them among `nodes` nodes: each
+    /// takes its part of a day and of a month; the most of one payment is not divided.
+    pub fn verdict(&mut self, spend: &Spend, nodes: u32, now: u64) -> Verdict {
         self.expire(now);
         let amount = spend.amount();
         let applying: Vec<&LimitRule> = self.rules.iter().filter(|r| r.applies(spend)).collect();
@@ -342,6 +344,10 @@ impl Ledger {
                 "more payments this month than the node counts without approval".into(),
             ]);
         }
+        let among = match nodes {
+            0 | 1 => String::new(),
+            n => format!(" on this node (one of {n})"),
+        };
         let mut lines = Vec::new();
         for rule in applying {
             let at = rule
@@ -372,11 +378,13 @@ impl Ledger {
                 (bound(&rule.per_day), DAY_MS, "day"),
                 (bound(&rule.per_month), MONTH_MS, "30 days"),
             ] {
-                let Some(max) = max else { continue };
+                let Some(max) = max.map(|max| max / u128::from(nodes.max(1))) else {
+                    continue;
+                };
                 let spent = self.spent(rule, now.saturating_sub(window));
                 if spent.saturating_add(amount) > max {
                     lines.push(format!(
-                        "above the limit of {} {} per {what}{at}: {} spent before this one",
+                        "above the limit of {} {} per {what}{at}{among}: {} spent before this one",
                         show(max),
                         rule.currency,
                         show(spent)
@@ -596,15 +604,15 @@ mod tests {
             exponent: 2,
         };
         assert!(matches!(
-            ledger.verdict(&spend("https://shop.example", 2500), 10),
+            ledger.verdict(&spend("https://shop.example", 2500), 1, 10),
             Verdict::Within
         ));
         assert!(matches!(
-            ledger.verdict(&spend("https://shop.example", 2501), 10),
+            ledger.verdict(&spend("https://shop.example", 2501), 1, 10),
             Verdict::Above(_)
         ));
         assert!(matches!(
-            ledger.verdict(&spend("https://other.example", 1), 10),
+            ledger.verdict(&spend("https://other.example", 1), 1, 10),
             Verdict::Above(_)
         ));
         // The month forgets what is older than 30 days.
@@ -641,9 +649,45 @@ mod tests {
             let mut ledger = Ledger::default();
             ledger.set(vec![rule], 1);
             assert!(
-                matches!(ledger.verdict(&spend, 10), Verdict::Above(_)),
+                matches!(ledger.verdict(&spend, 1, 10), Verdict::Above(_)),
                 "{bound:?} let a payment through"
             );
         }
+    }
+
+    #[test]
+    fn several_nodes_divide_a_day_and_a_month_but_not_one_payment() {
+        let mut ledger = Ledger::default();
+        ledger.set(
+            vec![LimitRule {
+                currency: "EUR".into(),
+                merchant: None,
+                per_payment: Some("40.00".into()),
+                per_day: Some("100.00".into()),
+                per_month: None,
+            }],
+            1,
+        );
+        let spend = |merchant: &str, cents: u64| Spend {
+            currency: "EUR".into(),
+            merchant: Some(merchant.into()),
+            scaled: from_minor(cents, 2).unwrap().to_string(),
+            minor: cents,
+            exponent: 2,
+        };
+        let within = |ledger: &mut Ledger, minor, nodes| {
+            matches!(
+                ledger.verdict(&spend("https://shop.example", minor), nodes, 10),
+                Verdict::Within
+            )
+        };
+        // One of three nodes: 33.33... a day. A payment may still be up to 40 on its own.
+        assert!(within(&mut ledger, 3333, 3));
+        assert!(!within(&mut ledger, 3334, 3));
+        assert!(within(&mut ledger, 4000, 1));
+        assert!(!within(&mut ledger, 4001, 1));
+        ledger.record(spend("https://shop.example", 3000), 5);
+        assert!(within(&mut ledger, 333, 3));
+        assert!(!within(&mut ledger, 334, 3));
     }
 }

@@ -89,8 +89,8 @@ pub use delegation::{change_delegation, delegate, sign_delegated_call};
 pub use error::{ClientError, Result};
 pub use keys::{KeyKind, generate_key, import_key, public_key};
 pub use owner::{
-    Field, endorse_device, grant, grant_without_successor, pin_record, retire_device, revoke,
-    rewrap_record, seal_record, sign_policy, upgrade_policy,
+    Field, endorse_device, grant, grant_as_one_of, grant_without_successor, pin_record,
+    retire_device, revoke, rewrap_record, seal_record, sign_policy, upgrade_policy,
 };
 pub use review::{
     approval_hash, approval_lines, approve, item_fill, item_kinds, policy_json_schema, sign_kind,

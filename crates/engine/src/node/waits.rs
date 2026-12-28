@@ -290,11 +290,12 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         };
         if let Some(spend) = &spend {
             let mut state = self.lock()?;
+            let nodes = state.nodes(&run.record.owner);
             let verdict = state
                 .limits
                 .entry((run.record.owner.clone(), run.record.id.clone()))
                 .or_default()
-                .verdict(spend, now);
+                .verdict(spend, nodes, now);
             match verdict {
                 Verdict::Within if !approval => {
                     count(

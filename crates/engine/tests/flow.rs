@@ -91,6 +91,7 @@ fn grant_on<S: LogSink, C: Clock>(
                 generation: *generation,
             })
             .collect(),
+        nodes: 1,
     };
     let sealed = device.grant(
         &UserKey::from_bytes(&mut key.clone()),
@@ -2778,6 +2779,7 @@ fn a_grant_opens_only_on_its_node_and_only_once() {
         expires_ms: NOW + DAY,
         issued_ms: issued(),
         pins: vec![],
+        nodes: 1,
     };
 
     // Sealed to another node: this node cannot open it.
@@ -3085,6 +3087,7 @@ fn a_saved_grant_does_not_open_a_restarted_node() {
             record_id: "rec-1".into(),
             generation: 1,
         }],
+        nodes: 1,
     };
     let sealed = device.grant(&user_key(), &node.identity(), terms).unwrap();
     node.grant(&sealed).unwrap();
@@ -3450,6 +3453,7 @@ fn a_clock_stepped_back_after_a_restart_opens_nothing_old() {
             record_id: "rec-1".into(),
             generation: 1,
         }],
+        nodes: 1,
     };
     let saved = device.grant(&user_key(), &node.identity(), terms).unwrap();
     node.grant(&saved).unwrap();

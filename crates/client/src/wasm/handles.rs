@@ -86,6 +86,29 @@ impl JsDeviceKey {
         )
     }
 
+    /// See `grantAsOneOf`.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = grantAsOneOf)]
+    pub fn grant_as_one_of(
+        &self,
+        user_key: &JsUserKey,
+        node: &JsVerifiedNode,
+        owner: String,
+        valid_for_secs: u32,
+        pins_json: Vec<String>,
+        nodes: u32,
+    ) -> Result<String> {
+        super::grant_as_one_of(
+            self.text(),
+            user_key.text(),
+            node,
+            owner,
+            valid_for_secs,
+            pins_json,
+            nodes,
+        )
+    }
+
     /// See `grantWithoutSuccessor`.
     #[wasm_bindgen(js_name = grantWithoutSuccessor)]
     pub fn grant_without_successor(
@@ -117,6 +140,7 @@ impl JsDeviceKey {
         pins_json: Vec<String>,
         policy: crate::SuccessorPolicy,
         owner_approved: bool,
+        nodes: u32,
     ) -> Result<String> {
         super::regrant(
             self.text(),
@@ -127,6 +151,7 @@ impl JsDeviceKey {
             pins_json,
             policy,
             owner_approved,
+            nodes,
         )
     }
 

@@ -178,6 +178,18 @@ struct CarriedGrant {
     #[serde(with = "b64_array")]
     user_key: [u8; 32],
     expires_ms: u64,
+    /// Among how many nodes the owner divides its limits; absent when 1.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    nodes: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde calls it with a reference
+fn is_one(nodes: &u32) -> bool {
+    *nodes == 1
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,6 +236,7 @@ fn gather<S: LogSink>(state: &State<S>, now: u64) -> Result<(Vec<CarriedOwner>, 
             .map(|g| CarriedGrant {
                 user_key: *g.user_key.to_bytes(),
                 expires_ms: g.expires_ms,
+                nodes: g.nodes,
             });
         if grant.is_some() {
             grants = grants.saturating_add(1);
@@ -545,6 +558,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                         user_key: Arc::new(UserKey::from_bytes(&mut bytes)),
                         expires_ms: grant.expires_ms,
                         allow_successor: true,
+                        nodes: grant.nodes,
                     },
                 );
             }

@@ -102,10 +102,57 @@ directories: the log goes on in the new one.
 ## So that a stop needs no owner
 
 - An owner that grants to two nodes keeps working when one stops without a hand-over; the app
-  sends its calls to the node that answers. The two do not share limits: each counts its own.
+  sends its calls to the node that answers. See [several nodes](#several-nodes).
 - An app that keeps the owner's consent (`SuccessorPolicy::Automatic`) grants again to a
   verified node when it starts. To reach apps that are closed, send a silent push that wakes
   them; the push needs to say only that the node changed (`GET /identity`), never a secret.
+
+## Several nodes
+
+A signed call names one node by its key; any other refuses it. So a load balancer in front of
+several must send each request to the node it is for. Give each an address by its key:
+
+```
+https://nodes.example/node/<node log key>/call
+```
+
+A node answers under `/node/<its own key>/...` as it does without, and answers 421
+(`other_node`, not run) under the key of another. Owners' devices and callers take
+`https://nodes.example/node/<key>` as the URL of the node. With nginx, one map entry a node:
+
+```nginx
+map $uri $node {
+    default                 "";
+    "~^/node/KEY_OF_A/"     10.0.1.10:8700;
+    "~^/node/KEY_OF_B/"     10.0.2.10:8700;
+}
+server {
+    location /node/ {
+        if ($node = "") { return 404; }
+        proxy_pass http://$node;
+        proxy_buffering off;          # /stream
+        proxy_read_timeout 3600s;     # /stream
+    }
+}
+```
+
+**Two shapes**, and what each costs:
+
+- **One node per owner.** Each owner grants to one node, chosen by the service (for example by
+  a hash of the owner, kept in a table so it does not move when nodes are added). Limits are
+  exact. When the node stops without a hand-over, its owners wait until they grant again.
+- **Several nodes per owner.** The owner grants to N nodes and says so in each grant
+  (`credentials grant --nodes N`, `grant_as_one_of`). Each node lets a caller make, and an item
+  pay in a day or 30 days without approval, 1/N of the limit, rounded down: a limit of 5 calls
+  over 2 nodes is 2 on each. The most of a single payment is not divided. Send the calls of
+  one caller to one node and it has 1/N of its limit; spread them for all of it. When a node
+  is added or gone for good, grant to all again with the new number. **Without `--nodes` each
+  node allows the whole limit.**
+
+Some state is of one node whatever the shape. What waits for a code or an approval is
+continued on the node where it waits. An idempotency key is known to the node that ran the
+call: repeat a call there, not on another node, or it may run twice. An approval, a revocation
+and new spending limits are signed for one node: send one to each.
 
 ## Checking afterwards
 

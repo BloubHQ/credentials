@@ -97,6 +97,7 @@ fn a_successor_is_regranted_after_the_old_node_is_gone() {
             Vec::new(),
             policy,
             approved,
+            1,
         )
     };
     // The owner's policy decides.
@@ -126,7 +127,8 @@ fn a_successor_is_regranted_after_the_old_node_is_gone() {
             600,
             Vec::new(),
             SuccessorPolicy::Automatic,
-            true
+            true,
+            1
         ),
         Err(ClientError::Refused { .. })
     ));
@@ -434,4 +436,29 @@ fn the_code_cannot_be_guessed_offline_and_online_guesses_are_limited() {
     // A code is six digits.
     assert!(TransferReceiver::join("12345".into(), &offer, now).is_err());
     assert!(TransferReceiver::join("12345a".into(), &offer, now).is_err());
+}
+
+#[test]
+fn a_grant_to_one_of_several_nodes_says_how_many() {
+    let w = world();
+    let node = Arc::new(VerifiedNode::for_test(w.node.identity(), now_ms()));
+    let grant = |nodes| {
+        crate::owner::grant_as_one_of(
+            generate_key(KeyKind::Device),
+            generate_key(KeyKind::User),
+            Arc::clone(&node),
+            "carol".into(),
+            600,
+            Vec::new(),
+            nodes,
+        )
+    };
+    for wrong in [0, engine::grant::MAX_NODES + 1] {
+        assert!(matches!(
+            grant(wrong),
+            Err(ClientError::InvalidInput { .. })
+        ));
+    }
+    let sealed: SealedGrant = serde_json::from_str(&grant(64).unwrap()).unwrap();
+    w.node.grant(&sealed).unwrap();
 }
