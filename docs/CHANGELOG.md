@@ -25,6 +25,12 @@ before 1.0, minor versions may break formats and APIs.
 - Owners read their entries without the node: `log::OwnerCopy`, the owner's log key sealed to
   its user key (`LogSink::put_owner_copy`), and `credentials verify --user-key --owner-copy`.
 
+- A node hands over to a node of its own image without a successor statement, and to one on
+  another instance (#71): `credentials hand-over --to HOST:PORT`, `--listen` on the other
+  side; `--statement` and `--bundle` are optional. `continuity`: the statement arguments are
+  `Option`, `protocol::same_image_statement`; `host::hand_over` takes a `To`;
+  `attest::stated_measurement`; `Node::may_take_over`. A successor that is not new is refused
+  before the predecessor stops, no longer after. The log format is unchanged.
 - Stopping without cutting a call (#71): on SIGTERM or SIGINT `credentials serve` and
   `credentials host` take no new request (503, `draining`), answer those that run and exit, 0
   when nothing was cut; `--drain-timeout`, 130 s by default. `Server::drain`,

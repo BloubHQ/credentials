@@ -286,6 +286,25 @@ pub fn stated_time_ms(document: &[u8]) -> Result<u64> {
     Ok(cose::parse_payload(&sign1.payload)?.timestamp_ms)
 }
 
+/// The measurements a document states, under the name `release`. **Nothing is verified**: it
+/// is for a node that reads its own measurements from the module of its own enclave, never for
+/// a document someone sent.
+pub fn stated_measurement(document: &[u8], release: &str) -> Result<Measurement> {
+    if document.len() > MAX_DOCUMENT_LEN {
+        return Err(Error::DocumentTooLarge);
+    }
+    let sign1 = cose::parse_sign1(document)?;
+    let pcrs = cose::parse_payload(&sign1.payload)?.pcrs;
+    let pcr = |index: u8| pcrs.get(&index).copied().ok_or(Error::PcrMissing(index));
+    Ok(Measurement {
+        release: release.to_string(),
+        git_commit: None,
+        pcr0: pcr(0)?,
+        pcr1: pcr(1)?,
+        pcr2: pcr(2)?,
+    })
+}
+
 /// Checks that a verified document vouches for `identity`: its user data must be
 /// [`NodeIdentity::report_data`], so the keys the owner grants to belong to the attested
 /// enclave.

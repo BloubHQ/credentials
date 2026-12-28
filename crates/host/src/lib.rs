@@ -214,17 +214,30 @@ pub fn run(_: &Config, _: impl FnOnce(clients::Drain) + Send + 'static) -> Resul
     Err(Error::Unsupported)
 }
 
-/// Carries the hand-over protocol from the enclave `from_cid` (the running node) to the
-/// enclave `to_cid` (a node of the release `statement` names), over vsock port
-/// [`continuity::wire::HANDOVER_PORT`] of each. The enclaves check everything: the host
-/// only relays (see [`continuity::wire::drive`]).
+/// Where the successor of a hand-over runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum To {
+    /// An enclave of this parent instance, by its vsock CID.
+    Cid(u32),
+    /// Another instance, as host:port: [`receive_hand_over`] listens there.
+    Address(String),
+}
+
+/// How long a hand-over to another instance waits for an answer of it.
+#[cfg(target_os = "linux")]
+const PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Carries the hand-over protocol between two enclaves: `from_cid` on this parent instance
+/// hands its state to `to`, on vsock port [`continuity::wire::HANDOVER_PORT`] of each. With a
+/// successor `statement`, to a newer release; without one, to a node of the same image. The
+/// enclaves check everything: the host only relays (see [`continuity::wire::drive`]).
 #[cfg(target_os = "linux")]
 pub fn hand_over(
     from_cid: u32,
-    to_cid: u32,
-    statement: &continuity::SignedStatement,
+    to: &To,
+    statement: Option<&continuity::SignedStatement>,
 ) -> Result<engine::node::TakenOver, HandOverError> {
-    use continuity::wire::HANDOVER_PORT;
+    use continuity::wire::{HANDOVER_PORT, drive};
     use relay::vsock::Vsock;
     let connect = |cid: u32| {
         Vsock::connect(cid, HANDOVER_PORT).map_err(|source| Error::Io {
@@ -233,18 +246,48 @@ pub fn hand_over(
         })
     };
     let mut old = connect(from_cid)?;
-    let mut new = connect(to_cid)?;
-    Ok(continuity::wire::drive(&mut old, &mut new, statement)?)
+    Ok(match to {
+        To::Cid(cid) => drive(&mut old, &mut connect(*cid)?, statement)?,
+        To::Address(address) => {
+            let mut new = std::net::TcpStream::connect(address)
+                .and_then(|stream| {
+                    stream.set_read_timeout(Some(PEER_TIMEOUT))?;
+                    stream.set_write_timeout(Some(PEER_TIMEOUT))?;
+                    Ok(stream)
+                })
+                .map_err(|source| Error::Io {
+                    context: format!("cannot reach {address}"),
+                    source,
+                })?;
+            drive(&mut old, &mut new, statement)?
+        }
+    })
 }
 
 /// Carries the hand-over protocol: only on the Linux parent instance of the enclaves.
 #[cfg(not(target_os = "linux"))]
 pub fn hand_over(
     _: u32,
-    _: u32,
-    _: &continuity::SignedStatement,
+    _: &To,
+    _: Option<&continuity::SignedStatement>,
 ) -> Result<engine::node::TakenOver, HandOverError> {
     Err(HandOverError::Host(Error::Unsupported))
+}
+
+/// On the instance of the successor: takes one TCP connection on `listen`, from
+/// [`hand_over`] with [`To::Address`], and carries it to the enclave `to_cid`.
+///
+/// Whoever reaches `listen` first can hand the new node a state of its own, if it runs an
+/// enclave of an allowed image: let only the other instance reach it.
+#[cfg(target_os = "linux")]
+pub fn receive_hand_over(listen: &str, to_cid: u32) -> Result<(), Error> {
+    linux::receive(listen, to_cid, continuity::wire::HANDOVER_PORT)
+}
+
+/// Only on the Linux parent instance of the enclave.
+#[cfg(not(target_os = "linux"))]
+pub fn receive_hand_over(_: &str, _: u32) -> Result<(), Error> {
+    Err(Error::Unsupported)
 }
 
 /// Why a hand-over did not complete.
@@ -392,6 +435,22 @@ mod linux {
             (Ok((a, a2)), Ok((b, b2))) => splice(a, a2, b, b2),
             _ => eprintln!("error: cannot set up the forwarding of a connection"),
         }
+    }
+
+    /// Forwards the first connection on `listen` to `port` of the enclave `cid`, until it ends.
+    pub(super) fn receive(listen: &str, cid: u32, port: u32) -> Result<(), Error> {
+        let failed = |source| Error::Io {
+            context: format!("cannot listen on {listen}"),
+            source,
+        };
+        let listener = TcpListener::bind(listen).map_err(failed)?;
+        eprintln!("waiting for the hand-over on {listen}, for the enclave cid {cid}");
+        let (client, from) = listener.accept().map_err(failed)?;
+        // Nobody else gets in.
+        drop(listener);
+        eprintln!("hand-over connection from {from}");
+        forward(client, cid, port);
+        Ok(())
     }
 
     fn refuse(client: &mut TcpStream, refused: Refused) {

@@ -264,8 +264,9 @@ pub struct GrantTerms {
     pub issued_ms: u64,
     /// The lowest generation of each record of the owner the node may accept.
     pub pins: Vec<RecordPin>,
-    /// Whether the node may hand this grant over to a successor release whose successor
-    /// statement the release workflow signed (`docs/design.md`, section 10). On by default;
+    /// Whether the node may hand this grant over to a node of its own image, or of a successor
+    /// release whose successor statement the release workflow signed (`docs/design.md`, section
+    /// 10). On by default;
     /// absent from the signed terms when on, so grants made before the field existed read as
     /// on and keep their signature.
     #[serde(default = "allow", skip_serializing_if = "is_allowed")]
@@ -300,8 +301,8 @@ impl GrantTerms {
         }
     }
 
-    /// Keeps the grant on this node only: a hand-over to a successor release drops it, and
-    /// the owner grants to the successor again.
+    /// Keeps the grant on this node only: a hand-over drops it, and the owner grants to the
+    /// successor again.
     #[must_use]
     pub fn without_successor(mut self) -> Self {
         self.allow_successor = false;

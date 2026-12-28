@@ -505,6 +505,7 @@ curl -s "http://127.0.0.1:8700/attestation?nonce=$(head -c 32 /dev/urandom | bas
 再起動したエンクレーブは新しいノードですが、新しいリリースが出たからといってノードが所有者を
 失う必要はありません。ノードは状態を新しいリリースのノードへ引き継ぎます（`docs/design.md`
 10 節）。ノードの停止・交換・復旧の手順は [docs/operations.md](../operations.md)（英語）にあります。
+同じリリースのノードへは、別のインスタンスであっても statement なしで引き継げます。
 
 ```sh
 nitro-cli run-enclave --eif-path enclave-v1.1.0.eif --cpu-count 2 --memory 1024 --enclave-cid 17

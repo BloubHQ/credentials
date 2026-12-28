@@ -87,17 +87,17 @@ fn run(
         &s.new,
         &s.nitro.enclave(successor_runs),
         &challenge,
-        signed,
+        signed.into(),
         now(),
     )?;
     let package = old.hand_over(
         &s.old,
         &s.nitro.enclave(predecessor_runs),
         &offer,
-        signed,
+        signed.into(),
         now(),
     )?;
-    new.take_over(&s.new, &package, signed, now())
+    new.take_over(&s.new, &package, signed.into(), now())
 }
 
 #[test]
@@ -319,39 +319,81 @@ fn replayed_statements_and_messages_are_refused() {
     let new = SuccessorSide::new(checks(&s.nitro, &s.sigstore, "v1.1.0"));
     let challenge = old.challenge(&s.old, now()).unwrap();
     assert!(matches!(
-        new.offer(&s.new, &s.nitro.enclave(&s.v2), &challenge, &earlier, now()),
+        new.offer(
+            &s.new,
+            &s.nitro.enclave(&s.v2),
+            &challenge,
+            Some(&earlier),
+            now()
+        ),
         Err(Error::StatementNotForThisRelease)
     ));
     let signed = s.sigstore.statement(&identity(), &s.v1, &s.v2);
     let offer = new
-        .offer(&s.new, &s.nitro.enclave(&s.v2), &challenge, &signed, now())
+        .offer(
+            &s.new,
+            &s.nitro.enclave(&s.v2),
+            &challenge,
+            Some(&signed),
+            now(),
+        )
         .unwrap();
     assert!(matches!(
-        old.hand_over(&s.old, &s.nitro.enclave(&s.v1), &offer, &earlier, now()),
+        old.hand_over(
+            &s.old,
+            &s.nitro.enclave(&s.v1),
+            &offer,
+            Some(&earlier),
+            now()
+        ),
         Err(Error::StatementNotForThisRelease)
     ));
     // The challenge was spent by that attempt: the same offer again is refused.
     assert!(matches!(
-        old.hand_over(&s.old, &s.nitro.enclave(&s.v1), &offer, &signed, now()),
+        old.hand_over(
+            &s.old,
+            &s.nitro.enclave(&s.v1),
+            &offer,
+            Some(&signed),
+            now()
+        ),
         Err(Error::Protocol(_))
     ));
     // An offer whose document answers an earlier challenge.
     let first = old.challenge(&s.old, now()).unwrap();
     let stale = new
-        .offer(&s.new, &s.nitro.enclave(&s.v2), &first, &signed, now())
+        .offer(
+            &s.new,
+            &s.nitro.enclave(&s.v2),
+            &first,
+            Some(&signed),
+            now(),
+        )
         .unwrap();
     let _second = old.challenge(&s.old, now()).unwrap();
     assert!(matches!(
-        old.hand_over(&s.old, &s.nitro.enclave(&s.v1), &stale, &signed, now()),
+        old.hand_over(
+            &s.old,
+            &s.nitro.enclave(&s.v1),
+            &stale,
+            Some(&signed),
+            now()
+        ),
         Err(Error::Attestation(attest::Error::NonceMismatch))
     ));
     // A challenge answered too late.
     let late = old.challenge(&s.old, now() - 6 * 60 * 1000).unwrap();
     let offer = new
-        .offer(&s.new, &s.nitro.enclave(&s.v2), &late, &signed, now())
+        .offer(&s.new, &s.nitro.enclave(&s.v2), &late, Some(&signed), now())
         .unwrap();
     assert!(matches!(
-        old.hand_over(&s.old, &s.nitro.enclave(&s.v1), &offer, &signed, now()),
+        old.hand_over(
+            &s.old,
+            &s.nitro.enclave(&s.v1),
+            &offer,
+            Some(&signed),
+            now()
+        ),
         Err(Error::Protocol(_))
     ));
     assert!(!s.old.is_handed_over());
@@ -359,32 +401,63 @@ fn replayed_statements_and_messages_are_refused() {
     // A package delivered to a second successor, or twice: refused.
     let challenge = old.challenge(&s.old, now()).unwrap();
     let offer = new
-        .offer(&s.new, &s.nitro.enclave(&s.v2), &challenge, &signed, now())
+        .offer(
+            &s.new,
+            &s.nitro.enclave(&s.v2),
+            &challenge,
+            Some(&signed),
+            now(),
+        )
         .unwrap();
     let package = old
-        .hand_over(&s.old, &s.nitro.enclave(&s.v1), &offer, &signed, now())
+        .hand_over(
+            &s.old,
+            &s.nitro.enclave(&s.v1),
+            &offer,
+            Some(&signed),
+            now(),
+        )
         .unwrap();
-    new.take_over(&s.new, &package, &signed, now()).unwrap();
+    new.take_over(&s.new, &package, Some(&signed), now())
+        .unwrap();
     assert!(matches!(
-        new.take_over(&s.new, &package, &signed, now()),
+        new.take_over(&s.new, &package, Some(&signed), now()),
         Err(Error::Protocol(_))
     ));
     let third: TestNode = Node::new(NodeKey::generate(), MemorySink::new(), SystemClock);
     let other = SuccessorSide::new(checks(&s.nitro, &s.sigstore, "v1.1.0"));
     let _ = other
-        .offer(&third, &s.nitro.enclave(&s.v2), &challenge, &signed, now())
+        .offer(
+            &third,
+            &s.nitro.enclave(&s.v2),
+            &challenge,
+            Some(&signed),
+            now(),
+        )
         .unwrap();
     assert!(matches!(
-        other.take_over(&third, &package, &signed, now()),
+        other.take_over(&third, &package, Some(&signed), now()),
         Err(Error::Attestation(attest::Error::NonceMismatch))
     ));
     // The old node, handed over, hands over again to no other node.
     let challenge = old.challenge(&s.old, now()).unwrap();
     let offer = other
-        .offer(&third, &s.nitro.enclave(&s.v2), &challenge, &signed, now())
+        .offer(
+            &third,
+            &s.nitro.enclave(&s.v2),
+            &challenge,
+            Some(&signed),
+            now(),
+        )
         .unwrap();
     assert!(matches!(
-        old.hand_over(&s.old, &s.nitro.enclave(&s.v1), &offer, &signed, now()),
+        old.hand_over(
+            &s.old,
+            &s.nitro.enclave(&s.v1),
+            &offer,
+            Some(&signed),
+            now()
+        ),
         Err(Error::Engine(engine::Error::HandedOver))
     ));
 }
@@ -418,7 +491,7 @@ fn the_host_carries_the_messages_over_sockets_and_learns_nothing_it_can_use() {
         scope.spawn(|| new.serve(&mut new_listener.accept().unwrap().0).unwrap());
         let mut a = TcpStream::connect(old_addr).unwrap();
         let mut b = TcpStream::connect(new_addr).unwrap();
-        drive(&mut a, &mut b, &signed)
+        drive(&mut a, &mut b, Some(&signed))
     })
     .unwrap();
     assert_eq!((taken.owners, taken.grants), (1, 1));
@@ -445,7 +518,7 @@ fn the_host_carries_the_messages_over_sockets_and_learns_nothing_it_can_use() {
         old.answer(
             continuity::wire::Request::Offer {
                 challenge,
-                statement: signed
+                statement: Some(signed)
             },
             now()
         ),
@@ -467,4 +540,137 @@ fn frames_longer_than_allowed_are_refused_before_reading() {
             .unwrap()
             .is_none()
     );
+}
+
+/// Runs the four messages between two nodes of `release`, without a statement.
+fn run_same(
+    s: &Setup,
+    predecessor_runs: &Measurement,
+    successor_runs: &Measurement,
+) -> Result<engine::node::TakenOver, Error> {
+    let old = Predecessor::new(checks(&s.nitro, &s.sigstore, "v1.0.0"));
+    let new = SuccessorSide::new(checks(&s.nitro, &s.sigstore, "v1.0.0"));
+    let (old_enclave, new_enclave) = (
+        s.nitro.enclave(predecessor_runs),
+        s.nitro.enclave(successor_runs),
+    );
+    let challenge = old.challenge(&s.old, now())?;
+    let offer = new.offer(&s.new, &new_enclave, &challenge, None, now())?;
+    let package = old.hand_over(&s.old, &old_enclave, &offer, None, now())?;
+    new.take_over(&s.new, &package, None, now())
+}
+
+#[test]
+fn a_node_hands_over_to_another_node_of_its_own_image_without_a_statement() {
+    use engine::log::Event;
+    use sha2::{Digest, Sha256};
+    let s = setup();
+    grant(&s.old, "alice", true);
+    grant(&s.old, "bob", false);
+    let taken = run_same(&s, &s.v1, &s.v1).unwrap();
+    assert_eq!((taken.owners, taken.grants), (2, 1));
+    // The log names the image, computed from the published measurements alone.
+    let expected: [u8; 32] =
+        Sha256::digest(continuity::protocol::same_image_statement(&s.v1).unwrap()).into();
+    let entries = s.old.with_sink(|k| k.entries().to_vec());
+    let Some(Event::HandOver {
+        statement_sha256, ..
+    }) = entries
+        .last()
+        .and_then(|e| e.open_content())
+        .map(|c| &c.event)
+    else {
+        panic!("the last entry is not a hand-over");
+    };
+    assert_eq!(**statement_sha256, expected);
+}
+
+#[test]
+fn without_a_statement_another_image_gets_and_gives_nothing() {
+    // Another image that claims the same release: the old node hands it nothing.
+    let s = setup();
+    grant(&s.old, "alice", true);
+    let lying = measurement("v1.0.0", 77);
+    assert!(matches!(
+        run_same(&s, &s.v1, &lying),
+        Err(Error::Attestation(attest::Error::UnknownMeasurement))
+    ));
+    assert!(!s.old.is_handed_over());
+
+    // An old node of another image: the new node takes nothing from it.
+    let old = Predecessor::new(checks(&s.nitro, &s.sigstore, "v1.0.0"));
+    let new = SuccessorSide::new(checks(&s.nitro, &s.sigstore, "v1.0.0"));
+    let challenge = old.challenge(&s.old, now()).unwrap();
+    let offer = new
+        .offer(&s.new, &s.nitro.enclave(&s.v1), &challenge, None, now())
+        .unwrap();
+    // A forged predecessor skips its own checks: here it borrows the image of its peer to
+    // pass them, then attests what it really is.
+    let mut package = old
+        .hand_over(&s.old, &s.nitro.enclave(&s.v1), &offer, None, now())
+        .unwrap();
+    package.document = s
+        .nitro
+        .document(&lying, &s.old.identity().report_data(), &offer.nonce);
+    assert!(matches!(
+        new.take_over(&s.new, &package, None, now()),
+        Err(Error::Attestation(attest::Error::UnknownMeasurement))
+    ));
+}
+
+#[test]
+fn debug_enclaves_of_one_image_do_not_hand_over() {
+    let s = setup();
+    let mut debug = measurement("v1.0.0", 1);
+    (debug.pcr0, debug.pcr1, debug.pcr2) = ([0; 48], [0; 48], [0; 48]);
+    assert!(matches!(
+        run_same(&s, &debug, &debug),
+        Err(Error::Attestation(attest::Error::DebugEnclave))
+    ));
+}
+
+#[test]
+fn an_offer_with_a_statement_is_not_finished_without_one() {
+    let s = setup();
+    let signed = s.sigstore.statement(&identity(), &s.v1, &s.v2);
+    let old = Predecessor::new(checks(&s.nitro, &s.sigstore, "v1.0.0"));
+    let new = SuccessorSide::new(checks(&s.nitro, &s.sigstore, "v1.1.0"));
+    let challenge = old.challenge(&s.old, now()).unwrap();
+    // The new release does not offer to an old one without a statement.
+    assert!(matches!(
+        new.offer(&s.new, &s.nitro.enclave(&s.v2), &challenge, None, now()),
+        Err(Error::Protocol(_))
+    ));
+    let offer = new
+        .offer(
+            &s.new,
+            &s.nitro.enclave(&s.v2),
+            &challenge,
+            Some(&signed),
+            now(),
+        )
+        .unwrap();
+    let package = old
+        .hand_over(
+            &s.old,
+            &s.nitro.enclave(&s.v1),
+            &offer,
+            Some(&signed),
+            now(),
+        )
+        .unwrap();
+    assert!(matches!(
+        new.take_over(&s.new, &package, None, now()),
+        Err(Error::Protocol(_))
+    ));
+}
+
+#[test]
+fn a_node_that_did_something_refuses_before_the_old_one_stops() {
+    let s = setup();
+    grant(&s.old, "alice", true);
+    grant(&s.new, "mallory", true);
+    assert!(matches!(run_same(&s, &s.v1, &s.v1), Err(Error::Engine(_))));
+    assert!(!s.old.is_handed_over());
+    grant(&s.old, "carol", true);
 }

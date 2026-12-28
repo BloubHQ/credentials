@@ -51,6 +51,7 @@ reaches the node through it, so once it exited with 0 nothing runs in the enclav
 | Why | What to do | Owners |
 | --- | --- | --- |
 | A newer release | Start its enclave beside the old one, `credentials hand-over --from-cid A --to-cid B --statement successor.json --bundle successor.sigstore.json`, point `credentials host` at the new one, then stop the old one | nothing to do, except grants made `without_successor` |
+| The instance must go (maintenance, retirement, another size) | Start the same image on another instance and hand over to it, as below | nothing to do, except grants made `without_successor` |
 | The node crashed, or the instance is gone | Start a new node | grant again; an app that checks the successor statement can do it in the background (`regrant`) |
 
 One `credentials host` keeps the logs of every enclave on its instance and relays their egress,
@@ -70,6 +71,41 @@ but forwards clients to one (`--enclave-cid`). So the order for a newer release 
    handed over already gives the same package again, to that successor only.
 3. Restart the host with the CID of the new enclave. Until then clients get `handed_over`.
 4. Terminate the old enclave.
+
+### To another instance
+
+Without a statement a node hands over only to a node of its own image: each enclave compares
+the PCRs of the other with its own. With a statement the same commands move it to a newer
+release on another instance.
+
+On the new instance, with its enclave (CID 16) and its `credentials host` running:
+
+```sh
+credentials hand-over --to-cid 16 --listen 127.0.0.1:8702
+```
+
+On the old one, through a tunnel, so that nobody else reaches the port:
+
+```sh
+ssh -N -L 8702:127.0.0.1:8702 new-instance &
+credentials hand-over --from-cid 16 --to 127.0.0.1:8702
+```
+
+`--listen` takes one connection and ends; start it again to try again. Whoever reaches it
+first with an enclave of the same image could give the new node a state of their own: it then
+refuses yours, before the old node stops, and you start a new enclave. The tunnel sees
+attestation documents and ciphertext only.
+
+Move the clients (DNS, load balancer) once the command says `handed over`, and keep both log
+directories: the log goes on in the new one.
+
+## So that a stop needs no owner
+
+- An owner that grants to two nodes keeps working when one stops without a hand-over; the app
+  sends its calls to the node that answers. The two do not share limits: each counts its own.
+- An app that keeps the owner's consent (`SuccessorPolicy::Automatic`) grants again to a
+  verified node when it starts. To reach apps that are closed, send a silent push that wakes
+  them; the push needs to say only that the node changed (`GET /identity`), never a secret.
 
 ## Checking afterwards
 

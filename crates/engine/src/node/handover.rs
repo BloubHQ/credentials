@@ -291,10 +291,25 @@ fn check_carried(owner: &CarriedOwner) -> Result<()> {
     Ok(())
 }
 
+impl<S> super::State<S> {
+    /// Refuses unless the node has done nothing yet.
+    fn fresh(&self) -> Result<()> {
+        if !self.log.is_empty()
+            || !self.owners.is_empty()
+            || !self.grants.is_empty()
+            || self.handed_over.is_some()
+        {
+            return Err(invalid("only a node that has done nothing yet takes over"));
+        }
+        Ok(())
+    }
+}
+
 impl<S: LogSink, C: Clock> Node<S, C> {
     /// Hands everything this node holds over to `successor` and stops: see the module
     /// documentation. Call it only after the hand-over protocol checked the successor's
-    /// attestation against a signed successor statement (crate `continuity` does).
+    /// attestation against a signed successor statement or its own image (crate `continuity`
+    /// does).
     ///
     /// Grants whose owners did not allow a successor stay behind and are erased. Called again
     /// with the same successor, it hands back the same [`HandOver`] (one that did not arrive);
@@ -458,13 +473,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         let now = self.now()?;
         let mut guard = self.lock()?;
         let state = &mut *guard;
-        if !state.log.is_empty()
-            || !state.owners.is_empty()
-            || !state.grants.is_empty()
-            || state.handed_over.is_some()
-        {
-            return Err(invalid("only a node that has done nothing yet takes over"));
-        }
+        state.fresh()?;
         let heads: HashMap<String, [u8; 32]> = package
             .owners
             .iter()
@@ -544,6 +553,12 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             owners: *owners,
             grants: *grants,
         })
+    }
+
+    /// Whether this node may still take over: only one that has done nothing yet does. A
+    /// successor checks it before the predecessor stops for it, not only at the end.
+    pub fn may_take_over(&self) -> Result<()> {
+        self.lock()?.fresh()
     }
 
     /// True once this node handed over to a successor.

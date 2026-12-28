@@ -123,9 +123,10 @@ enum Command {
     Serve(ServeArgs),
     /// Runs the host side of a node in an AWS Nitro Enclave (Linux parent instance only).
     Host(HostArgs),
-    /// Hands the state of a running enclave over to an enclave of a newer release (Linux
-    /// parent instance only): both enclaves check the signed successor statement and each
-    /// other's attestation; this program only carries the messages.
+    /// Hands the state of a running enclave over to another enclave, on this instance or
+    /// another (Linux parent instance only): of a newer release with its signed successor
+    /// statement, of the same image without one. Both enclaves check each other's attestation;
+    /// this program only carries the messages.
     HandOver(HandOverArgs),
     /// Node information.
     #[command(subcommand)]
@@ -300,17 +301,26 @@ struct GrantArgs {
 #[derive(Args)]
 struct HandOverArgs {
     /// The vsock CID of the running enclave, which hands over.
-    #[arg(long)]
-    from_cid: u32,
-    /// The vsock CID of the enclave of the newer release, which takes over.
-    #[arg(long)]
-    to_cid: u32,
+    #[arg(long, required_unless_present = "listen", conflicts_with = "listen")]
+    from_cid: Option<u32>,
+    /// The vsock CID of the enclave that takes over, on this instance.
+    #[arg(long, required_unless_present = "to", conflicts_with = "to")]
+    to_cid: Option<u32>,
+    /// The other instance, where `credentials hand-over --listen` runs, as host:port.
+    #[arg(long, value_name = "HOST:PORT")]
+    to: Option<String>,
+    /// On the instance that takes over: wait on this address for the one connection of the
+    /// instance that hands over (its --to), and carry it to --to-cid. Let only that instance
+    /// reach it, for example through an SSH tunnel to 127.0.0.1.
+    #[arg(long, value_name = "HOST:PORT", requires = "to_cid", conflicts_with_all = ["statement", "to"])]
+    listen: Option<String>,
     /// The successor statement of the newer release (`successor.json` of its release).
-    #[arg(long, value_name = "FILE")]
-    statement: PathBuf,
+    /// Without it, the enclave that takes over must run the same image.
+    #[arg(long, value_name = "FILE", requires = "bundle")]
+    statement: Option<PathBuf>,
     /// Its Sigstore bundle (`successor.sigstore.json`).
-    #[arg(long, value_name = "FILE")]
-    bundle: PathBuf,
+    #[arg(long, value_name = "FILE", requires = "statement")]
+    bundle: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -1021,13 +1031,31 @@ fn grant(args: &GrantArgs) -> Res<()> {
 }
 
 fn hand_over(args: &HandOverArgs) -> Res<()> {
+    if let (Some(listen), Some(to_cid)) = (&args.listen, args.to_cid) {
+        return host::receive_hand_over(listen, to_cid).map_err(|e| match e {
+            host::Error::Unsupported => Failure::usage(e.to_string()),
+            host::Error::Io { .. } => Failure::io(e.to_string()),
+        });
+    }
+    let to = match (&args.to, args.to_cid) {
+        (Some(address), _) => host::To::Address(address.clone()),
+        (None, Some(cid)) => host::To::Cid(cid),
+        (None, None) => return Err(Failure::usage("give --to-cid or --to".to_string())),
+    };
+    let Some(from_cid) = args.from_cid else {
+        return Err(Failure::usage("give --from-cid".to_string()));
+    };
     let read = |path: &Path| {
         std::fs::read(path).map_err(|e| Failure::io(format!("{}: {e}", path.display())))
     };
-    let statement =
-        continuity::SignedStatement::from_files(&read(&args.statement)?, &read(&args.bundle)?)
-            .map_err(|e| Failure::usage(format!("{}: {e}", args.bundle.display())))?;
-    match host::hand_over(args.from_cid, args.to_cid, &statement) {
+    let statement = match (&args.statement, &args.bundle) {
+        (Some(statement), Some(bundle)) => Some(
+            continuity::SignedStatement::from_files(&read(statement)?, &read(bundle)?)
+                .map_err(|e| Failure::usage(format!("{}: {e}", bundle.display())))?,
+        ),
+        _ => None,
+    };
+    match host::hand_over(from_cid, &to, statement.as_ref()) {
         Ok(taken) => {
             eprintln!(
                 "handed over: {} owners, {} grants; the old node refuses every act from now on",

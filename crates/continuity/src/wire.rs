@@ -35,22 +35,25 @@ pub enum Request {
     Offer {
         /// The predecessor's challenge.
         challenge: Challenge,
-        /// The successor statement.
-        statement: SignedStatement,
+        /// The successor statement; none between two nodes of one image.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        statement: Option<SignedStatement>,
     },
     /// To the predecessor: message 3, handing over to the successor of `offer`.
     HandOver {
         /// The successor's offer.
         offer: Offer,
-        /// The successor statement.
-        statement: SignedStatement,
+        /// The successor statement; none between two nodes of one image.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        statement: Option<SignedStatement>,
     },
     /// To the successor: message 4.
     TakeOver {
         /// The predecessor's package.
         package: Box<Package>,
-        /// The successor statement.
-        statement: SignedStatement,
+        /// The successor statement; none between two nodes of one image.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        statement: Option<SignedStatement>,
     },
 }
 
@@ -155,15 +158,21 @@ impl<'a, S: LogSink, C: Clock, A: Attester> Service<'a, S, C, A> {
                 statement,
             } => self
                 .successor
-                .offer(self.node, &self.attester, &challenge, &statement, now)
+                .offer(
+                    self.node,
+                    &self.attester,
+                    &challenge,
+                    statement.as_ref(),
+                    now,
+                )
                 .map_or_else(refused, Response::Offer),
             Request::HandOver { offer, statement } => self
                 .predecessor
-                .hand_over(self.node, &self.attester, &offer, &statement, now)
+                .hand_over(self.node, &self.attester, &offer, statement.as_ref(), now)
                 .map_or_else(refused, |p| Response::Package(Box::new(p))),
             Request::TakeOver { package, statement } => self
                 .successor
-                .take_over(self.node, &package, &statement, now)
+                .take_over(self.node, &package, statement.as_ref(), now)
                 .map_or_else(refused, |t| Response::TakenOver {
                     owners: t.owners,
                     grants: t.grants,
@@ -190,13 +199,13 @@ fn ask<T: Read + Write>(stream: &mut T, request: &Request) -> Result<Response> {
     }
 }
 
-/// The host's side: carries the four messages between the predecessor (`old`) and the
+/// The host's side (without a statement: between two nodes of one image): carries the four messages between the predecessor (`old`) and the
 /// successor (`new`). The host learns nothing it could use: it sees the identities, the
 /// attestation documents and the sealed package.
 pub fn drive<O: Read + Write, N: Read + Write>(
     old: &mut O,
     new: &mut N,
-    statement: &SignedStatement,
+    statement: Option<&SignedStatement>,
 ) -> Result<TakenOver> {
     let unexpected = || Error::Protocol("an enclave answered out of turn");
     let Response::Challenge(challenge) = ask(old, &Request::Challenge {})? else {
@@ -206,7 +215,7 @@ pub fn drive<O: Read + Write, N: Read + Write>(
         new,
         &Request::Offer {
             challenge,
-            statement: statement.clone(),
+            statement: statement.cloned(),
         },
     )?
     else {
@@ -216,7 +225,7 @@ pub fn drive<O: Read + Write, N: Read + Write>(
         old,
         &Request::HandOver {
             offer,
-            statement: statement.clone(),
+            statement: statement.cloned(),
         },
     )?
     else {
@@ -226,7 +235,7 @@ pub fn drive<O: Read + Write, N: Read + Write>(
         new,
         &Request::TakeOver {
             package,
-            statement: statement.clone(),
+            statement: statement.cloned(),
         },
     )?
     else {

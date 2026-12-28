@@ -882,6 +882,14 @@ As built (part 10):
   not a TLS session: HPKE (X25519, HKDF-SHA256, ChaCha20-Poly1305) to the new node's seal key,
   with the hand-over header as additional data, inside a hand-over entry signed by the old
   node. The host sees ciphertext only.
+- **Same image** (without a statement, `credentials hand-over` with no `--statement`): each
+  node reads its own PCR0, PCR1 and PCR2 from its module and takes only a peer whose document
+  shows the same, so the grants stay with the code that had them. The `HandOver` entry names
+  the SHA-256 of `{"type": ".../same-image/v1", "release", "pcr0", "pcr1", "pcr2"}` in place of
+  a statement's. The log format is unchanged. A successor that already did something refuses
+  at message 2, before the old node stops.
+- **Between instances**: the four messages also go over one TCP connection between the two
+  parents (`--to`, `--listen`). Neither parent is trusted with more than on one instance.
 - **What moves**: for every owner, devices, retired devices, the issue time of the last grant,
   record floors and spending limits (the protective state, always); the user key only for
   grants with `allow_successor` that have not expired. Records stay sealed under the user key

@@ -376,6 +376,15 @@ These remain by design; each is listed in the README.
   `grant_without_successor`. The compiled Sigstore trust root is the public instance's (from its
   TUF repository on 2026-11-26); a change of Sigstore's roots needs a new release, and only its
   Rekor v1 log is read.
+- **The operator chooses the peer of a hand-over.** Without a statement a node hands over to
+  any enclave that runs its own image, also in another account: the code that holds the grants
+  is the same, the operator of the host may be another. The operator could always stop the
+  node; the log names the successor and the image. Owners who tie a grant to one node use
+  `without_successor`.
+- **The receiving port.** `credentials hand-over --listen` believes the first connection. An
+  enclave of an allowed image that gets there first can fill the new node with its own state;
+  the new node then refuses the real predecessor before that one stops. It costs a restart of
+  the new enclave, not a key.
 - **Untested on hardware.** The hand-over, the take-over and the re-grant are tested with a
   test Nitro root and a test Sigstore (roots made at run time), never with the NSM, vsock or the
   real Sigstore root.

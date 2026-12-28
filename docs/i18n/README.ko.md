@@ -497,6 +497,7 @@ curl -s "http://127.0.0.1:8700/attestation?nonce=$(head -c 32 /dev/urandom | bas
 재시작한 enclave는 새 노드이지만, 새 릴리스가 나왔다고 노드가 소유자를 잃을 필요는 없습니다.
 노드는 상태를 더 새로운 릴리스의 노드에 넘겨줍니다(`docs/design.md` 10절).
 노드를 멈추고, 바꾸고, 복구하는 순서는 [docs/operations.md](../operations.md)(영문)에 있습니다.
+같은 릴리스의 노드로는 statement 없이, 다른 인스턴스로도 넘겨줄 수 있습니다.
 
 ```sh
 nitro-cli run-enclave --eif-path enclave-v1.1.0.eif --cpu-count 2 --memory 1024 --enclave-cid 17

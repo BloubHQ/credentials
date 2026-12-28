@@ -1122,6 +1122,26 @@ fn help_lists_the_exit_codes() {
     assert_eq!(run(&["no-such-command"]).status.code(), Some(2));
 }
 
+#[test]
+fn a_hand_over_names_both_sides_or_waits_for_one() {
+    for wrong in [
+        &["--from-cid", "16"][..],
+        &["--to-cid", "17"],
+        &["--from-cid", "16", "--to-cid", "17", "--to", "a:1"],
+        &["--from-cid", "16", "--to-cid", "17", "--statement", "s"],
+        &["--from-cid", "16", "--to-cid", "17", "--listen", "a:1"],
+        &["--to", "b:1", "--listen", "a:1"],
+    ] {
+        let args = [&["hand-over"], wrong].concat();
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Usage"),
+            "{args:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_signal_stops_the_server_once_its_requests_are_answered() {
