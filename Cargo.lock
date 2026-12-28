@@ -486,6 +486,7 @@ dependencies = [
  "engine",
  "hmac",
  "host",
+ "lockedlog",
  "nix",
  "relay",
  "serde",

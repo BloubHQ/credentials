@@ -13,6 +13,9 @@
 //!   long is fixed by this code and the identity.
 //! - [`LockedSink`] is the [`Sink`](server::Sink) of the node: one writer stores the entries
 //!   that wait, together, in one object.
+//! - [`resume`] reads back what a node that starts again with the same key lacks in its
+//!   files, so an older copy of them does not bring back what was revoked. An enclave never
+//!   does this: it is a new node with a new key at every start.
 //!
 //! What is under `nodes/<log key of the node>/` in the bucket:
 //!
@@ -28,9 +31,11 @@
 //! signature code.
 
 pub mod aws;
+mod history;
 pub mod s3;
 mod sink;
 
 pub use aws::Credentials;
+pub use history::{HistoryError, ObjectHistory, Version, resume};
 pub use s3::{Bucket, Error, Lock, ObjectStore, RETENTION_DAYS};
 pub use sink::{LockedSink, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_QUEUED};

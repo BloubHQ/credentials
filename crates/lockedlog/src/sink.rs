@@ -85,6 +85,16 @@ impl<I> Shared<I> {
     }
 }
 
+fn node_prefix(node: &NodePublicKey) -> String {
+    format!("nodes/{}", node.to_b64())
+}
+
+/// What the keys of the entries of `node` start with; the sequence number of the first entry
+/// of the object follows, in 20 digits.
+pub(crate) fn entries_prefix(node: &NodePublicKey) -> String {
+    format!("{}/entries/", node_prefix(node))
+}
+
 /// The [`Sink`] of a node whose log is stored in an [`ObjectStore`] under Object Lock, with a
 /// copy in `I` (the log file of the host) for the operator's tools.
 ///
@@ -99,7 +109,18 @@ impl<I: Sink + 'static> LockedSink<I> {
     /// The sink of the new node `node`. It stores a first locked object, so a bucket without
     /// Object Lock, or one the credentials do not reach, fails here and not at the first act.
     pub fn start(store: Arc<dyn ObjectStore>, node: NodePublicKey, copy: I) -> Result<Self, Error> {
-        let prefix = format!("nodes/{}", node.to_b64());
+        Self::resume(store, node, copy, None)
+    }
+
+    /// The sink of a node that starts again: `last` is the last entry of its log, after the
+    /// entries only the bucket had were added ([`crate::resume`]).
+    pub(crate) fn resume(
+        store: Arc<dyn ObjectStore>,
+        node: NodePublicKey,
+        copy: I,
+        last: Option<SignedEntry>,
+    ) -> Result<Self, Error> {
+        let prefix = node_prefix(&node);
         let about = serde_json::json!({ "log_key": node }).to_string();
         store.put(
             &format!("{prefix}/node.json"),
@@ -107,7 +128,10 @@ impl<I: Sink + 'static> LockedSink<I> {
             Lock::Compliance,
         )?;
         let shared = Arc::new(Shared {
-            queue: Mutex::default(),
+            queue: Mutex::new(Queue {
+                last,
+                ..Queue::default()
+            }),
             changed: Condvar::new(),
             copy: Mutex::new(copy),
         });

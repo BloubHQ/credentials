@@ -534,6 +534,17 @@ struct ServeArgs {
     /// operator cannot roll it back.
     #[arg(long)]
     anchor: Option<PathBuf>,
+    /// Store the log in this Amazon S3 bucket before each act, as region/account/bucket; LOG
+    /// is a copy then. At start the node adds the entries LOG lacks, so an older copy of LOG
+    /// does not bring back what was revoked, and does not start while the bucket cannot be
+    /// read. The bucket needs versioning and Object Lock: every entry is kept for 365 days and
+    /// nobody can delete it.
+    #[arg(long, value_name = "REGION/ACCOUNT/BUCKET")]
+    log_bucket: Option<LogBucket>,
+    /// A shell command that prints the AWS credentials for --log-bucket in the form of
+    /// `credential_process`. Without it, the role of the EC2 instance is used.
+    #[arg(long, value_name = "COMMAND", requires = "log_bucket")]
+    log_credentials: Option<String>,
     /// Calls that run at once, besides browser fills and streaming calls; what owners' devices
     /// sign (grant, revoke, pin...) does not wait for them.
     #[arg(long, default_value_t = server::DEFAULT_THREADS)]
@@ -1035,6 +1046,15 @@ fn grant(args: &GrantArgs) -> Res<()> {
     deliver(&sealed, &args.deliver, "/grant")
 }
 
+fn log_bucket(
+    bucket: Option<LogBucket>,
+    command: Option<String>,
+) -> Option<(LogBucket, host::credentials::Source)> {
+    use host::credentials::Source;
+    let source = command.map_or(Source::InstanceRole, Source::Command);
+    bucket.map(|bucket| (bucket, source))
+}
+
 fn hand_over(args: &HandOverArgs) -> Res<()> {
     if let (Some(listen), Some(to_cid)) = (&args.listen, args.to_cid) {
         return host::receive_hand_over(listen, to_cid).map_err(|e| match e {
@@ -1412,6 +1432,7 @@ fn run(command: Command) -> Res<()> {
                 log: args.log,
                 listen: args.listen,
                 anchor: args.anchor,
+                log_bucket: log_bucket(args.log_bucket, args.log_credentials),
                 drain_timeout: Duration::from_secs(args.drain_timeout),
                 threads: args.threads,
                 streams: args.streams,
@@ -1437,13 +1458,7 @@ fn run(command: Command) -> Res<()> {
                 egress_port: args.egress_port,
                 log_port: args.log_port,
                 log_dir: args.log_dir,
-                log_bucket: args.log_bucket.map(|bucket| {
-                    let source = args.log_credentials.map_or(
-                        host::credentials::Source::InstanceRole,
-                        host::credentials::Source::Command,
-                    );
-                    (bucket, source)
-                }),
+                log_bucket: log_bucket(args.log_bucket, args.log_credentials),
                 allow: args.allow,
                 max_connections: args.max_connections,
                 max_per_client: args.max_per_client,

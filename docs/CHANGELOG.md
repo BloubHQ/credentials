@@ -25,6 +25,11 @@ before 1.0, minor versions may break formats and APIs.
 - Owners read their entries without the node: `log::OwnerCopy`, the owner's log key sealed to
   its user key (`LogSink::put_owner_copy`), and `credentials verify --user-key --owner-copy`.
 
+- `credentials serve --log-bucket` (with `--log-credentials`): the log goes to S3 under Object
+  Lock before each act, as for `credentials host`, and an older copy of the log file no longer
+  makes a restarted node forget revocations, floors and limits (#147): at start it adds the
+  entries only the bucket holds, and does not start when the bucket cannot be read or
+  disagrees. `lockedlog::resume`, `ObjectHistory`.
 - Limits over several nodes (#74): `GrantTerms::one_of` (`credentials grant --nodes`,
   `client::grant_as_one_of`, `grantAsOneOf`) says to how many nodes the owner grants, and each
   enforces its part of the limits of callers and of the spending per day and 30 days.

@@ -55,7 +55,7 @@ What the engine protects, against whom, under which assumptions, and what is lef
 | Operator runs an old or unknown release (a build with a known flaw, or its own build) | PCR0–2 must equal one entry of the owner's `measurements.json`; the owner drops a release from the list to refuse it | `attest` |
 | Operator reads a grant in transit | HPKE to the node's seal key; the key is bound to the attested identity | `grant` |
 | Operator replays a stored grant after a revocation | Issue time within ±5 min and newer than the owner's last grant, revocation or device change (restored from the log); after a restart, nothing issued before the node started is accepted | `node` |
-| Operator restarts the node with a cut log to forget revocations, devices and floors | Grants and calls made before the restart are refused, so stored ones cannot be replayed; `Node::restore_anchored` refuses a log shorter than the last checkpoint the platform kept out of the operator's reach | `node` |
+| Operator restarts the node with a cut log to forget revocations, devices and floors | Grants and calls made before the restart are refused, so stored ones cannot be replayed; `Node::restore_anchored` refuses a log shorter than the last checkpoint the platform kept out of the operator's reach; `credentials serve --log-bucket` adds what an older copy of the log lacks from the locked bucket (tested: a retired device stays retired) | `node`, `lockedlog` |
 | Operator replays a caller's authorization after a restart (the nonce cache is in memory) | Authorizations dated before the node started are refused | `node` |
 | Operator grants its own key under an owner's name | Once an owner has a device, a grant must come from a device the node knows for the owner; the user key alone does not make a device known | `node` |
 | Operator revokes to deny service | Revocations need a known device's signature | `grant`, `node` |
@@ -336,7 +336,24 @@ These remain by design; each is listed in the README.
 - **Trust on first use.** The first grant of an owner on a node decides its devices.
 - **Trusted clock.** Freshness of grants, revocations, endorsements and calls uses the node's clock. A clock set back behind the node's start makes the node refuse everything signed until it catches up; a clock set forward lets grants expire early. In a TEE the clock must come from a source the operator cannot set.
 - **Shared replay cache.** Each caller and owner may hold 100,000 of the 1,000,000 nonces; owners trusted on first use with many callers can still fill it at about 3,300 signed, logged calls per second, which stops calls for everyone until nonces expire (5 minutes).
-- **Rollback without an anchor.** `Node::restore` alone cannot tell a cut log from a whole one; replays stay refused, but forgotten floors and devices come back only from new grants. Keep checkpoints in sealed storage and use `Node::restore_anchored`.
+- **Rollback of a restarted node.** An enclave has nothing to roll back: each start is a new
+  node with a new key, no log and no grants, and it refuses to start on a log that has entries.
+  `credentials serve` keeps its key and resumes from files, and `Node::restore` alone cannot
+  tell a cut log from a whole one: replays stay refused, but retired devices, floors and limits
+  would be forgotten. `credentials serve --log-bucket` stores each entry in S3 under Object Lock
+  before its act and, at start, adds the entries the files lack; it does not start while the
+  bucket cannot be read, or when bucket and files disagree. There is no override: a node that
+  cannot resume is replaced by one with a new key, to which owners grant again. What remains: an
+  entry older than its retention (365 days) can be deleted, so a node that wrote nothing for a
+  year is not covered; whoever holds the key file can run other code with it. Without the
+  bucket, keep checkpoints out of the operator's reach and use `--anchor`
+  (`Node::restore_anchored`).
+- **Erasure and backups.** Deleting an owner's key record makes its entries unreadable in the
+  live store; a backup of the record is sealed under a key derived from the node key. In an
+  enclave that key ends with the enclave, so from then on no backup of the host opens anything:
+  end the enclave (after a hand-over) to complete an erasure. For `credentials serve` a backup
+  of both the node key file and the key record still opens the entries, until those backups are
+  gone (#147). The copy for the owner (`owners/`) opens only with the user key.
 - **Connection slots of `credentials serve`.** Each client has 2 seconds to send the head of a request and 10 for all of it, and the server holds at most `--max-connections` (64) at once; a client that keeps reopening slow connections can make others get 503. `credentials host --max-per-client` bounds one address; put `credentials serve` behind a proxy that does.
 - **Side channels.** Timing and size of responses are visible to the caller. The engine does
   not pad or delay.

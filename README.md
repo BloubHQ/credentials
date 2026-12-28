@@ -559,6 +559,12 @@ credentials verify log.jsonl <node-public-key> --user-key key.txt   # prints the
 credentials verify log.jsonl <node-public-key> --user-key key.txt --owner-copy <name>.json
 ```
 
+`credentials serve` takes the same `--log-bucket` and `--log-credentials`. It keeps its key
+across restarts, so it also reads the bucket at start: entries that `--log` lacks, because an
+older copy of it was put back, are added again before the node acts. Its role needs
+`s3:ListBucketVersions` on the bucket and `s3:GetObjectVersion` on `nodes/*` besides the two
+permissions above.
+
 An owner that must not depend on the operator keeping `owners/<name>.json` downloads it while
 the node runs. An entry whose act was refused because S3 did not confirm in time can still
 appear in the log later: it is an act that did not happen (an HTTP use has no `done` entry).

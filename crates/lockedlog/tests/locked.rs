@@ -23,7 +23,10 @@ use engine::log::{ChainVerifier, Event, KeyRecord, LogSink, OwnerCopy, SignedEnt
 use engine::node::{Node, Successor, SystemClock};
 use engine::policy::{Caller, Destination, FieldSpec, Input, Operation, Policy, RawInput};
 use engine::record::Record;
-use lockedlog::{Bucket, Credentials, Error, Lock, LockedSink, ObjectStore};
+use lockedlog::{
+    Bucket, Credentials, Error, HistoryError, Lock, LockedSink, MAX_BATCH_ENTRIES, ObjectHistory,
+    ObjectStore, Version, resume,
+};
 use server::Sink;
 
 /// The objects of a bucket, by key.
@@ -54,11 +57,36 @@ impl ObjectStore for Objects {
             .unwrap()
             .insert(key.into(), (body.to_vec(), lock));
         // A repeated write has the same content: a reader never sees two histories.
-        assert!(before.is_none_or(|(old, _)| old == body), "{key} changed");
+        // (An owner's copy is not locked; a node that starts again seals it anew.)
+        assert!(
+            lock == Lock::None || before.is_none_or(|(old, _)| old == body),
+            "{key} changed"
+        );
         if self.silent.load(Ordering::SeqCst) {
             return Err(down());
         }
         Ok(())
+    }
+}
+
+impl ObjectHistory for Objects {
+    fn versions(&self, prefix: &str, after: &str) -> Result<Vec<Version>, Error> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(Error::NoTime);
+        }
+        let held = self.held.lock().unwrap();
+        Ok(held
+            .keys()
+            .filter(|key| key.starts_with(prefix) && key.as_str() > after)
+            .map(|key| Version {
+                key: key.clone(),
+                id: "1".into(),
+            })
+            .collect())
+    }
+
+    fn get(&self, version: &Version) -> Result<Vec<u8>, Error> {
+        Ok(self.held.lock().unwrap()[&version.key].0.clone())
     }
 }
 
@@ -80,7 +108,11 @@ impl Objects {
 
 /// The copy on the host.
 #[derive(Clone, Default)]
-struct HostCopy(Arc<Mutex<Vec<SignedEntry>>>, Arc<AtomicBool>);
+struct HostCopy(
+    Arc<Mutex<Vec<SignedEntry>>>,
+    Arc<AtomicBool>,
+    Arc<Mutex<Vec<KeyRecord>>>,
+);
 
 impl LogSink for HostCopy {
     fn append(&mut self, entry: &SignedEntry) -> engine::Result<()> {
@@ -92,7 +124,8 @@ impl LogSink for HostCopy {
         Ok(())
     }
 
-    fn put_key(&mut self, _: &KeyRecord) -> engine::Result<()> {
+    fn put_key(&mut self, key: &KeyRecord) -> engine::Result<()> {
+        self.2.lock().unwrap().push(key.clone());
         Ok(())
     }
 }
@@ -539,4 +572,226 @@ fn a_bucket_is_named_completely() {
     assert_ne!(plain.report_data(), named.report_data());
     let elsewhere: LogBucket = "us-east-1/123456789012/credentials-log".parse().unwrap();
     assert_ne!(bucket().id(), elsewhere.id());
+}
+
+type Restored = Node<LockedSink<HostCopy>, SystemClock>;
+
+/// Starts the node of `key` again from the first `len` entries of `copy`.
+fn again(
+    objects: &Arc<Objects>,
+    key: [u8; 32],
+    copy: &HostCopy,
+    len: usize,
+) -> Result<(Restored, usize), HistoryError> {
+    let key = NodeKey::from_bytes(&mut key.clone());
+    let mut entries = copy.0.lock().unwrap()[..len].to_vec();
+    let keys = copy.2.lock().unwrap().clone();
+    let file = HostCopy::default();
+    *file.0.lock().unwrap() = entries.clone();
+    let (sink, added) = resume(
+        Arc::clone(objects),
+        key.public(),
+        file.clone(),
+        &mut entries,
+    )?;
+    assert_eq!(*file.0.lock().unwrap(), entries, "the file is whole again");
+    // Something signed before the node started is refused: the next grants come later.
+    let node = Node::restore(key, sink, SystemClock, &entries, &keys).unwrap();
+    thread::sleep(Duration::from_millis(5));
+    Ok((node, added))
+}
+
+#[test]
+fn an_older_copy_of_the_log_does_not_bring_back_a_retired_device() {
+    let objects = Arc::new(Objects::default());
+    let copy = HostCopy::default();
+    let bytes = *NodeKey::generate().to_bytes();
+    let key = NodeKey::from_bytes(&mut bytes.clone());
+    let public = key.public();
+    let sink = LockedSink::start(Arc::clone(&objects) as _, public, copy.clone()).unwrap();
+    let node = Node::new(key, sink, SystemClock);
+    let alice = owner("alice");
+    grant(&node, &alice).unwrap();
+    // The owner takes a second device, and withdraws the first, which was stolen.
+    let phone = DeviceKey::generate();
+    let pause = || thread::sleep(Duration::from_millis(2));
+    let now = engine::node::now_ms;
+    pause();
+    node.add_device(
+        &alice
+            .device
+            .endorse("alice", &public, &phone.public(), now())
+            .unwrap(),
+    )
+    .unwrap();
+    pause();
+    node.retire_device(
+        &phone
+            .retire("alice", &public, &alice.device.public(), now())
+            .unwrap(),
+    )
+    .unwrap();
+    drop(node);
+    assert_eq!(copy.0.lock().unwrap().len(), 3);
+
+    // The operator puts back the files of before: the node knows better.
+    for len in [0, 1, 2] {
+        let (node, added) = again(&objects, bytes, &copy, len).unwrap();
+        assert_eq!(added, 3 - len);
+        assert_eq!(grant(&node, &alice), Err(engine::Error::GrantDenied));
+    }
+    // Whole files: nothing to add, and the log goes on in the bucket.
+    let (node, added) = again(&objects, bytes, &copy, 3).unwrap();
+    assert_eq!(added, 0);
+    let terms = GrantTerms::new("alice", Duration::from_secs(60)).pin(&alice.record);
+    let sealed = phone.grant(&alice.user_key, &node.identity(), terms);
+    node.grant(&sealed.unwrap()).unwrap();
+    // The policy of the record is still the one the stolen device signed.
+    assert_eq!(mac(&node, &alice), Err(engine::Error::PolicySignature));
+    let head = node.checkpoint().unwrap();
+    let mut chain = ChainVerifier::new(public);
+    for entry in &objects.entries() {
+        chain.push(entry).unwrap();
+    }
+    chain.matches(&head).unwrap();
+}
+
+#[test]
+fn a_node_does_not_start_when_it_cannot_know_what_it_lacks() {
+    let objects = Arc::new(Objects::default());
+    let copy = HostCopy::default();
+    let bytes = *NodeKey::generate().to_bytes();
+    let key = NodeKey::from_bytes(&mut bytes.clone());
+    let sink = LockedSink::start(Arc::clone(&objects) as _, key.public(), copy.clone()).unwrap();
+    let node = Node::new(key, sink, SystemClock);
+    let alice = owner("alice");
+    grant(&node, &alice).unwrap();
+    mac(&node, &alice).unwrap();
+    mac(&node, &alice).unwrap();
+    drop(node);
+    let refused = |len| again(&objects, bytes, &copy, len).err().unwrap();
+
+    objects.down.store(true, Ordering::SeqCst);
+    assert!(matches!(refused(3), HistoryError::Unknown(_)));
+    objects.down.store(false, Ordering::SeqCst);
+
+    let name = |seq: u64| {
+        let node = NodeKey::from_bytes(&mut bytes.clone()).public().to_b64();
+        format!("nodes/{node}/entries/{seq:020}.jsonl")
+    };
+    // An entry in neither place.
+    let second = objects.held.lock().unwrap().remove(&name(1)).unwrap();
+    assert!(matches!(refused(1), HistoryError::Gap { seq: 1 }));
+    // Another second entry of the same key: a second node ran with it.
+    let other = Node::new(
+        NodeKey::from_bytes(&mut bytes.clone()),
+        HostCopy::default(),
+        SystemClock,
+    );
+    grant(&other, &alice).unwrap();
+    mac(&other, &alice).unwrap();
+    let forked = other.with_sink(|s| s.0.lock().unwrap()[1].clone());
+    let line = serde_json::to_vec(&forked).unwrap();
+    let mut held = objects.held.lock().unwrap();
+    held.insert(name(1), (line, Lock::Compliance));
+    drop(held);
+    assert!(matches!(refused(3), HistoryError::Fork { seq: 1 }));
+    // It does not continue the first entry of the files either.
+    assert!(matches!(refused(1), HistoryError::Chain(_)));
+    // An object that is no entries.
+    let mut held = objects.held.lock().unwrap();
+    held.insert(name(1), (b"{}\n".to_vec(), Lock::Compliance));
+    drop(held);
+    assert!(matches!(refused(3), HistoryError::Malformed { .. }));
+    let mut held = objects.held.lock().unwrap();
+    held.insert(name(1), second);
+    drop(held);
+    assert!(again(&objects, bytes, &copy, 3).is_ok());
+}
+
+#[test]
+fn the_end_of_the_largest_object_is_not_missed() {
+    // One object of the most entries it may hold, and one more after it.
+    let bytes = *NodeKey::generate().to_bytes();
+    let copy = HostCopy::default();
+    let node = Node::new(
+        NodeKey::from_bytes(&mut bytes.clone()),
+        copy.clone(),
+        SystemClock,
+    );
+    let alice = owner("alice");
+    grant(&node, &alice).unwrap();
+    for _ in 0..MAX_BATCH_ENTRIES {
+        mac(&node, &alice).unwrap();
+    }
+    let all = copy.0.lock().unwrap().clone();
+    assert_eq!(all.len(), MAX_BATCH_ENTRIES + 1);
+    let objects = Arc::new(Objects::default());
+    let public = node.public_key().to_b64();
+    for (first, part) in [
+        (0, &all[..MAX_BATCH_ENTRIES]),
+        (MAX_BATCH_ENTRIES, &all[MAX_BATCH_ENTRIES..]),
+    ] {
+        let body = part.iter().fold(Vec::new(), |mut body, entry| {
+            serde_json::to_writer(&mut body, entry).unwrap();
+            body.push(b'\n');
+            body
+        });
+        let name = format!("nodes/{public}/entries/{first:020}.jsonl");
+        objects.put(&name, &body, Lock::Compliance).unwrap();
+    }
+    for lacks in [0, 1, 2, MAX_BATCH_ENTRIES, MAX_BATCH_ENTRIES + 1] {
+        let (_, added) = again(&objects, bytes, &copy, all.len() - lacks).unwrap();
+        assert_eq!(added, lacks);
+    }
+}
+
+#[test]
+fn a_listing_is_read_to_its_last_page() {
+    const FIRST: &str = "HTTP/1.1 200 OK\r\nContent-Length: 276\r\n\r\n<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>nodes/a/entries/1.jsonl</NextKeyMarker><NextVersionIdMarker>v+1</NextVersionIdMarker><Version><Key>nodes/a/entries/1.jsonl</Key><VersionId>v+1</VersionId></Version><Prefix>nodes/a/</Prefix></ListVersionsResult>";
+    const LAST: &str = "HTTP/1.1 200 OK\r\nContent-Length: 156\r\n\r\n<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>nodes/a/entries/2.jsonl</Key><VersionId>v2</VersionId></Version></ListVersionsResult>     ";
+    const EMPTY: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    const BODY: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi";
+    let (store, wire, _) = s3(&[FIRST, LAST, BODY], None);
+    let found = store.versions("nodes/a/", "nodes/a/entries/0").unwrap();
+    let ids: Vec<_> = found.iter().map(|v| v.id.as_str()).collect();
+    assert_eq!(ids, ["v+1", "v2"]);
+    assert_eq!(store.get(&found[0]).unwrap(), b"hi");
+    let requests = wire.requests.lock().unwrap();
+    let line = |i: usize| requests[i].1.lines().next().unwrap().to_string();
+    assert_eq!(
+        line(0),
+        "GET /credentials-log?key-marker=nodes%2Fa%2Fentries%2F0&prefix=nodes%2Fa%2F&versions= HTTP/1.1"
+    );
+    assert_eq!(
+        line(1),
+        "GET /credentials-log?key-marker=nodes%2Fa%2Fentries%2F1.jsonl&prefix=nodes%2Fa%2F&version-id-marker=v%2B1&versions= HTTP/1.1"
+    );
+    assert_eq!(
+        line(2),
+        "GET /credentials-log/nodes/a/entries/1.jsonl?versionId=v%2B1 HTTP/1.1"
+    );
+    assert!(
+        requests[0]
+            .1
+            .contains("x-amz-expected-bucket-owner: 123456789012\r\n")
+    );
+
+    // An empty answer is not an empty bucket; neither is one that never ends.
+    let (store, _, _) = s3(&[EMPTY], None);
+    assert!(matches!(
+        store.versions("nodes/a/", ""),
+        Err(Error::Answer(_))
+    ));
+    let (store, _, _) = s3(&[FIRST, FIRST], None);
+    assert!(matches!(
+        store.versions("nodes/a/", ""),
+        Err(Error::Answer(_))
+    ));
+    // Keys of another node.
+    let (store, _, _) = s3(&[LAST], None);
+    assert!(matches!(
+        store.versions("nodes/b/", ""),
+        Err(Error::Answer(_))
+    ));
 }

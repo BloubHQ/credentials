@@ -11,11 +11,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use engine::Error;
+use engine::grant::LogBucket;
 use engine::keys::NodeKey;
 use engine::log::{KeyRecord, LogSink, SignedEntry, SignedHead};
-use engine::node::{Node, Shares, SystemClock};
+use engine::node::{Node, Shares, SystemClock, now_ms};
+use host::credentials::Source;
+use lockedlog::{Bucket, LockedSink};
 use server::logfile::{FileSink, HeadFile, head_path};
-use server::{Options, Server};
+use server::{Options, Server, Sink};
 use transport::TlsTransport;
 
 use crate::files::{self, Failure, Res};
@@ -45,6 +48,8 @@ pub struct Config {
     pub key: PathBuf,
     /// The JSONL log.
     pub log: PathBuf,
+    /// The bucket the log is stored in before each act, and the credentials for it.
+    pub log_bucket: Option<(LogBucket, Source)>,
     /// How long a stop waits for the requests that run.
     pub drain_timeout: Duration,
     /// Address to listen on.
@@ -85,12 +90,50 @@ fn warn_if_exposed(listen: &str) {
     }
 }
 
+/// The sink of a log that is stored in `bucket` first; `entries` are those of `file`, and get
+/// the ones only the bucket holds.
+fn in_bucket(
+    bucket: &LogBucket,
+    source: &Source,
+    key: &NodeKey,
+    file: FileSink,
+    entries: &mut Vec<SignedEntry>,
+) -> Res<LockedSink<FileSink>> {
+    let failed = |e: String| Failure::io(format!("log bucket {}: {e}", bucket.bucket));
+    let source = source.clone();
+    let store = Bucket::new(
+        bucket.clone(),
+        TlsTransport::new,
+        || Some(now_ms()),
+        move || source.fetch(),
+    )
+    .map_err(|e| failed(e.to_string()))?;
+    let (sink, added) = lockedlog::resume(Arc::new(store), key.public(), file, entries)
+        .map_err(|e| failed(e.to_string()))?;
+    if added > 0 {
+        eprintln!(
+            "warning: the log lacked {added} entries that the bucket holds, and has them again: \
+             it was an older copy, or the server ended while it wrote"
+        );
+    }
+    Ok(sink)
+}
+
 /// Runs the node server until the process ends.
 pub fn serve(config: &Config) -> Res<()> {
     let stop = Stop::hold()?;
     let key = node_key(&config.key)?;
     let (sink, stored) = FileSink::open(&config.log).map_err(|e| Failure::io(e.to_string()))?;
-    let (entries, keys) = (&stored.entries, &stored.keys);
+    let (mut entries, keys) = (stored.entries, &stored.keys);
+    let mut bucket_id = None;
+    let sink: Box<dyn Sink> = match &config.log_bucket {
+        None => Box::new(sink),
+        Some((bucket, source)) => {
+            bucket_id = Some(bucket.id());
+            Box::new(in_bucket(bucket, source, &key, sink, &mut entries)?)
+        }
+    };
+    let entries = &entries;
     let restored = match &config.anchor {
         Some(path) => {
             let anchor: SignedHead = files::read_json(path)?;
@@ -98,12 +141,15 @@ pub fn serve(config: &Config) -> Res<()> {
         }
         None => Node::restore(key, sink, SystemClock, entries, keys),
     };
-    let node = restored.map_err(|e| {
+    let mut node = restored.map_err(|e| {
         Failure::io(format!(
             "cannot restore the node from {}: {e}",
             config.log.display()
         ))
     })?;
+    if let Some(id) = bucket_id {
+        node = node.with_log_bucket(id);
+    }
     let server = Arc::new(Server::new(
         node,
         TlsTransport::new,

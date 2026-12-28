@@ -154,6 +154,21 @@ continued on the node where it waits. An idempotency key is known to the node th
 call: repeat a call there, not on another node, or it may run twice. An approval, a revocation
 and new spending limits are signed for one node: send one to each.
 
+## Restoring `credentials serve` from a backup
+
+A backup of the log is older than the node: revocations, retired devices, record floors and
+spending made since are not in it. Without `--log-bucket` or `--anchor` the node cannot tell.
+
+| At start it says | Meaning | What to do |
+| --- | --- | --- |
+| `the log lacked N entries that the bucket holds` | The older copy was completed from the bucket | nothing |
+| `the log bucket cannot be read` | It does not know whether the log is whole | restore access to the bucket and start again |
+| `the log bucket holds another entry` | The log was changed, or two servers ran with one key | a new node with a new key; find out which |
+| `cannot restore the node` after entries were added | The key records (`LOG.keys.jsonl`) are older than an owner in the log | restore the newest key records, or a new node with a new key |
+
+There is no option to start anyway. A new node with a new key is always safe: it holds nothing
+until owners grant to it.
+
 ## Checking afterwards
 
 - `credentials verify <old log> <old key> --next <new log>` checks one chain across a

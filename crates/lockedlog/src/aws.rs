@@ -160,13 +160,33 @@ fn hmac(key: &[u8], message: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
     Some(Zeroizing::new(mac.finalize().into_bytes().into()))
 }
 
-/// The value of `Authorization` for a request to S3 in `region` without a query. `path` is
-/// sent as it stands (it needs no escaping), `headers` are all signed: lowercase names, sorted.
+/// A query for S3: names and values escaped as Signature Version 4 wants them, sorted by name.
+pub fn query(parameters: &[(&str, &str)]) -> String {
+    let escape = |text: &str| {
+        text.bytes().fold(String::new(), |mut out, byte| {
+            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                out.push(char::from(byte));
+            } else {
+                let _ = write!(out, "%{byte:02X}");
+            }
+            out
+        })
+    };
+    let mut pairs: Vec<String> = parameters
+        .iter()
+        .map(|(name, value)| format!("{}={}", escape(name), escape(value)))
+        .collect();
+    pairs.sort_unstable();
+    pairs.join("&")
+}
+
+/// The value of `Authorization` for a request to S3 in `region`. `query` is from [`query`], or
+/// empty. `path` is sent as it stands (it needs no escaping), `headers` are all signed: lowercase names, sorted.
 /// `None` when they are not sorted.
 pub fn authorization(
     credentials: &Credentials,
     region: &str,
-    (method, path): (&str, &str),
+    (method, path, query): (&str, &str, &str),
     headers: &[(&str, String)],
     payload_sha256: &str,
     amz_date: &str,
@@ -180,7 +200,7 @@ pub fn authorization(
         .collect::<Vec<_>>()
         .join(";");
     let mut canonical = Sha256::new();
-    canonical.update(format!("{method}\n{path}\n\n"));
+    canonical.update(format!("{method}\n{path}\n{query}\n"));
     for (name, value) in headers {
         canonical.update(name.as_bytes());
         canonical.update(b":");
@@ -239,7 +259,7 @@ mod tests {
         let value = authorization(
             &credentials,
             "us-east-1",
-            ("PUT", "/test%24file.text"),
+            ("PUT", "/test%24file.text", ""),
             &headers,
             &payload,
             "20130524T000000Z",
@@ -257,12 +277,48 @@ mod tests {
             authorization(
                 &credentials,
                 "us-east-1",
-                ("PUT", "/a"),
+                ("PUT", "/a", ""),
                 &unsorted,
                 &payload,
                 "20130524T000000Z"
             )
             .is_none()
+        );
+    }
+
+    /// The example "GET Bucket (List Objects)" of the same documentation, with a query.
+    #[test]
+    fn signs_the_published_example_with_a_query() {
+        let credentials = Credentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: String::new(),
+            expires_ms: None,
+        };
+        let payload = hex(&Sha256::digest(b""));
+        let headers = [
+            ("host", "examplebucket.s3.amazonaws.com".to_string()),
+            ("x-amz-content-sha256", payload.clone()),
+            ("x-amz-date", "20130524T000000Z".to_string()),
+        ];
+        let value = authorization(
+            &credentials,
+            "us-east-1",
+            ("GET", "/", &query(&[("prefix", "J"), ("max-keys", "2")])),
+            &headers,
+            &payload,
+            "20130524T000000Z",
+        )
+        .unwrap();
+        assert!(
+            value.ends_with(
+                "Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+            ),
+            "{value}"
+        );
+        assert_eq!(
+            query(&[("versions", ""), ("a", "x/y z+~")]),
+            "a=x%2Fy%20z%2B~&versions="
         );
     }
 

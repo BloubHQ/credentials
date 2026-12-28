@@ -419,6 +419,10 @@ Every error reply carries, besides `error` (a message for people, which may chan
   authorized only by what it carries (a sealed grant, a device signature, a signed call). It
   binds to `127.0.0.1:8700` by default and warns when it listens on anything else. TLS
   termination and limits on who may connect are the deployer's job.
+- **A log nobody can roll back.** `--log-bucket <region>/<account>/<bucket>` stores each entry
+  in S3 under Object Lock before its act; `--log` is a copy then. At start the node adds the
+  entries the copy lacks, and does not start while the bucket cannot be read. See
+  [the log bucket](../../README.md#the-log-bucket).
 - **Stopping.** On SIGTERM or SIGINT the server answers new requests 503 (`draining`), closes
   the streaming calls, waits for the requests that run, writes a checkpoint and exits: 0 when
   nothing was cut, 5 when `--drain-timeout` (130 seconds) passed first. A second signal ends
