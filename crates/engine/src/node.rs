@@ -32,10 +32,14 @@ use crate::delegation::RecordKeys;
 use crate::egress::Stream;
 use crate::egress::{ClientIdentity, Transport, dispatch, open_stream};
 use crate::fields::Fields;
-use crate::grant::{NodeIdentity, NodeSealKey, OpenedGrant, Revocation, SealSecret, SealedGrant};
+use crate::grant::{
+    LogBucketId, NodeIdentity, NodeSealKey, OpenedGrant, Revocation, SealSecret, SealedGrant,
+};
 use crate::item::Description;
 use crate::keys::{DevicePublicKey, Endorsement, NodeKey, NodePublicKey, Retirement, UserKey};
-use crate::log::{Detail, Event, KeyRecord, Log, LogSink, SignedEntry, SignedHead};
+use crate::log::{
+    Confirmed, Detail, Event, KeyRecord, Log, LogSink, SignedEntry, SignedHead, Written,
+};
 use crate::policy::{
     Capture, Compute, Connection, Destination, Identity, Kinds, MAX_DELIMITER, MAX_DELIMITERS,
     Method, ModuleRef, Open, Operation, Policy, RunModule, Send, Step, StepRequest, Store, Test,
@@ -491,19 +495,34 @@ impl<S: LogSink> State<S> {
         *floor = (*floor).max(generation);
     }
 
+    /// Writes an entry and waits until it is stored, with the state locked: for acts that
+    /// change the state. An act that only runs an operation uses [`Node::log_act`].
     fn commit(
         &mut self,
         now: u64,
         who: (&str, &str, &str),
         event: Event,
-    ) -> Result<(u64, crate::log::Confirmed)> {
+    ) -> Result<(u64, Confirmed)> {
+        let written = self.write(now, who, event)?;
+        Ok((written.seq(), written.confirm()?))
+    }
+
+    fn write(&mut self, now: u64, who: (&str, &str, &str), event: Event) -> Result<Written> {
         // A node that handed over writes nothing more: its chain ended at the hand-over, and
         // an entry after it would fork the chain its successor continues.
         if self.handed_over.is_some() {
             return Err(Error::HandedOver);
         }
-        let (entry, confirmed) = self.log.commit(&mut self.sink, now, who, event)?;
-        Ok((entry.seq(), confirmed))
+        let (_, written) = self.log.write(&mut self.sink, now, who, event)?;
+        Ok(written)
+    }
+
+    /// Stores the owner's log key sealed to the owner, before the node uses its user key.
+    fn copy_log_key(&mut self, owner: &str, user_key: &UserKey) -> Result<()> {
+        if self.handed_over.is_some() {
+            return Err(Error::HandedOver);
+        }
+        self.log.copy_to_owner(&mut self.sink, owner, user_key)
     }
 }
 
@@ -687,6 +706,13 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         Self::with_log(Log::new(key), seal, state_key, sink, clock)
     }
 
+    /// Names, in the identity of this node, the bucket its sink stores the log in. The program
+    /// that builds the sink calls it before it shows the identity to anyone.
+    pub fn with_log_bucket(mut self, bucket: LogBucketId) -> Self {
+        self.identity.log_bucket = Some(bucket);
+        self
+    }
+
     fn with_log(
         log: Log,
         seal: (SealSecret, NodeSealKey),
@@ -703,6 +729,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             identity: NodeIdentity {
                 log_key: public,
                 seal_key: seal.1,
+                log_bucket: None,
             },
             seal: seal.0,
             state_key,
@@ -968,7 +995,13 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     /// The head of the chain now, signed.
     pub fn checkpoint(&self) -> Result<SignedHead> {
         let now = self.now()?;
-        self.lock()?.log.checkpoint(now)
+        let (head, settled) = {
+            let state = self.lock()?;
+            (state.log.checkpoint(now)?, state.sink.settled())
+        };
+        // A head of entries that are not stored would accuse the store of losing them.
+        settled.wait()?;
+        Ok(head)
     }
 
     /// `entries` of this node's log (all of them, from the first) with their content, as the
@@ -1072,6 +1105,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         if state.is_retired(owner, &device) || (!known.is_empty() && !known.contains(&device)) {
             return Err(Error::GrantDenied);
         }
+        state.copy_log_key(owner, &user_key)?;
         state.commit(
             now,
             (owner, "", ""),
@@ -1454,7 +1488,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         }
         let fields = self.open(record, &checked.keys)?;
         let description = crate::item::describe(policy, &fields)?;
-        self.lock()?.commit(
+        self.log_act(
             now,
             (&record.owner, &record.id, &checked.caller),
             Event::Describe {
@@ -2148,7 +2182,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             generation: updated.as_ref().unwrap_or(run.record).generation,
             detail: detail.seal(&run.user_key, &run.record.owner, &run.record.id)?,
         };
-        let (seq, confirmed) = self.lock()?.commit(now, run.who, event)?;
+        let (seq, confirmed) = self.log_act(now, run.who, event)?;
         Ok(live::Prepared {
             seq,
             confirmed,
@@ -2262,7 +2296,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             generation: run.record.generation,
             detail: detail.seal(&run.user_key, &run.record.owner, &run.record.id)?,
         };
-        let (seq, confirmed) = self.lock()?.commit(now, who, event)?;
+        let (seq, confirmed) = self.log_act(now, who, event)?;
         let opened = match open.connection {
             Connection::Udp => crate::egress::open_datagrams(confirmed, transport, destination),
             Connection::Dtls => {
@@ -2425,7 +2459,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                         generation: run.record.generation,
                         detail: detail.seal(&run.user_key, &run.record.owner, &run.record.id)?,
                     };
-                    self.lock()?.commit(run.now, run.who, event)?;
+                    self.log_act(run.now, run.who, event)?;
                     if let Some(expires_ms) = vended {
                         self.log_vend(run, expires_ms)?;
                     }
@@ -2448,15 +2482,20 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             generation: run.record.generation,
             expires_ms,
         };
-        self.lock()?.commit(run.now, run.who, event).map(|_| ())
+        self.log_act(run.now, run.who, event).map(|_| ())
+    }
+
+    /// Writes the entry of an act and waits, with the state unlocked, until it is stored: acts
+    /// that run side by side do not wait for each other's entries.
+    fn log_act(&self, now: u64, who: (&str, &str, &str), event: Event) -> Result<(u64, Confirmed)> {
+        let written = self.lock()?.write(now, who, event)?;
+        Ok((written.seq(), written.confirm()?))
     }
 
     /// Records how an act ended. A failure halts the log, so the next act fails; the result of
     /// this one is already decided.
     fn done(&self, now: u64, who: (&str, &str, &str), of: u64, status: Option<u16>, ok: bool) {
-        if let Ok(mut state) = self.lock() {
-            let _ = state.commit(now, who, Event::Done { of, status, ok });
-        }
+        let _ = self.log_act(now, who, Event::Done { of, status, ok });
     }
 
     /// Logs the fields an operation changed and seals them into a new record.
@@ -2477,9 +2516,10 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             fields: core::mem::take(&mut run.captured.changed),
         };
         // The changed fields came back in a response: the request went out.
-        let mut state = self.lock_sent()?;
-        state.commit(run.now, run.who, event)?;
-        state.raise(&record.owner, &record.id, generation);
+        let written = self.lock_sent()?.write(run.now, run.who, event)?;
+        written.confirm()?;
+        self.lock_sent()?
+            .raise(&record.owner, &record.id, generation);
         *updated = Some(next);
         Ok(())
     }

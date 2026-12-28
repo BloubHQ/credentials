@@ -7,18 +7,20 @@
 
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use aws_nitro_enclaves_nsm_api::api::{Request, Response};
 use aws_nitro_enclaves_nsm_api::driver::{nsm_exit, nsm_init, nsm_process_request};
 use continuity::wire::{HANDOVER_PORT, Service};
 use engine::keys::NodeKey;
 use engine::node::{Clock, Node};
+use lockedlog::{Bucket, LockedSink};
 use relay::datagram::RelayDatagramConnector;
 use relay::vsock::{self, Vsock};
 use relay::{
     EGRESS_PORT, HTTP_PORT, LOG_PORT, LogLink, PARENT_CID, RelayConnector, RelayError, RelaySink,
 };
-use server::{Options, Server};
+use server::{Options, Server, Sink};
 use transport::{Socket, TlsTransport};
 
 use crate::attestation::{AttestError, Attester, EnclaveHooks, ForHandOver};
@@ -28,6 +30,10 @@ use crate::clock::{CORRECTION_INTERVAL, TrustedClock};
 const RNG_CURRENT: &str = "/sys/class/misc/hw_random/rng_current";
 /// The hardware random source of the Nitro Secure Module.
 const RNG_NSM: &str = "nsm-hwrng";
+
+/// How long the log bucket may stay silent, and how long one write may take in all.
+const LOG_STORE_IO: Duration = Duration::from_secs(5);
+const LOG_STORE_TOTAL: Duration = Duration::from_secs(7);
 
 /// Why the enclave program stopped.
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +50,12 @@ pub enum NitroError {
     /// The log the host holds for this new node is not empty.
     #[error("the host already holds entries for this new node key; refusing to start")]
     LogNotEmpty,
+    /// The first write to the log bucket failed.
+    #[error("log bucket: {0}")]
+    LogBucket(#[from] lockedlog::Error),
+    /// The host named a log bucket that cannot be one.
+    #[error("log bucket: {0}")]
+    LogBucketName(#[from] engine::Error),
     /// A socket failed.
     #[error("{0}")]
     Io(#[from] io::Error),
@@ -138,11 +150,45 @@ pub fn run() -> Result<(), NitroError> {
     let nsm = Arc::new(nsm);
     // Grants, calls and certificates are judged by the time of the NSM, not the system clock.
     let clock = Arc::new(TrustedClock::start(Arc::clone(&nsm))?);
-    let node = Node::new(
-        key,
-        RelaySink::new(Arc::clone(&link), None),
-        Arc::clone(&clock),
-    );
+    let copy = RelaySink::new(Arc::clone(&link), None);
+    // Read once: the identity names the bucket from here on, and the node writes nowhere else.
+    let bucket = link
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .bucket()
+        .cloned();
+    let (sink, bucket): (Box<dyn Sink>, _) = match bucket {
+        None => (Box::new(copy), None),
+        Some(bucket) => {
+            let id = bucket.id();
+            let (tls_clock, sign_clock) = (Arc::clone(&clock), Arc::clone(&clock));
+            let credentials = Arc::clone(&link);
+            let store = Bucket::new(
+                bucket,
+                move || {
+                    let clock = Arc::clone(&tls_clock);
+                    TlsTransport::new()
+                        .timeouts(LOG_STORE_IO, LOG_STORE_IO, LOG_STORE_TOTAL)
+                        .clock(move || clock.checked_now_ms())
+                        .connector(RelayConnector::new(|| dial(EGRESS_PORT)))
+                },
+                move || sign_clock.checked_now_ms(),
+                move || {
+                    credentials
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .credentials()
+                        .map_err(|e| e.to_string())
+                },
+            )?;
+            let sink = LockedSink::start(Arc::new(store), key.public(), copy)?;
+            (Box::new(sink), Some(id))
+        }
+    };
+    let mut node = Node::new(key, sink, Arc::clone(&clock));
+    if let Some(bucket) = bucket {
+        node = node.with_log_bucket(bucket);
+    }
     let tls_clock = Arc::clone(&clock);
     let server = Server::new(
         node,
@@ -191,7 +237,7 @@ pub fn run() -> Result<(), NitroError> {
 
 /// Serves the hand-over protocol, one connection of the host at a time.
 fn serve_hand_over<C: Clock, A: continuity::Attester>(
-    service: &Service<'_, RelaySink, C, A>,
+    service: &Service<'_, Box<dyn Sink>, C, A>,
     listener: &vsock::VsockListener,
 ) {
     for stream in listener.incoming() {

@@ -1,0 +1,24 @@
+[package]
+name = "lockedlog"
+description = "The log of a credentials node in Amazon S3 under Object Lock: signed writes the operator cannot delete, stored in groups before the acts they describe."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+
+[dependencies]
+engine.workspace = true
+server.workspace = true
+base64.workspace = true
+hmac.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

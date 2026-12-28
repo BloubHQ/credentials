@@ -300,7 +300,10 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         let state = &mut *guard;
         if let Some(done) = &state.handed_over {
             return match &done.hand_over {
-                Some((to, hand_over)) if *to == successor.identity => Ok(hand_over.clone()),
+                Some((to, hand_over)) if *to == successor.identity => {
+                    state.sink.settled().wait()?;
+                    Ok(hand_over.clone())
+                }
                 _ => Err(Error::HandedOver),
             };
         }
@@ -308,6 +311,13 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             || successor.identity.seal_key == self.identity.seal_key
         {
             return Err(invalid("a node cannot hand over to itself"));
+        }
+        // The owners granted to a node whose log the operator cannot delete: their keys do not
+        // move to one without it.
+        if self.identity.log_bucket.is_some()
+            && successor.identity.log_bucket != self.identity.log_bucket
+        {
+            return Err(invalid("the successor stores its log in another place"));
         }
         if state.log.is_halted() {
             return Err(Error::LogHalted);
@@ -343,9 +353,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             grants,
         };
         // Logged first, like every act: a hand-over the sink did not take changes nothing.
-        let (entry, _confirmed) = state
-            .log
-            .commit(&mut state.sink, now, ("", "", ""), event)?;
+        let (entry, written) = state.log.write(&mut state.sink, now, ("", "", ""), event)?;
         let hand_over = HandOver {
             entry,
             enc,
@@ -362,6 +370,9 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         for owner in owners {
             state.parked.drop_owner(&owner);
         }
+        // The entry ends the chain from the moment the sink took it, so the node stops even if
+        // it is not confirmed yet: the same successor asks again.
+        written.confirm()?;
         Ok(hand_over)
     }
 
@@ -455,7 +466,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             .map(|o| (o.owner.clone(), o.head))
             .collect();
         state.log.rebase(entry, heads)?;
-        state.commit(
+        let mut written = state.write(
             now,
             ("", "", ""),
             Event::Continue {
@@ -480,7 +491,11 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                     )?,
                 });
             }
-            state.commit(
+            if let Some(grant) = &carried.grant {
+                let mut bytes = grant.user_key;
+                state.copy_log_key(&carried.owner, &UserKey::from_bytes(&mut bytes))?;
+            }
+            written = state.write(
                 now,
                 (&carried.owner, "", ""),
                 Event::Carry(Box::new(crate::log::Carried {
@@ -494,6 +509,8 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             )?;
             take.push(sealed);
         }
+        // The last entry is stored only after all before it.
+        written.confirm()?;
         for (carried, sealed) in package.owners.iter().zip(take) {
             restore_carry(
                 state,

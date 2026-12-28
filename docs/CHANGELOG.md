@@ -5,7 +5,29 @@ before 1.0, minor versions may break formats and APIs.
 
 ## Unreleased
 
+### Added
+
+- A log the operator cannot delete: `credentials host --log-bucket <region>/<account>/<bucket>`
+  has the enclave store every entry in Amazon S3 under Object Lock (compliance mode, 365 days)
+  before the act (new crate `lockedlog`). TLS ends in the enclave; the bucket is part of the
+  attested identity (`NodeIdentity::log_bucket`, absent without a bucket, so identities and
+  report data of other nodes do not change); owners check it with `credentials grant
+  --log-bucket`, `credentials attest --log-bucket` or `VerifiedNode::keeps_log_in`; a node does
+  not hand over to one that logs elsewhere. Not run against S3 or on Nitro hardware yet.
+- Owners read their entries without the node: `log::OwnerCopy`, the owner's log key sealed to
+  its user key (`LogSink::put_owner_copy`), and `credentials verify --user-key --owner-copy`.
+
 ### Changed
+
+- Engine: an act waits for the storage of its entry with the node's state unlocked
+  (`LogSink::write` returns a `Receipt`), so a sink can store the entries of acts that run
+  side by side together. Sinks that implement `append` only behave as before. Measured with
+  the locked log against a store that takes 40 ms per write: 64 acts side by side in 84 ms
+  with 2 writes; one write per act would take at least 2.56 s.
+- Server: one checkpoint covers every act that ended before it was signed; calls that wait for
+  the checkpoint of another no longer each store their own.
+  Measured with a checkpoint that takes 20 ms: 32 grants side by side, 32 checkpoints in
+  655 ms before, 2 in 42 ms now.
 
 - Enclave: the node's time comes from the NSM, not from the system clock of the enclave
   (`enclave::clock::TrustedClock`): read from an attestation document at boot, where a failure

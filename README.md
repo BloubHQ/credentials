@@ -451,6 +451,14 @@ flowchart LR
   `<node log key>.jsonl.head.json`. Each log file is locked while its host holds it, so a
   second `credentials host` on the same `--log-dir` cannot open a node's log the first one
   writes. Check the log with `credentials verify` as usual.
+- **A log the operator cannot delete.** With `--log-bucket <region>/<account>/<bucket>` the
+  node first writes its entries to that Amazon S3 bucket under Object Lock (compliance mode,
+  365 days; nobody can delete them, the AWS root user included), over TLS that ends inside the
+  enclave, and acts only after S3 answered 200; the files on the host are a copy then. The
+  bucket is part of the attested identity (`NodeIdentity::log_bucket`), so an owner checks it
+  before a grant: `credentials grant --log-bucket ...`, `VerifiedNode::keeps_log_in`. A node
+  does not hand over to one that logs elsewhere. Without the option the log is only as safe as
+  the host's disk. See [the log bucket](#the-log-bucket).
 - **Clock.** The node takes its time from the NSM (the time its attestation documents
   state), corrected every minute, for grants, calls and server certificates; it does not read
   the system clock of the enclave (see the [threat model](docs/threat-model.md)).
@@ -522,6 +530,38 @@ curl -s "http://127.0.0.1:8700/attestation?nonce=$(head -c 32 /dev/urandom | bas
 
 Start `credentials host` first or right after: the node connects to its log writer at boot and
 stops if it cannot.
+
+### The log bucket
+
+Create the bucket with versioning and Object Lock (`aws s3api create-bucket
+--object-lock-enabled-for-bucket ...`), without a default retention, block public access, and
+give the role of the instance `s3:PutObject` and `s3:PutObjectRetention` on `nodes/*` of it, no
+more. Then start the host with it:
+
+```sh
+credentials host --enclave-cid 16 --log-dir /var/lib/credentials \
+  --log-bucket ap-northeast-2/123456789012/credentials-log
+```
+
+The host hands the enclave the credentials of the instance role (IMDSv2), or what
+`--log-credentials '<command>'` prints (`credential_process` form). They decide only whether
+the node may write. A node that cannot write its first object does not start; while S3 does
+not answer, the node takes no act. Entries of acts that run side by side share one object.
+
+Under `nodes/<node log key>/` are `entries/*.jsonl` (locked) and `owners/<name>.json`: the log
+key of each owner, sealed to its user key and not locked. With it an owner reads its entries
+when the node is gone, and whoever runs the bucket erases an owner by deleting that object and
+the key record on the host:
+
+```sh
+cat entries/*.jsonl > log.jsonl     # downloaded from nodes/<node log key>/
+credentials verify log.jsonl <node-public-key> --user-key key.txt   # prints the <name>
+credentials verify log.jsonl <node-public-key> --user-key key.txt --owner-copy <name>.json
+```
+
+An owner that must not depend on the operator keeping `owners/<name>.json` downloads it while
+the node runs. An entry whose act was refused because S3 did not confirm in time can still
+appear in the log later: it is an act that did not happen (an HTTP use has no `done` entry).
 
 Request bodies are held at once up to a budget across all connections (32 MiB by default, in
 the enclave too; `--max-buffered` for `credentials serve`), so many large requests cannot
@@ -680,6 +720,7 @@ explains each.
 | [`engine`](crates/engine) | Secrets, policies, templates, records, grants, callers, the log, responses, the node |
 | [`transport`](crates/transport) | TLS transport (rustls) over TCP or any `Connector`, and an end-to-end example |
 | [`server`](crates/server) | The HTTP server of a node, and its log kept in a JSONL file |
+| [`lockedlog`](crates/lockedlog) | The log of an enclave node in Amazon S3 under Object Lock: signed writes, grouped entries |
 | [`relay`](crates/relay) | The vsock wire between an enclave and its host: ports, the egress `CONNECT` tunnel, the log protocol |
 | [`enclave`](crates/enclave) | The node program inside an AWS Nitro Enclave (NSM attestation) |
 | [`host`](crates/host) | The program on the parent instance of an enclave, run as `credentials host` |

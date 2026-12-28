@@ -18,6 +18,7 @@ path = "src/main.rs"
 engine.workspace = true
 attest.workspace = true
 continuity.workspace = true
+lockedlog.workspace = true
 server.workspace = true
 relay.workspace = true
 transport.workspace = true

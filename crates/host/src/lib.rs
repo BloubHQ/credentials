@@ -15,11 +15,14 @@
 // The log writer and the checks are used by the Linux program (and the tests) only.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+pub mod credentials;
+
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use engine::grant::LogBucket;
 use engine::keys::NodePublicKey;
 use engine::log::{KeyRecord, LogSink, SignedEntry, SignedHead};
 use relay::LogStore;
@@ -59,6 +62,9 @@ pub struct Config {
     pub log_port: u32,
     /// Where the logs go.
     pub log_dir: PathBuf,
+    /// The bucket the node must store its log in under Object Lock, with the source of the
+    /// credentials that may write there.
+    pub log_bucket: Option<(LogBucket, credentials::Source)>,
     /// The only `host:port` the relay connects to over TCP, and `udp/host:port` it relays
     /// datagrams to; empty: whatever the node asks.
     pub allow: Vec<String>,
@@ -111,6 +117,7 @@ pub fn parse_allow(entry: &str) -> Result<String, String> {
 pub struct LogDir {
     dir: PathBuf,
     open: Mutex<HashMap<NodePublicKey, FileSink>>,
+    bucket: Option<(LogBucket, credentials::Source)>,
 }
 
 impl LogDir {
@@ -123,7 +130,14 @@ impl LogDir {
         Ok(Self {
             dir: dir.to_path_buf(),
             open: Mutex::new(HashMap::new()),
+            bucket: None,
         })
+    }
+
+    /// Has the nodes store their log in this bucket first; the files here are a copy then.
+    pub fn with_bucket(mut self, bucket: Option<(LogBucket, credentials::Source)>) -> Self {
+        self.bucket = bucket;
+        self
     }
 
     /// The log file of `node`.
@@ -171,6 +185,17 @@ impl LogStore for LogDir {
 
     fn checkpoint(&self, node: &NodePublicKey, head: &SignedHead) -> Result<(), String> {
         logfile::write_json_atomic(&head_path(&self.path(node)), head).map_err(|e| e.to_string())
+    }
+
+    fn bucket(&self) -> Option<LogBucket> {
+        self.bucket.as_ref().map(|(bucket, _)| bucket.clone())
+    }
+
+    fn credentials(&self) -> Result<lockedlog::Credentials, String> {
+        let (_, source) = self.bucket.as_ref().ok_or("this host has no log bucket")?;
+        source
+            .fetch()
+            .inspect_err(|e| eprintln!("error: no credentials for the log bucket: {e}"))
     }
 }
 
@@ -363,7 +388,7 @@ mod linux {
 
     /// Runs the host program until the TCP listener fails.
     pub fn run(config: &Config) -> Result<(), Error> {
-        let store = Arc::new(LogDir::new(&config.log_dir)?);
+        let store = Arc::new(LogDir::new(&config.log_dir)?.with_bucket(config.log_bucket.clone()));
         let bind = |port: u32| {
             vsock::listen(port).map_err(|source| Error::Io {
                 context: format!("cannot listen on vsock port {port}"),
@@ -389,7 +414,11 @@ mod linux {
                 });
             }
         });
-        let allow = Arc::new(config.allow.clone());
+        let mut allow = config.allow.clone();
+        if let (false, Some((bucket, _))) = (allow.is_empty(), &config.log_bucket) {
+            allow.push(format!("{}:443", lockedlog::s3::host(bucket)));
+        }
+        let allow = Arc::new(allow);
         spawn("egress", move || {
             for link in egress_listener.incoming() {
                 let Ok(link) = link else { continue };

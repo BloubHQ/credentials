@@ -34,6 +34,7 @@ Rust names; Swift and Kotlin use the same names in camel case (`verifyNode`), Ja
 | `grant(device_key, user_key, node: VerifiedNode, owner, valid_for_secs, pins_json)` | sealed grant JSON | Grants the node the user key; pins each record given. The node may hand the grant over to a node of a newer release signed by the release workflow |
 | `grant_without_successor(...)` (same arguments) | sealed grant JSON | The same, but the grant never moves to a successor node |
 | `verify_successor(document, nonce, statement, bundle, previous_release, identity_json, trusted_root_json?)` | `VerifiedNode` | When the node the owner granted to is gone: verifies a node of a newer release against the signed successor statement of `previous_release` (`successor.json`, `successor.sigstore.json`) |
+| `VerifiedNode::keeps_log_in(region, bucket, account)` | `Bool` | Whether the attested node stores its log in this S3 bucket under Object Lock before it acts; check it before every grant, to a successor too |
 | `VerifiedNode::successor_of()` | `String?` | The release a successor-verified node succeeds |
 | `regrant(device_key, user_key, node, owner, valid_for_secs, pins_json, policy: SuccessorPolicy, owner_approved)` | sealed grant JSON | Grants to a node from `verify_successor` if the owner's policy allows: `Automatic`, `AskOwner` (needs `owner_approved`), `Never` |
 | `generate_backup_key()` | `String` | A random backup key, for the platform's end-to-end encrypted store only |

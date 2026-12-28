@@ -423,6 +423,11 @@ flowchart LR
   `sync_data` してから確定を返します。ノードはその確定を受けて初めてエントリが保存されたとみなし、そう
   でなければ停止し、ホストが報告する内容と整合を取ります。チェックポイントは
   `<node log key>.jsonl.head.json` に書かれます。ログはいつもどおり `credentials verify` で検証してください。
+- **運用者が削除できないログ。** `--log-bucket <region>/<account>/<bucket>` を指定すると、ノードはエントリをまず
+  その Amazon S3 バケットに Object Lock（compliance モード、365 日、AWS の root ユーザーでも削除不可）で書き込み、
+  S3 が 200 を返した後にだけ動作します。TLS はエンクレーブ内で終端し、バケットは証明された ID
+  （`NodeIdentity::log_bucket`）に含まれるため、所有者は grant の前に確認できます。このときホストのファイルは
+  コピーです。設定方法は[英語版 README](../../README.md#the-log-bucket)を参照してください。
 - **時計。** ノードはグラント、呼び出し、サーバー証明書の判定に NSM の時刻 (アテステーション文書に
   記された時刻) を使い、1 分ごとに補正します。エンクレーブのシステム時計は読みません
   ([脅威モデル](../threat-model.md) を参照)。
@@ -642,6 +647,7 @@ PKCS#1 v1.5 署名ができないので、`rsa_sign_pkcs1("sha1", …)` だけ�
 | [`engine`](../../crates/engine) | シークレット、ポリシー、テンプレート、レコード、グラント、呼び出し元、ログ、レスポンス、ノード |
 | [`transport`](../../crates/transport) | TCP または任意の `Connector` 上の TLS トランスポート (rustls) とエンドツーエンドの例 |
 | [`server`](../../crates/server) | ノードの HTTP サーバーと、JSONL ファイルに置くそのログ |
+| [`lockedlog`](../../crates/lockedlog) | Object Lock 付きの Amazon S3 に保存するエンクレーブノードのログ: 署名付き書き込み、エントリの一括保存 |
 | [`relay`](../../crates/relay) | エンクレーブとそのホストの間の vsock 接続: ポート、送信用 `CONNECT` トンネル、ログプロトコル |
 | [`enclave`](../../crates/enclave) | AWS Nitro Enclave 内で動くノードプログラム (NSM アテステーション) |
 | [`host`](../../crates/host) | エンクレーブの親インスタンスで動くプログラム。`credentials host` として実行 |

@@ -37,3 +37,8 @@ It does three things, each on its own vsock port (the defaults match the enclave
   new node with a new key, so it gets a new file. Checkpoints go to
   `<log key>.jsonl.head.json`. Check a log with
   `credentials verify <log-dir>/<key>.jsonl <key> --head <key>.jsonl.head.json`.
+  With `--log-bucket <region>/<account>/<bucket>` the node stores each entry in that S3 bucket
+  under Object Lock first, over the egress relay (allowed without an `--allow` of its own), and
+  these files are a copy; the host answers the node's requests for AWS credentials on this link,
+  from the instance role or `--log-credentials '<command>'`
+  ([the log bucket](../../README.md#the-log-bucket)).

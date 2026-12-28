@@ -6,6 +6,7 @@
 /crates/engine/src/**   @deongdion
 
 # The wire between an enclave node and its host: egress tunnels and log confirmation.
+/crates/lockedlog/      @deongdion
 /crates/relay/          @deongdion
 
 # CI, release and supply-chain configuration.

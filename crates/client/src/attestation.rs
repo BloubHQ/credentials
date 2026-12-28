@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use engine::grant::NodeIdentity;
+use engine::grant::{LogBucket, NodeIdentity};
 use serde::Deserialize;
 
 use crate::error::{ClientError, Result};
@@ -177,6 +177,19 @@ impl VerifiedNode {
     /// The key that verifies the log of the node, as unpadded base64url.
     pub fn log_key(&self) -> String {
         self.identity.log_key.to_b64()
+    }
+
+    /// True when the node stores every entry of its log in this Amazon S3 bucket, under Object
+    /// Lock, before it acts: nobody, the operator included, can delete the entry for 365 days.
+    /// The attestation vouches for it. An app that relies on it checks every node it grants
+    /// to, successors as well.
+    pub fn keeps_log_in(&self, region: String, bucket: String, account: String) -> bool {
+        let expected = LogBucket {
+            region,
+            bucket,
+            account,
+        };
+        expected.validate().is_ok() && self.identity.log_bucket == Some(expected.id())
     }
 
     /// For a node verified as the successor of a release ([`crate::verify_successor`]):

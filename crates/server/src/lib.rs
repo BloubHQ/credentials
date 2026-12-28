@@ -74,13 +74,23 @@ pub type Reply = (u16, Value);
 
 /// Where the log of a served node goes.
 pub trait Sink: LogSink + Send {
-    /// A number that grows with every confirmed entry (the length of a file, a count): an
+    /// A number that grows with every entry taken (the length of a file, a count): an
     /// act that left it as it was appended nothing, so it needs no new checkpoint.
     fn confirmed(&self) -> u64;
 
     /// The last entry the store holds (`Some(None)` when it is empty), or `None` when that is
     /// unknown. A halted log is reconciled with it.
     fn stored(&mut self) -> Option<Option<SignedEntry>>;
+}
+
+impl<S: Sink + ?Sized> Sink for Box<S> {
+    fn confirmed(&self) -> u64 {
+        (**self).confirmed()
+    }
+
+    fn stored(&mut self) -> Option<Option<SignedEntry>> {
+        (**self).stored()
+    }
 }
 
 /// What a deployment adds to the server.
@@ -201,7 +211,8 @@ pub struct Server<S: Sink, T, C: Clock = SystemClock> {
 struct Shared<S: Sink, T, C: Clock> {
     node: ServerNode<S, C>,
     hooks: Box<dyn Hooks>,
-    head_lock: Mutex<()>,
+    /// Held while a checkpoint is handed over: the [`Sink::confirmed`] the last one covers.
+    head_lock: Mutex<u64>,
     pool: Pool<T>,
     /// The transports of streaming calls: they stay open, so they do not hold up acts.
     streams: Pool<T>,
@@ -251,7 +262,7 @@ where
             shared: Arc::new(Shared {
                 node,
                 hooks: Box::new(hooks),
-                head_lock: Mutex::new(()),
+                head_lock: Mutex::new(0),
                 pool,
                 streams,
                 open: Arc::new(AtomicUsize::new(0)),
@@ -403,17 +414,27 @@ impl<S: Sink, T: Transport, C: Clock> Shared<S, T, C> {
     /// Hands a new checkpoint to the hooks when the log is no longer at `before` (always
     /// without `before`): a refused act appends nothing, so it costs no signature.
     fn write_head_if(&self, before: Option<u64>) {
-        if before.is_some_and(|before| before == self.confirmed()) {
+        let reached = self.confirmed();
+        if before.is_some_and(|before| before == reached) {
             return;
         }
         // A panic while a checkpoint was handed over poisons the lock: what the hooks stored
         // is unknown then, and [`Shared::halted`] refuses every act from that point.
-        let Ok(_guard) = self.head_lock.lock() else {
+        let Ok(mut covered) = self.head_lock.lock() else {
             eprintln!("error: a checkpoint hook panicked; no checkpoint is written any more");
             return;
         };
+        // One checkpoint covers every act that ended before it: calls that waited here for the
+        // checkpoint of another do not each sign and store their own.
+        if before.is_some() && *covered >= reached {
+            return;
+        }
+        let covers = self.confirmed();
         match self.node.checkpoint() {
-            Ok(head) => self.hooks.checkpoint(&head),
+            Ok(head) => {
+                self.hooks.checkpoint(&head);
+                *covered = covers;
+            }
             Err(e) => eprintln!("warning: cannot sign a checkpoint: {e}"),
         }
     }
@@ -896,6 +917,62 @@ mod tests {
         assert!(poisoned.is_err());
         assert!(pool.try_lease().is_none());
         assert!(pool.lease(Duration::from_secs(1)).is_none());
+    }
+
+    /// Hooks that take 20 ms to keep a checkpoint, as a host over a link does.
+    #[derive(Clone, Default)]
+    struct SlowHooks(Arc<Mutex<Vec<u64>>>);
+
+    impl Hooks for SlowHooks {
+        fn checkpoint(&self, head: &SignedHead) {
+            std::thread::sleep(Duration::from_millis(20));
+            self.0.lock().unwrap().push(head.len);
+        }
+    }
+
+    #[test]
+    fn acts_side_by_side_share_a_checkpoint() {
+        const ACTS: usize = 32;
+        let hooks = SlowHooks::default();
+        let server = server(hooks.clone());
+        let identity = server.node().identity();
+        let requests: Vec<Request> = (0..ACTS)
+            .map(|i| {
+                let terms = engine::grant::GrantTerms::new(
+                    &format!("owner-{i}"),
+                    Duration::from_secs(3600),
+                );
+                let sealed = engine::keys::DeviceKey::generate()
+                    .grant(&engine::keys::UserKey::generate(), &identity, terms)
+                    .unwrap();
+                Request {
+                    method: "POST".into(),
+                    path: "/grant".into(),
+                    query: String::new(),
+                    body: serde_json::to_vec(&sealed).unwrap(),
+                }
+            })
+            .collect();
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for request in &requests {
+                let shared = &server.shared;
+                scope.spawn(move || {
+                    let reply = shared.route(request);
+                    assert_eq!(reply.0, 200, "{}", reply.1);
+                });
+            }
+        });
+        let kept = hooks.0.lock().unwrap().clone();
+        println!(
+            "{ACTS} grants: {} checkpoints in {:?}",
+            kept.len(),
+            start.elapsed()
+        );
+        assert!(kept.len() < ACTS / 2, "{} checkpoints", kept.len());
+        assert!(kept.is_sorted());
+        // The last one covers every act.
+        assert_eq!(kept.last(), Some(&(ACTS as u64)));
     }
 
     #[test]

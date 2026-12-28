@@ -392,6 +392,10 @@ flowchart LR
 - **日志。** 条目发往主机，主机将每个条目追加到 `<log-dir>/<node log key>.jsonl`，并在确认之前对其执行
   `sync_data`；节点只有在收到该确认后才把条目视为已存储，否则停止，并与主机报告的内容进行核对。
   检查点写入 `<node log key>.jsonl.head.json`。照常用 `credentials verify` 检查日志。
+- **运营者无法删除的日志。** 使用 `--log-bucket <region>/<account>/<bucket>` 时，节点先把条目以 Object Lock
+  （compliance 模式，365 天，AWS root 用户也无法删除）写入该 Amazon S3 存储桶，只有在 S3 返回 200 之后才执行操作。
+  TLS 在 enclave 内终止；存储桶包含在经证明的身份（`NodeIdentity::log_bucket`）中，所有者可在授权前核对。此时主机上的
+  文件只是副本。设置方法见[英文 README](../../README.md#the-log-bucket)。
 - **时钟。** 节点使用 NSM 的时间（证明文档中写明的时间）来判断授权、调用和服务器证书，每分钟校正一次，
   不读取 enclave 的系统时钟（见[威胁模型](../threat-model.md)）。
 
@@ -579,6 +583,7 @@ credentials verify old.jsonl <旧节点密钥> --next new.jsonl --head new.jsonl
 | [`engine`](../../crates/engine) | 密钥、策略、模板、记录、授权、调用方、日志、响应、节点 |
 | [`transport`](../../crates/transport) | 基于 TCP 或任意 `Connector` 的 TLS 传输（rustls），以及一个端到端示例 |
 | [`server`](../../crates/server) | 节点的 HTTP 服务器，以及保存在 JSONL 文件中的节点日志 |
+| [`lockedlog`](../../crates/lockedlog) | enclave 节点存放在带 Object Lock 的 Amazon S3 中的日志：签名写入、条目合并写入 |
 | [`relay`](../../crates/relay) | enclave 与其主机之间的 vsock 线路：端口、出站 `CONNECT` 隧道、日志协议 |
 | [`enclave`](../../crates/enclave) | 在 AWS Nitro Enclave 中运行的节点程序（NSM 远程证明） |
 | [`host`](../../crates/host) | 在 enclave 的父实例上运行的程序，以 `credentials host` 运行 |

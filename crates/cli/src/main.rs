@@ -25,7 +25,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use engine::call::Body;
 use engine::fields::Fields;
-use engine::grant::{GrantTerms, NodeIdentity};
+use engine::grant::{GrantTerms, LogBucket, NodeIdentity};
 use engine::keys::{CallerKey, DeviceKey, DevicePublicKey, NodeKey, UserKey};
 use engine::node::{Node, SystemClock, now_ms};
 use engine::policy::ChallengeKind;
@@ -283,6 +283,10 @@ struct GrantArgs {
     /// The measurements.json of the releases to accept (one object or an array).
     #[arg(long, value_name = "FILE", requires = "attestation")]
     measurements: Option<PathBuf>,
+    /// Grant only if the attested node stores its log in this Amazon S3 bucket under Object
+    /// Lock, given as region/account/bucket.
+    #[arg(long, value_name = "REGION/ACCOUNT/BUCKET", requires = "attestation")]
+    log_bucket: Option<LogBucket>,
     /// Keep this grant from moving to a successor node: by default a node hands it over to a
     /// node of a newer release signed by the release workflow (docs/design.md, section 10).
     #[arg(long)]
@@ -323,6 +327,10 @@ struct AttestArgs {
     /// data, so the keys in it belong to the attested enclave.
     #[arg(long, value_name = "FILE")]
     identity: Option<PathBuf>,
+    /// Also checks that the node stores its log in this Amazon S3 bucket under Object Lock,
+    /// given as region/account/bucket.
+    #[arg(long, value_name = "REGION/ACCOUNT/BUCKET", requires = "identity")]
+    log_bucket: Option<LogBucket>,
 }
 
 #[derive(Args)]
@@ -532,6 +540,16 @@ struct HostArgs {
     /// node), each with its latest checkpoint next to it.
     #[arg(long)]
     log_dir: PathBuf,
+    /// The Amazon S3 bucket the node stores its log in before it acts, as
+    /// region/account/bucket; the files in --log-dir are a copy then. The bucket needs
+    /// versioning and Object Lock: every entry is kept for 365 days and nobody can delete it.
+    #[arg(long, value_name = "REGION/ACCOUNT/BUCKET")]
+    log_bucket: Option<LogBucket>,
+    /// A shell command that prints the AWS credentials for --log-bucket in the form of
+    /// `credential_process` (such as `aws configure export-credentials --format process`).
+    /// Without it, the role of the EC2 instance is used.
+    #[arg(long, value_name = "COMMAND", requires = "log_bucket")]
+    log_credentials: Option<String>,
     /// The TCP address clients connect to; each connection is forwarded to the enclave.
     #[arg(long, default_value = "127.0.0.1:8700")]
     listen: String,
@@ -936,6 +954,9 @@ fn grant(args: &GrantArgs) -> Res<()> {
             ));
         }
     }
+    if let Some(bucket) = &args.log_bucket {
+        attestation::check_log_bucket(&node, bucket)?;
+    }
     let mut terms = GrantTerms::new(&args.owner, args.valid);
     if args.no_successor {
         terms = terms.without_successor();
@@ -1285,6 +1306,7 @@ fn run(command: Command) -> Res<()> {
             &args.nonce,
             &args.measurements,
             args.identity.as_deref(),
+            args.log_bucket.as_ref(),
         ),
         Command::Revoke(args) => revoke(&args),
         Command::Device(command) => device_change(&command),
@@ -1325,6 +1347,13 @@ fn run(command: Command) -> Res<()> {
             egress_port: args.egress_port,
             log_port: args.log_port,
             log_dir: args.log_dir,
+            log_bucket: args.log_bucket.map(|bucket| {
+                let source = args.log_credentials.map_or(
+                    host::credentials::Source::InstanceRole,
+                    host::credentials::Source::Command,
+                );
+                (bucket, source)
+            }),
             allow: args.allow,
             max_connections: args.max_connections,
         })

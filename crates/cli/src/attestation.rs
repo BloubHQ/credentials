@@ -8,7 +8,7 @@ use std::path::Path;
 use attest::{Measurements, Verified};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use engine::grant::NodeIdentity;
+use engine::grant::{LogBucket, NodeIdentity};
 
 use crate::files::{Failure, Res, exit};
 
@@ -79,6 +79,16 @@ pub fn check(
     Ok(verified)
 }
 
+/// Checks that the identity, which a document vouches for, names `bucket`.
+pub fn check_log_bucket(identity: &NodeIdentity, bucket: &LogBucket) -> Res<()> {
+    let problem = match identity.log_bucket {
+        Some(id) if id == bucket.id() => return Ok(()),
+        Some(_) => "the node stores its log in another bucket",
+        None => "the node stores its log with its operator only, not in a locked bucket",
+    };
+    Err(Failure::new(exit::REFUSED, format!("refused: {problem}")))
+}
+
 /// Prints what a verified document states.
 pub fn print(verified: &Verified, identity: Option<&NodeIdentity>) {
     println!("attestation verified");
@@ -106,9 +116,19 @@ pub fn attest(
     nonce: &str,
     measurements: &Path,
     identity: Option<&Path>,
+    log_bucket: Option<&LogBucket>,
 ) -> Res<()> {
     let identity: Option<NodeIdentity> = identity.map(crate::files::read_json).transpose()?;
     let verified = check(document, nonce, measurements, identity.as_ref())?;
+    if let (Some(identity), Some(bucket)) = (&identity, log_bucket) {
+        check_log_bucket(identity, bucket)?;
+    }
     print(&verified, identity.as_ref());
+    if let Some(bucket) = log_bucket {
+        println!(
+            "log: every entry goes to the locked bucket {} ({}) before its act",
+            bucket.bucket, bucket.region
+        );
+    }
     Ok(())
 }

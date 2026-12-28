@@ -142,6 +142,13 @@ impl Drop for Response {
     }
 }
 
+/// Reads one complete HTTP/1.1 response to a request that is not HEAD, for a program that
+/// sends a request of its own over a [`Transport`](crate::egress::Transport): the status and
+/// the body.
+pub fn read_reply(bytes: &[u8]) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+    Http::parse_reply(bytes, false).map(|http| (http.status, http.body))
+}
+
 /// An HTTP/1.1 response, parsed.
 pub(crate) struct Http {
     pub status: u16,

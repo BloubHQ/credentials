@@ -655,6 +655,124 @@ impl Drop for KeyContent {
     }
 }
 
+const COPY_KEY_INFO: &[u8] = b"log-owner-copy/v1\0";
+const COPY_NAME_INFO: &[u8] = b"log-owner-copy-name/v1\0";
+
+/// An owner's log key, sealed to the owner: a key derived from the user key opens it, so the
+/// owner reads its entries when the node, which holds the other copy ([`KeyRecord`]), is gone.
+/// A store that cannot delete it keeps the owner's entries readable to whoever holds the user
+/// key, and to nobody else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerCopy {
+    /// What the owner finds the copy by ([`OwnerCopy::name_for`]); it tells nobody else whose
+    /// it is.
+    #[serde(with = "b64_array")]
+    pub name: [u8; 32],
+    /// The owner and the key.
+    pub sealed: SealedDetail,
+}
+
+impl OwnerCopy {
+    /// The name of the copy a node keeps for the owner of `user_key`.
+    pub fn name_for(user_key: &UserKey, node: &NodePublicKey) -> Result<[u8; 32]> {
+        let node = node.to_b64();
+        Ok(*hkdf(user_key.bytes(), &[COPY_NAME_INFO, node.as_bytes()])?.expose())
+    }
+
+    fn seal(user_key: &UserKey, node: &NodePublicKey, owner: &str, key: &OwnerKey) -> Result<Self> {
+        use chacha20poly1305::aead::{Aead, Generate as _, Payload};
+        let name = Self::name_for(user_key, node)?;
+        let plain = Zeroizing::new(
+            serde_json::to_vec(&KeyContent {
+                owner: owner.to_string(),
+                key: *key.key.expose(),
+            })
+            .map_err(|_| Error::Encoding)?,
+        );
+        let nonce: [u8; 12] = Nonce::generate().into();
+        let ct = detail_cipher(&hkdf(user_key.bytes(), &[COPY_KEY_INFO])?)?
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &plain,
+                    aad: &name,
+                },
+            )
+            .map_err(|_| Error::Encoding)?;
+        Ok(Self {
+            name,
+            sealed: SealedDetail { nonce, ct },
+        })
+    }
+
+    /// Opens the copy `node` made for the owner of `user_key`.
+    pub fn open(&self, user_key: &UserKey, node: &NodePublicKey) -> Result<OwnerReader> {
+        use chacha20poly1305::aead::{Aead, Payload};
+        if self.name != Self::name_for(user_key, node)? {
+            return Err(Error::RecordOpen);
+        }
+        let plain = Zeroizing::new(
+            detail_cipher(&hkdf(user_key.bytes(), &[COPY_KEY_INFO])?)?
+                .decrypt(
+                    &Nonce::from(self.sealed.nonce),
+                    Payload {
+                        msg: &self.sealed.ct,
+                        aad: &self.name,
+                    },
+                )
+                .map_err(|_| Error::RecordOpen)?,
+        );
+        let content: KeyContent = serde_json::from_slice(&plain).map_err(|_| Error::Encoding)?;
+        let key = OwnerKey::new([0; 12], Secret::new(content.key))?;
+        Ok(OwnerReader {
+            owner: content.owner.clone(),
+            keys: HashMap::from([(content.owner.clone(), key)]),
+        })
+    }
+}
+
+/// Reads one owner's entries of a log without its node ([`OwnerCopy::open`]).
+pub struct OwnerReader {
+    owner: String,
+    keys: HashMap<String, OwnerKey>,
+}
+
+impl OwnerReader {
+    /// The owner.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// The owner's entries among `entries` (all of the node's, from its first), as
+    /// [`Log::owner_entries`] hands them out. Check `entries` with [`ChainVerifier`] against a
+    /// [`SignedHead`] first: a cut tail is not visible here.
+    pub fn owner_entries(&self, entries: &[SignedEntry]) -> Result<Vec<OwnerEntry>> {
+        owner_entries(&self.keys, entries, &self.owner)
+    }
+}
+
+fn owner_entries(
+    keys: &HashMap<String, OwnerKey>,
+    entries: &[SignedEntry],
+    owner: &str,
+) -> Result<Vec<OwnerEntry>> {
+    let mut walk = Walk::new(keys)?;
+    let mut out = Vec::new();
+    for signed in entries {
+        if let Found::Owner(of, key, _) = walk.find(signed)?
+            && of == owner
+            && signed.body.is_some()
+        {
+            out.push(OwnerEntry {
+                entry: signed.clone(),
+                key: *key.entry_key(signed.public.seq)?.expose(),
+            });
+        }
+    }
+    Ok(out)
+}
+
 struct OwnerKey {
     kid: [u8; 12],
     key: Secret<[u8; 32]>,
@@ -662,6 +780,9 @@ struct OwnerKey {
     tag: Secret<[u8; 32]>,
     /// The number of the owner's entries in the chain so far: the input of the next tag.
     next: u64,
+    /// The names of the [`OwnerCopy`]s the sink stored: one, until the owner's user key
+    /// changes.
+    copies: Vec<[u8; 32]>,
 }
 
 /// The keys of the log of a node: the key wrapping key (from the node key), and the log key
@@ -693,6 +814,7 @@ impl OwnerKey {
             key,
             tag,
             next: 0,
+            copies: Vec::new(),
         })
     }
 
@@ -805,9 +927,9 @@ enum Found<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn new(keys: &'a LogKeys) -> Result<Self> {
-        let mut expected = HashMap::with_capacity(keys.by_owner.len());
-        for (owner, key) in &keys.by_owner {
+    fn new(keys: &'a HashMap<String, OwnerKey>) -> Result<Self> {
+        let mut expected = HashMap::with_capacity(keys.len());
+        for (owner, key) in keys {
             expected.insert(key.tag(0)?, (owner.as_str(), key, 0));
         }
         Ok(Self { expected })
@@ -944,10 +1066,96 @@ pub trait LogSink {
     /// only once it is stored for good. Unlike the entries, a key record can be deleted: that
     /// erases the owner's entries.
     fn put_key(&mut self, key: &KeyRecord) -> Result<()>;
+
+    /// Stores the log key of an owner sealed to the owner, before the node takes the owner's
+    /// grant. Returns `Ok` only once it is stored for good. The default keeps none: the owner
+    /// then reads its entries only through the node.
+    fn put_owner_copy(&mut self, copy: &OwnerCopy) -> Result<()> {
+        let _ = copy;
+        Ok(())
+    }
+
+    /// Takes one entry and returns the receipt of its storage, so the entries of acts that run
+    /// side by side can be stored together. A sink that takes an entry must store it or fail
+    /// for good: it never drops it and takes a later one. The default stores it at once
+    /// ([`LogSink::append`]).
+    fn write(&mut self, entry: &SignedEntry) -> Result<Receipt> {
+        self.append(entry).map(|()| Receipt::stored())
+    }
+
+    /// The receipt of every entry taken so far.
+    fn settled(&self) -> Receipt {
+        Receipt::stored()
+    }
 }
 
-/// Proof that the sink confirmed the entry of an act. Only [`Log::commit`] makes one, and an
-/// act consumes it.
+impl<S: LogSink + ?Sized> LogSink for Box<S> {
+    fn append(&mut self, entry: &SignedEntry) -> Result<()> {
+        (**self).append(entry)
+    }
+
+    fn put_key(&mut self, key: &KeyRecord) -> Result<()> {
+        (**self).put_key(key)
+    }
+
+    fn put_owner_copy(&mut self, copy: &OwnerCopy) -> Result<()> {
+        (**self).put_owner_copy(copy)
+    }
+
+    fn write(&mut self, entry: &SignedEntry) -> Result<Receipt> {
+        (**self).write(entry)
+    }
+
+    fn settled(&self) -> Receipt {
+        (**self).settled()
+    }
+}
+
+/// Tells when entries a sink took ([`LogSink::write`]) are stored for good.
+#[must_use = "an entry is not stored until its receipt was waited for"]
+pub struct Receipt(Option<Box<dyn FnOnce() -> Result<()> + Send>>);
+
+impl Receipt {
+    /// The receipt of entries that are stored already.
+    pub fn stored() -> Self {
+        Self(None)
+    }
+
+    /// A receipt that `wait` settles: it returns `Ok` only once the entries are stored.
+    pub fn pending(wait: impl FnOnce() -> Result<()> + Send + 'static) -> Self {
+        Self(Some(Box::new(wait)))
+    }
+
+    /// Waits until the entry and all before it are stored.
+    pub fn wait(self) -> Result<()> {
+        self.0.map_or(Ok(()), |wait| wait())
+    }
+}
+
+/// An entry that is part of the chain and that the sink took. The act it describes waits for
+/// [`Written::confirm`].
+#[must_use = "an act needs the confirmation of its entry"]
+pub struct Written {
+    seq: u64,
+    receipt: Receipt,
+}
+
+impl Written {
+    /// The sequence number of the entry.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Waits until the entry is stored, and returns the confirmation of its act. After an
+    /// error the entry stays in the chain, as an act that did not happen.
+    pub fn confirm(self) -> Result<Confirmed> {
+        self.receipt.wait()?;
+        Ok(Confirmed { seq: self.seq })
+    }
+}
+
+/// Proof that the sink confirmed the entry of an act. Only [`Written::confirm`] makes one
+/// ([`Log::commit`] calls it), and an act consumes it.
 #[derive(Debug)]
 pub struct Confirmed {
     seq: u64,
@@ -1010,7 +1218,7 @@ impl Log {
         log.keys.load(keys)?;
         let mut counts: HashMap<String, u64> = HashMap::new();
         {
-            let mut walk = Walk::new(&log.keys)?;
+            let mut walk = Walk::new(&log.keys.by_owner)?;
             for signed in entries {
                 let unreadable = Error::LogUnreadable {
                     seq: signed.public.seq,
@@ -1052,7 +1260,7 @@ impl Log {
     /// `entries` (all of them, from the first) with their content, as the node reads them:
     /// `None` for one that was erased (its body deleted, or the log key of its owner).
     pub fn open_all(&self, entries: &[SignedEntry]) -> Result<Vec<Option<Entry>>> {
-        let mut walk = Walk::new(&self.keys)?;
+        let mut walk = Walk::new(&self.keys.by_owner)?;
         let mut out = Vec::with_capacity(entries.len());
         for signed in entries {
             let public = &signed.public;
@@ -1080,20 +1288,7 @@ impl Log {
     /// `credentials verify <file> <node-public-key> --owner <owner>` after writing them one
     /// JSON object per line (add `--user-key <file>` to read the details).
     pub fn owner_entries(&self, entries: &[SignedEntry], owner: &str) -> Result<Vec<OwnerEntry>> {
-        let mut walk = Walk::new(&self.keys)?;
-        let mut out = Vec::new();
-        for signed in entries {
-            if let Found::Owner(of, key, _) = walk.find(signed)?
-                && of == owner
-                && signed.body.is_some()
-            {
-                out.push(OwnerEntry {
-                    entry: signed.clone(),
-                    key: *key.entry_key(signed.public.seq)?.expose(),
-                });
-            }
-        }
-        Ok(out)
+        owner_entries(&self.keys.by_owner, entries, owner)
     }
 
     /// Number of entries of the chain so far, counted from the first entry of the first node
@@ -1200,12 +1395,30 @@ impl Log {
         Ok(())
     }
 
-    /// Writes an entry and returns the confirmation of the act. The first entry of an owner
-    /// has the sink store the owner's log key first.
-    ///
-    /// When the sink fails to store the entry, the entry may or may not be stored. The log
-    /// halts: it refuses every later entry until [`Log::reconcile`], so no act happens on a
-    /// chain whose state is unknown.
+    /// Has the sink store `owner`'s log key sealed to the owner, once per user key.
+    pub(crate) fn copy_to_owner<S: LogSink>(
+        &mut self,
+        sink: &mut S,
+        owner: &str,
+        user_key: &UserKey,
+    ) -> Result<()> {
+        if self.pending.is_some() {
+            return Err(Error::LogHalted);
+        }
+        if !self.keys.by_owner.contains_key(owner) {
+            self.keys.create(sink, owner)?;
+        }
+        let node = self.key.public();
+        let name = OwnerCopy::name_for(user_key, &node)?;
+        let key = self.keys.by_owner.get_mut(owner).ok_or(Error::KeyInvalid)?;
+        if !key.copies.contains(&name) {
+            sink.put_owner_copy(&OwnerCopy::seal(user_key, &node, owner, key)?)?;
+            key.copies.push(name);
+        }
+        Ok(())
+    }
+
+    /// Writes an entry, waits until it is stored and returns the confirmation of the act.
     pub fn commit<S: LogSink>(
         &mut self,
         sink: &mut S,
@@ -1213,6 +1426,23 @@ impl Log {
         who: (&str, &str, &str),
         event: Event,
     ) -> Result<(SignedEntry, Confirmed)> {
+        let (signed, written) = self.write(sink, time_ms, who, event)?;
+        Ok((signed, written.confirm()?))
+    }
+
+    /// Writes an entry and returns it with what confirms it. The first entry of an owner has
+    /// the sink store the owner's log key first.
+    ///
+    /// When the sink fails to store the entry, the entry may or may not be stored. The log
+    /// halts: it refuses every later entry until [`Log::reconcile`], so no act happens on a
+    /// chain whose state is unknown.
+    pub fn write<S: LogSink>(
+        &mut self,
+        sink: &mut S,
+        time_ms: u64,
+        who: (&str, &str, &str),
+        event: Event,
+    ) -> Result<(SignedEntry, Written)> {
         if self.pending.is_some() {
             return Err(Error::LogHalted);
         }
@@ -1251,16 +1481,17 @@ impl Log {
             signature,
             body: Some(body),
         };
-        if sink.append(&signed).is_err() {
+        let Ok(receipt) = sink.write(&signed) else {
             self.pending = Some((signed, owner.to_string()));
             return Err(Error::LogUnconfirmed);
-        }
+        };
         self.advance(&signed, owner)?;
-        Ok((signed, Confirmed { seq }))
+        Ok((signed, Written { seq, receipt }))
     }
 }
 
-fn is_continue(signed: &SignedEntry) -> bool {
+/// True for the first entry of a node that took over from another.
+pub fn is_continue(signed: &SignedEntry) -> bool {
     matches!(
         signed.open_content().map(|c| &c.event),
         Some(Event::Continue { .. })
@@ -1455,6 +1686,7 @@ pub fn verify_owner_chain(
 pub struct MemorySink {
     entries: Vec<SignedEntry>,
     keys: Vec<KeyRecord>,
+    copies: Vec<OwnerCopy>,
     failing: bool,
     store_then_fail: bool,
 }
@@ -1482,6 +1714,11 @@ impl MemorySink {
     /// The stored key records.
     pub fn keys(&self) -> &[KeyRecord] {
         &self.keys
+    }
+
+    /// The stored copies of the owners' log keys.
+    pub fn owner_copies(&self) -> &[OwnerCopy] {
+        &self.copies
     }
 
     /// Deletes the key record of `kid`: erases the entries of its owner.
@@ -1523,6 +1760,14 @@ impl LogSink for MemorySink {
             return Err(Error::LogUnconfirmed);
         }
         self.keys.push(key.clone());
+        Ok(())
+    }
+
+    fn put_owner_copy(&mut self, copy: &OwnerCopy) -> Result<()> {
+        if self.failing {
+            return Err(Error::LogUnconfirmed);
+        }
+        self.copies.push(copy.clone());
         Ok(())
     }
 }

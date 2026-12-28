@@ -999,7 +999,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             generation: run.record.generation,
             detail: detail.seal(&run.user_key, &run.record.owner, &run.record.id)?,
         };
-        let (seq, confirmed) = self.lock()?.commit(now, who, event)?;
+        let (seq, confirmed) = self.log_act(now, who, event)?;
         run.log_seqs.push(seq);
         let meter = Meter::new(open.limits.as_ref());
         let bounds = bounds_of(open);

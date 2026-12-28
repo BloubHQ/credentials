@@ -11,6 +11,7 @@ repository.workspace = true
 
 [dependencies]
 engine.workspace = true
+lockedlog.workspace = true
 server.workspace = true
 transport.workspace = true
 serde.workspace = true

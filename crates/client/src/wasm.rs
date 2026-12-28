@@ -104,6 +104,13 @@ impl JsVerifiedNode {
         self.0.identity_json()
     }
 
+    /// True when the node stores its log in this bucket under Object Lock (see
+    /// [`crate::VerifiedNode::keeps_log_in`]).
+    #[wasm_bindgen(js_name = keepsLogIn)]
+    pub fn keeps_log_in(&self, region: String, bucket: String, account: String) -> bool {
+        self.0.keeps_log_in(region, bucket, account)
+    }
+
     /// For a node verified as a successor: the release it succeeds.
     #[wasm_bindgen(getter, js_name = successorOf)]
     pub fn successor_of(&self) -> Option<String> {

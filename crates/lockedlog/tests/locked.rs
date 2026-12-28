@@ -1,0 +1,542 @@
+//! A node whose log goes to a bucket: a store in memory stands in for S3, and a transport that
+//! answers like S3 stands in for the network.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use engine::call::Body;
+use engine::egress::{ClientIdentity, Transport};
+use engine::fields::Fields;
+use engine::grant::{GrantTerms, LogBucket};
+use engine::keys::{CallerKey, DeviceKey, NodeKey, UserKey};
+use engine::log::{ChainVerifier, Event, KeyRecord, LogSink, OwnerCopy, SignedEntry};
+use engine::node::{Node, Successor, SystemClock};
+use engine::policy::{Caller, Destination, FieldSpec, Input, Operation, Policy, RawInput};
+use engine::record::Record;
+use lockedlog::{Bucket, Credentials, Error, Lock, LockedSink, ObjectStore};
+use server::Sink;
+
+/// The objects of a bucket, by key.
+#[derive(Default)]
+struct Objects {
+    held: Mutex<BTreeMap<String, (Vec<u8>, Lock)>>,
+    down: AtomicBool,
+    /// Stores the object, and fails all the same: the answer was lost.
+    silent: AtomicBool,
+    delay: Duration,
+    writes: AtomicUsize,
+}
+
+impl ObjectStore for Objects {
+    fn put(&self, key: &str, body: &[u8], lock: Lock) -> Result<(), Error> {
+        thread::sleep(self.delay);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        let down = || Error::Refused {
+            status: 503,
+            code: "SlowDown".into(),
+        };
+        if self.down.load(Ordering::SeqCst) {
+            return Err(down());
+        }
+        let before = self
+            .held
+            .lock()
+            .unwrap()
+            .insert(key.into(), (body.to_vec(), lock));
+        // A repeated write has the same content: a reader never sees two histories.
+        assert!(before.is_none_or(|(old, _)| old == body), "{key} changed");
+        if self.silent.load(Ordering::SeqCst) {
+            return Err(down());
+        }
+        Ok(())
+    }
+}
+
+impl Objects {
+    fn entries(&self) -> Vec<SignedEntry> {
+        let held = self.held.lock().unwrap();
+        held.iter()
+            .filter(|(key, _)| key.contains("/entries/"))
+            .flat_map(|(_, (body, lock))| {
+                assert_eq!(*lock, Lock::Compliance);
+                body.split(|b| *b == b'\n')
+                    .filter(|line| !line.is_empty())
+                    .map(|line| serde_json::from_slice(line).unwrap())
+                    .collect::<Vec<SignedEntry>>()
+            })
+            .collect()
+    }
+}
+
+/// The copy on the host.
+#[derive(Clone, Default)]
+struct HostCopy(Arc<Mutex<Vec<SignedEntry>>>, Arc<AtomicBool>);
+
+impl LogSink for HostCopy {
+    fn append(&mut self, entry: &SignedEntry) -> engine::Result<()> {
+        // It keeps the entry, but says so only when it is well.
+        self.0.lock().unwrap().push(entry.clone());
+        if self.1.load(Ordering::SeqCst) {
+            return Err(engine::Error::LogUnconfirmed);
+        }
+        Ok(())
+    }
+
+    fn put_key(&mut self, _: &KeyRecord) -> engine::Result<()> {
+        Ok(())
+    }
+}
+
+impl Sink for HostCopy {
+    fn confirmed(&self) -> u64 {
+        self.0.lock().unwrap().len() as u64
+    }
+
+    fn stored(&mut self) -> Option<Option<SignedEntry>> {
+        Some(self.0.lock().unwrap().last().cloned())
+    }
+}
+
+struct NoNetwork;
+
+impl Transport for NoNetwork {
+    fn send(
+        &mut self,
+        _: &Destination,
+        _: Option<&ClientIdentity>,
+        _: &[u8],
+        _: usize,
+    ) -> engine::Result<Vec<u8>> {
+        panic!("a derivation sends nothing")
+    }
+}
+
+fn node(objects: &Arc<Objects>, copy: HostCopy) -> Node<LockedSink<HostCopy>, SystemClock> {
+    let key = NodeKey::generate();
+    let store: Arc<dyn ObjectStore> = Arc::clone(objects) as _;
+    let sink = LockedSink::start(store, key.public(), copy).unwrap();
+    Node::new(key, sink, SystemClock).with_log_bucket(bucket().id())
+}
+
+fn bucket() -> LogBucket {
+    "ap-northeast-2/123456789012/credentials-log"
+        .parse()
+        .unwrap()
+}
+
+struct Owner {
+    device: DeviceKey,
+    user_key: UserKey,
+    app: CallerKey,
+    record: Record,
+}
+
+fn owner(name: &str) -> Owner {
+    let (device, user_key, app) = (
+        DeviceKey::generate(),
+        UserKey::generate(),
+        CallerKey::generate(),
+    );
+    let policy = Policy::new()
+        .with_field(FieldSpec::secret("key"))
+        .with_operation(
+            Operation::derive("mac", "{{ hex(hmac_sha256(key, $input)) }}").input(Input::Raw(
+                RawInput {
+                    max_len: Some(256),
+                    pattern: None,
+                },
+            )),
+        )
+        .with_caller(Caller::new("app", app.public(), ["mac"]));
+    let mut values = Fields::new();
+    values.insert("key", vec![7; 32]).unwrap();
+    let policy = device.sign_policy(policy).unwrap();
+    let record = Record::seal(&user_key, "mac", name, policy, &values).unwrap();
+    Owner {
+        device,
+        user_key,
+        app,
+        record,
+    }
+}
+
+fn grant<S: LogSink>(node: &Node<S, SystemClock>, who: &Owner) -> engine::Result<()> {
+    let terms = GrantTerms::new(&who.record.owner, Duration::from_secs(3600)).pin(&who.record);
+    node.grant(&who.device.grant(&who.user_key, &node.identity(), terms)?)
+}
+
+fn mac<S: LogSink>(node: &Node<S, SystemClock>, who: &Owner) -> engine::Result<()> {
+    let call = who.app.sign_call(
+        "app",
+        &node.public_key(),
+        who.record.clone(),
+        "mac",
+        Body::derive(b"hi"),
+    )?;
+    node.run(&call, &mut NoNetwork).result.map(|_| ())
+}
+
+/// What the server does before each act.
+fn reconcile<S: Sink>(node: &Node<S, SystemClock>) -> bool {
+    if node.is_halted()
+        && let Some(stored) = node.with_sink(|s| s.stored())
+    {
+        node.reconcile(stored.as_ref()).unwrap();
+    }
+    !node.is_halted()
+}
+
+fn until(ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ready() {
+        assert!(Instant::now() < deadline, "it does not happen");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn entries_are_locked_before_the_act_and_the_owner_reads_them_without_the_node() {
+    let objects = Arc::new(Objects::default());
+    let copy = HostCopy::default();
+    let node = node(&objects, copy.clone());
+    let (alice, bob) = (owner("alice"), owner("bob"));
+    for who in [&alice, &bob] {
+        grant(&node, who).unwrap();
+        mac(&node, who).unwrap();
+    }
+    grant(&node, &alice).unwrap();
+    let head = node.checkpoint().unwrap();
+    let public = node.public_key();
+    drop(node);
+
+    let entries = objects.entries();
+    assert_eq!(entries, *copy.0.lock().unwrap());
+    let mut chain = ChainVerifier::new(public);
+    for entry in &entries {
+        chain.push(entry).unwrap();
+    }
+    chain.matches(&head).unwrap();
+
+    // The user key alone finds and opens the copy of the log key; one copy per user key.
+    let held = objects.held.lock().unwrap();
+    assert_eq!(held.keys().filter(|k| k.contains("/owners/")).count(), 2);
+    let name = OwnerCopy::name_for(&alice.user_key, &public).unwrap();
+    let key = format!(
+        "nodes/{}/owners/{}.json",
+        public.to_b64(),
+        engine::encoding::to_b64(&name)
+    );
+    let (body, lock) = &held[&key];
+    assert_eq!(*lock, Lock::None, "an owner's key can be erased");
+    let sealed: OwnerCopy = serde_json::from_slice(body).unwrap();
+    let reader = sealed.open(&alice.user_key, &public).unwrap();
+    assert_eq!(reader.owner(), "alice");
+    let own = reader.owner_entries(&entries).unwrap();
+    let events: Vec<_> = own.iter().map(|e| e.open().unwrap()).collect();
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|e| e.owner == "alice"));
+    assert!(matches!(events[1].event, Event::Derive { .. }));
+    assert!(sealed.open(&bob.user_key, &public).is_err());
+    assert!(
+        sealed
+            .open(&alice.user_key, &NodeKey::generate().public())
+            .is_err()
+    );
+}
+
+#[test]
+fn no_act_happens_while_the_bucket_does_not_answer_and_no_entry_is_lost() {
+    for lost_answer in [false, true] {
+        let objects = Arc::new(Objects::default());
+        let node = node(&objects, HostCopy::default());
+        let alice = owner("alice");
+        grant(&node, &alice).unwrap();
+        let fault = if lost_answer {
+            &objects.silent
+        } else {
+            &objects.down
+        };
+        fault.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            mac(&node, &alice),
+            Err(engine::Error::LogUnconfirmed)
+        ));
+        // The next acts are refused at once, not each after its own wait.
+        let start = Instant::now();
+        assert!(mac(&node, &alice).is_err());
+        assert!(!reconcile(&node));
+        assert!(node.checkpoint().is_err(), "no head of an unstored entry");
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        fault.store(false, Ordering::SeqCst);
+        until(|| reconcile(&node));
+        mac(&node, &alice).unwrap();
+        let head = node.checkpoint().unwrap();
+        // The entry of the refused act stays (its act did not happen); none is missing.
+        let mut chain = ChainVerifier::new(node.public_key());
+        for entry in &objects.entries() {
+            chain.push(entry).unwrap();
+        }
+        chain.matches(&head).unwrap();
+        assert_eq!(head.len, 3);
+    }
+}
+
+#[test]
+fn a_host_that_lost_its_answer_gets_each_entry_once() {
+    let objects = Arc::new(Objects::default());
+    let copy = HostCopy::default();
+    let node = node(&objects, copy.clone());
+    let alice = owner("alice");
+    copy.1.store(true, Ordering::SeqCst);
+    assert!(grant(&node, &alice).is_err());
+    copy.1.store(false, Ordering::SeqCst);
+    until(|| node.with_sink(|s| s.stored()).is_some());
+    grant(&node, &alice).unwrap();
+    assert_eq!(*copy.0.lock().unwrap(), objects.entries());
+}
+
+#[test]
+fn a_bucket_that_refuses_stops_the_start() {
+    let objects = Arc::new(Objects::default());
+    objects.down.store(true, Ordering::SeqCst);
+    let store: Arc<dyn ObjectStore> = objects;
+    let started = LockedSink::start(store, NodeKey::generate().public(), HostCopy::default());
+    assert!(started.is_err());
+}
+
+#[test]
+fn acts_side_by_side_share_a_write() {
+    const CALLS: usize = 64;
+    let objects = Arc::new(Objects {
+        delay: Duration::from_millis(40),
+        ..Objects::default()
+    });
+    let node = node(&objects, HostCopy::default());
+    let alice = owner("alice");
+    grant(&node, &alice).unwrap();
+    let before = objects.writes.load(Ordering::SeqCst);
+    let start = Instant::now();
+    thread::scope(|scope| {
+        for _ in 0..CALLS {
+            scope.spawn(|| mac(&node, &alice).unwrap());
+        }
+    });
+    let (took, writes) = (
+        start.elapsed(),
+        objects.writes.load(Ordering::SeqCst) - before,
+    );
+    println!("{CALLS} acts side by side: {took:?}, {writes} writes of 40 ms");
+    assert!(writes < CALLS / 2, "{writes} writes for {CALLS} acts");
+    assert_eq!(objects.entries().len(), CALLS + 1);
+}
+
+#[test]
+fn a_node_does_not_hand_over_to_one_that_logs_elsewhere() {
+    let objects = Arc::new(Objects::default());
+    let old = node(&objects, HostCopy::default());
+    let alice = owner("alice");
+    grant(&old, &alice).unwrap();
+    let plain = Node::new(NodeKey::generate(), HostCopy::default(), SystemClock);
+    let to = |identity| Successor {
+        identity,
+        release: "v2".into(),
+        statement_sha256: [1; 32],
+    };
+    assert!(matches!(
+        old.hand_over(&to(plain.identity())),
+        Err(engine::Error::HandOverInvalid { .. })
+    ));
+    let new = node(&objects, HostCopy::default());
+    let hand_over = old.hand_over(&to(new.identity())).unwrap();
+    let taken = new.take_over(&old.public_key(), &hand_over).unwrap();
+    assert_eq!(taken.grants, 1);
+    mac(&new, &alice).unwrap();
+    // The new node keeps a copy of its own log key for the owner it took over.
+    let name = OwnerCopy::name_for(&alice.user_key, &new.public_key()).unwrap();
+    let name = engine::encoding::to_b64(&name);
+    let held = objects.held.lock().unwrap();
+    assert!(held.keys().any(|k| k.contains(&name)));
+}
+
+#[test]
+fn a_hand_over_the_bucket_did_not_confirm_ends_the_node_and_is_asked_for_again() {
+    let objects = Arc::new(Objects::default());
+    let old = node(&objects, HostCopy::default());
+    let alice = owner("alice");
+    grant(&old, &alice).unwrap();
+    let new = node(&objects, HostCopy::default());
+    let to = Successor {
+        identity: new.identity(),
+        release: "v2".into(),
+        statement_sha256: [1; 32],
+    };
+    objects.down.store(true, Ordering::SeqCst);
+    assert!(old.hand_over(&to).is_err());
+    assert!(old.is_handed_over());
+    assert!(old.hand_over(&to).is_err(), "still not stored");
+    objects.down.store(false, Ordering::SeqCst);
+    until(|| old.hand_over(&to).is_ok());
+    let entries: Vec<_> = objects.entries();
+    let ends = entries
+        .iter()
+        .filter_map(|e| e.open_content())
+        .filter(|c| matches!(c.event, Event::HandOver { .. }))
+        .count();
+    assert_eq!(ends, 1, "one hand-over entry, whatever was repeated");
+}
+
+/// Answers each request with the next of `answers`, and keeps the requests.
+#[derive(Clone)]
+struct Wire {
+    answers: Arc<Mutex<Vec<&'static str>>>,
+    requests: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl Transport for Wire {
+    fn send(
+        &mut self,
+        to: &Destination,
+        _: Option<&ClientIdentity>,
+        wire: &[u8],
+        _: usize,
+    ) -> engine::Result<Vec<u8>> {
+        self.requests.lock().unwrap().push((
+            format!("{}:{}", to.host, to.port),
+            String::from_utf8(wire.to_vec()).unwrap(),
+        ));
+        Ok(self.answers.lock().unwrap().remove(0).as_bytes().to_vec())
+    }
+}
+
+const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+const DENIED: &str =
+    "HTTP/1.1 403 Forbidden\r\nContent-Length: 38\r\n\r\n<Error><Code>ExpiredToken</Code></Erro";
+const FOUND: &str = "HTTP/1.1 204 No Content\r\n\r\n";
+
+fn s3(answers: &[&'static str], expires_ms: Option<u64>) -> (Bucket<Wire>, Wire, Arc<AtomicUsize>) {
+    let wire = Wire {
+        answers: Arc::new(Mutex::new(answers.to_vec())),
+        requests: Arc::default(),
+    };
+    let fetched = Arc::new(AtomicUsize::new(0));
+    let (made, count) = (wire.clone(), Arc::clone(&fetched));
+    let store = Bucket::new(
+        bucket(),
+        move || made.clone(),
+        || Some(1_798_761_599_000),
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(Credentials {
+                access_key_id: "AKIA1".into(),
+                secret_access_key: "s".into(),
+                session_token: "session".into(),
+                expires_ms,
+            })
+        },
+    )
+    .unwrap();
+    (store, wire, fetched)
+}
+
+#[test]
+fn a_write_names_its_lock_and_its_owner() {
+    let (store, wire, fetched) = s3(&[OK, OK], None);
+    store
+        .put("nodes/a/x.json", b"{}", Lock::Compliance)
+        .unwrap();
+    store.put("nodes/a/y.json", b"{}", Lock::None).unwrap();
+    assert_eq!(fetched.load(Ordering::SeqCst), 1);
+    let requests = wire.requests.lock().unwrap();
+    let (to, locked) = &requests[0];
+    assert_eq!(to, "s3.ap-northeast-2.amazonaws.com:443");
+    assert!(locked.starts_with("PUT /credentials-log/nodes/a/x.json HTTP/1.1\r\n"));
+    for header in [
+        "x-amz-object-lock-mode: COMPLIANCE\r\n",
+        "x-amz-object-lock-retain-until-date: 2027-12-31T23:59:59Z\r\n",
+        "x-amz-expected-bucket-owner: 123456789012\r\n",
+        "x-amz-server-side-encryption: AES256\r\n",
+        "x-amz-security-token: session\r\n",
+        "content-length: 2\r\n",
+    ] {
+        assert!(locked.contains(header), "{header}{locked}");
+    }
+    assert!(locked.contains("x-amz-object-lock-mode;x-amz-object-lock-retain-until-date;"));
+    assert!(locked.ends_with("\r\n\r\n{}"));
+    assert!(!requests[1].1.contains("object-lock"));
+}
+
+#[test]
+fn only_the_status_200_confirms_a_write() {
+    // Refused credentials are replaced once.
+    let (store, _, fetched) = s3(&[DENIED, OK], None);
+    store.put("a", b"", Lock::Compliance).unwrap();
+    assert_eq!(fetched.load(Ordering::SeqCst), 2);
+
+    let (store, wire, _) = s3(&[DENIED, DENIED], None);
+    let refused = store.put("a", b"", Lock::Compliance);
+    assert!(
+        matches!(&refused, Err(Error::Refused { status: 403, code }) if code == "ExpiredToken"),
+        "{refused:?}"
+    );
+    assert_eq!(wire.requests.lock().unwrap().len(), 2);
+
+    let (store, _, _) = s3(&[FOUND, FOUND], None);
+    assert!(store.put("a", b"", Lock::Compliance).is_err());
+}
+
+#[test]
+fn credentials_about_to_end_are_replaced() {
+    const NOW: u64 = 1_798_761_599_000;
+    const FIVE_MINUTES: u64 = 300_000;
+    for (expires, fetches) in [(NOW + FIVE_MINUTES, 2), (NOW + FIVE_MINUTES + 1, 1)] {
+        let (store, _, fetched) = s3(&[OK, OK], Some(expires));
+        store.put("a", b"", Lock::Compliance).unwrap();
+        store.put("a", b"", Lock::Compliance).unwrap();
+        assert_eq!(fetched.load(Ordering::SeqCst), fetches);
+    }
+}
+
+#[test]
+fn a_bucket_is_named_completely() {
+    let parse = |text: &str| text.parse::<LogBucket>();
+    assert!(parse("us-east-1/123456789012/abc").is_ok());
+    for bad in [
+        "us-east-1/123456789012",
+        "us-east-1/123456789012/abc/d",
+        "us-east-1/12345678901/abc",
+        "us-east-1/123456789012/ab",
+        "us-east-1/123456789012/a..b",
+        "us-east-1/123456789012/-ab",
+        "us-east-1/123456789012/Abc",
+        "evil.com#/123456789012/abc",
+        "/123456789012/abc",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    assert!(parse(&format!("us-east-1/123456789012/{}", "a".repeat(63))).is_ok());
+    assert!(parse(&format!("us-east-1/123456789012/{}", "a".repeat(64))).is_err());
+
+    // The attestation covers the bucket, and a node without one keeps the value it had.
+    let node = Node::new(NodeKey::generate(), HostCopy::default(), SystemClock);
+    let plain = node.identity();
+    assert!(
+        !serde_json::to_string(&plain)
+            .unwrap()
+            .contains("log_bucket")
+    );
+    let named = node.with_log_bucket(bucket().id()).identity();
+    assert_ne!(plain.report_data(), named.report_data());
+    let elsewhere: LogBucket = "us-east-1/123456789012/credentials-log".parse().unwrap();
+    assert_ne!(bucket().id(), elsewhere.id());
+}
