@@ -75,6 +75,12 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- The search for secrets in a response decodes up to three layers of percent escapes, JSON
+  string escapes and HTML or XML character references, in any order, and finds a secret (or its
+  base64 or hex) under them; also a secret stripped of the spaces around it or read as ISO
+  8859-1. Of 17 such forms the search before missed 14. A stream holds back fewer bytes: one
+  less than the longest form, not six times that, where the response has no escapes.
+  `Scrubber::hold` says that number.
 - One owner no longer stops the others (#69): it runs at most half of the calls and keeps at
   most half of the streams open (`Node::with_shares`, `server::Options::shares`, `credentials
   serve --owner-threads --owner-streams`), past that `calls_full` or `streams_full` (429).

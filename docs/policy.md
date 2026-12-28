@@ -1333,10 +1333,10 @@ not matter), and the body only as `body` says:
 redacted and searched for secrets.
 
 A streamed body is searched as it passes: the node holds back the last bytes of what it
-has read (one less than the longest form of a secret it searches for, times six for JSON
-escapes), so a secret split across chunks, in any form the search knows (raw, Base64 in both
-alphabets, JSON-escaped, percent-encoded, hex in both cases, and `\u00XX` escapes), is found
-before any byte of it leaves. A secret found mid-stream ends the stream; what was already
+has read (one less than the longest form of a secret it searches for, and more where the body
+is full of escapes), so a secret split across chunks, in any form the search knows (raw, Base64
+in both alphabets, hex in both cases, each under up to three layers of percent, JSON and HTML
+escapes), is found before any byte of it leaves. A secret found mid-stream ends the stream; what was already
 handed on held none of it. A captured secret in a streamed body ends it too, since it cannot be
 redacted in place. The status and the listed headers go first, the body in parts, then the
 listed trailers.

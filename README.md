@@ -700,10 +700,11 @@ explains each.
   whoever runs it can read its memory. A Nitro node has no sealed storage: a restart is a new
   node, and owners grant again.
 - **Reflection search finds known encodings only**: raw, base64 (both alphabets, also inside
-  a longer base64 value), percent (either case, `+` for spaces), JSON, hex (any case), and
-  escaped JSON strings. A server that splits, compresses in its own way or
-  encrypts a secret it echoes is not caught. Secret fields of 4 to 7 bytes are searched raw
-  only, and their bytes appearing by chance drop the response.
+  a longer base64 value) and hex (any case), each of them and the secret itself also under up
+  to three layers of percent escapes, JSON string escapes and HTML or XML character
+  references, in any order. A server that splits, compresses in its own way or
+  encrypts a secret it echoes is not caught. Secret fields of 4 to 7 bytes are not searched in
+  base64 or hex, and their bytes appearing by chance drop the response.
 - **TLS reads take time to decide.** A caller's delimiter never ends a read inside an echoed
   secret, but deciding takes longer next to one, and the caller sees the time of its call
   ([threat model](docs/threat-model.md)).
