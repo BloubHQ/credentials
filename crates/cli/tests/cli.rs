@@ -1046,7 +1046,7 @@ fn connections_beyond_the_cap_are_refused() {
         None,
         &["--max-connections", "2"],
     );
-    let slow: Vec<TcpStream> = (0..2).map(|_| slow_client(port)).collect();
+    let mut slow: Vec<TcpStream> = (0..2).map(|_| slow_client(port)).collect();
     // The server counts a connection once it has accepted it; on a loaded host that can take
     // longer than a fixed pause, so the check is repeated until the cap is reached.
     // A probe waits up to 3 s for its answer (a loaded host answers late) but never past the
@@ -1062,6 +1062,9 @@ fn connections_beyond_the_cap_are_refused() {
         if probe(deadline) == Some(503) {
             break;
         }
+        // The connection that found the server up may still have been open when these came, so
+        // that one of them was refused: another takes its place.
+        slow.push(slow_client(port));
         std::thread::sleep(Duration::from_millis(100));
     }
     drop(slow);
