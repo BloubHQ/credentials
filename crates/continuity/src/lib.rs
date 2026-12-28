@@ -20,8 +20,9 @@
 //! With the `testing` feature, the `testing` module makes test roots (Nitro and Sigstore) at run time,
 //! for tests only.
 
-mod der;
 #[doc(hidden)]
+pub mod approval;
+mod der;
 pub mod fuzzing;
 pub mod protocol;
 pub mod release;
@@ -62,6 +63,9 @@ pub enum Error {
         /// The oldest release accepted.
         minimum: String,
     },
+    /// No release key approved the release ([`approval`]).
+    #[error("release not approved: {0}")]
+    NotApproved(&'static str),
     /// The statement hands over to a release that is not newer.
     #[error("downgrade refused: {from} to {to}")]
     Downgrade {

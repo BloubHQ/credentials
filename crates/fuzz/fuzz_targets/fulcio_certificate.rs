@@ -11,6 +11,7 @@ fuzz_target!(|data: &[u8]| {
     fuzzing::certificate(data);
     fuzzing::rekord_body(data);
     if let Ok(note) = std::str::from_utf8(data) {
+        fuzzing::approval(note);
         fuzzing::checkpoint(note, 7, &[0; 32]);
     }
 });

@@ -483,7 +483,10 @@ With the last two options (`client::verify_release` in an app) the owner needs n
 trusts: each release from the first after v0.1.0-rc.3 publishes `measurements.sigstore.json`,
 and the measurements count only if the release workflow of this repository signed them at the
 tag they name and the signature is in Rekor. Anyone may hand the files over, the operator too;
-the owner chooses the oldest release it accepts.
+the owner chooses the oldest release it accepts. A release can carry a second signature, by a key
+kept away from GitHub (`--approval measurements.approval`): builds with a release key compiled in
+ask for it, for a grant and for a hand-over. There is none yet; see
+[approving a release](docs/operations.md#approving-a-release).
 
 `attest::verify` (and both commands) refuse the document unless:
 

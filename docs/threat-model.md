@@ -52,7 +52,7 @@ What the engine protects, against whom, under which assumptions, and what is lef
 | Operator swaps in an older record (narrower policy undone, revoked token back) | Generations in the AEAD; node floors; pins in grants and `Node::pin`; unpinned records refused | `record`, `node` |
 | Operator impersonates a node: hands the owner an identity whose seal key it holds outside the enclave | The grant is sealed only after the attestation document verifies (chain to the pinned AWS Nitro root at the document's time, ES384 signature, the owner's fresh nonce) and its `user_data` equals `report_data()` of that identity; a document of another node, or replayed from an earlier request, is refused. In the `client` crate a grant takes only a `VerifiedNode`, which only the attestation check makes, from a nonce the app drew itself, used once, within five minutes | `attest`, `cli`, `client` |
 | Operator runs the node in a debug enclave, whose memory the host can read | A document with PCR0, PCR1 and PCR2 all zero is refused even when the owner lists zero measurements | `attest` |
-| Operator runs an old or unknown release (a build with a known flaw, or its own build) | PCR0–2 must equal one entry of the owner's `measurements.json`; the owner drops a release from the list to refuse it. With `client::verify_release` the release workflow must have signed them and Rekor logged it, and the owner sets the oldest release | `attest`, `continuity` |
+| Operator runs an old or unknown release (a build with a known flaw, or its own build) | PCR0–2 must equal one entry of the owner's `measurements.json`; the owner drops a release from the list to refuse it. With `client::verify_release` the release workflow must have signed them and Rekor logged it, and the owner sets the oldest release; once a release key is compiled in, a person must have approved the release with it too | `attest`, `continuity` |
 | Operator reads a grant in transit | HPKE to the node's seal key; the key is bound to the attested identity | `grant` |
 | Operator replays a stored grant after a revocation | Issue time within ±5 min and newer than the owner's last grant, revocation or device change (restored from the log); after a restart, nothing issued before the node started is accepted | `node` |
 | Operator restarts the node with a cut log to forget revocations, devices and floors | Grants and calls made before the restart are refused, so stored ones cannot be replayed; `Node::restore_anchored` refuses a log shorter than the last checkpoint the platform kept out of the operator's reach; `credentials serve --log-bucket` adds what an older copy of the log lacks from the locked bucket (tested: a retired device stays retired) | `node`, `lockedlog` |
@@ -402,7 +402,13 @@ These remain by design; each is listed in the README.
   workflow of this repository at a new tag (a maintainer, or anyone who takes over the
   repository or GitHub Actions) can sign a successor statement, or measurements, for its build; a compromised
   Fulcio could issue a certificate for that identity (the certificate's SCTs are not checked;
-  the Rekor inclusion makes such a statement public). Owners who do not accept this grant with
+  the Rekor inclusion makes such a statement public). A release key closes this for the nodes and
+  apps that have it compiled in: a release then needs the signature of a person too, by a key
+  GitHub never sees (`docs/operations.md`, "Approving a release"). **There is no key yet**, so
+  today it stays open. Not covered with one: whoever installs an app or starts a node for the
+  first time from a repository taken over, a person who approves a commit without reading it, and
+  the programs themselves (the approval is of the enclave measurements, not of the `credentials`
+  binaries or the client packages). Owners who do not accept this grant with
   `grant_without_successor`. The compiled Sigstore trust root is the public instance's (from its
   TUF repository on 2026-11-26); a change of Sigstore's roots needs a new release, and only its
   Rekor v1 log is read.

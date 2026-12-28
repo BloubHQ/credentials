@@ -96,6 +96,7 @@ fn release(
     let release = SignedRelease {
         measurements: &bytes,
         bundle: &bundle,
+        approval: None,
         minimum,
     };
     let (trust, roots) = (w.sigstore.trust_root(), [w.nitro.root()]);
@@ -146,6 +147,7 @@ fn measurements_nobody_signed_are_no_release() {
         let release = SignedRelease {
             measurements: bytes,
             bundle: &bundle,
+            approval: None,
             minimum: "v0.1.0",
         };
         let (trust, roots) = (sigstore.trust_root(), [w.nitro.root()]);
@@ -266,6 +268,7 @@ fn downgrades_unlisted_images_and_forged_statements_are_refused() {
         Arc::clone(&n),
         signed.statement.clone(),
         serde_json::to_vec(&signed.bundle).unwrap(),
+        None,
         "v1.0.0".into(),
         serde_json::to_string(&w.node.identity()).unwrap(),
         None,
@@ -550,4 +553,51 @@ fn a_grant_to_one_of_several_nodes_says_how_many() {
     }
     let sealed: SealedGrant = serde_json::from_str(&grant(64).unwrap()).unwrap();
     w.node.grant(&sealed).unwrap();
+}
+
+/// GitHub taken over: the workflow signed measurements nobody approved.
+#[test]
+fn an_app_with_a_release_key_takes_approved_releases_only() {
+    use continuity::testing::TestApprover;
+    let w = world();
+    let (v1, v2) = (measurement("v1.0.0", 1), measurement("v1.1.0", 2));
+    let person = TestApprover::new(7);
+    let mut trust = w.sigstore.trust_root();
+    trust.keys = person.keys();
+    let identity = WorkflowIdentity::release_workflow();
+    let bytes = serde_json::to_vec(&v2).unwrap();
+    let bundle = w
+        .sigstore
+        .sign(&bytes, &TestSigner::release(&identity, "v1.1.0"));
+    let data = w.node.identity().report_data();
+    let first = |approval: Option<&str>| {
+        let n = nonce();
+        let document = w.nitro.document(&v2, &data, &n.bytes());
+        let release = SignedRelease {
+            measurements: &bytes,
+            bundle: &bundle,
+            approval,
+            minimum: "v1.0.0",
+        };
+        let node = w.node.identity();
+        check_release(&document, &n, &release, node, &trust, &[w.nitro.root()])
+    };
+    let next = |approval: Option<String>| {
+        let n = nonce();
+        let document = w.nitro.document(&v2, &data, &n.bytes());
+        let mut signed = w.sigstore.statement(&identity, &v1, &v2);
+        signed.approval = approval;
+        let node = w.node.identity();
+        let roots = [w.nitro.root()];
+        check_successor(&document, &n, &signed, "v1.0.0", node, &trust, &roots)
+    };
+    let other = person.approve(&v1);
+    for approval in [None, Some(other), Some("x".into())] {
+        assert_eq!(release_reason(first(approval.as_deref())), "not_approved");
+        assert_eq!(reason(next(approval)), "not_approved");
+    }
+    // One approval serves both.
+    let approval = person.approve(&v2);
+    first(Some(&approval)).unwrap();
+    next(Some(approval)).unwrap();
 }

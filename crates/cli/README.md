@@ -161,7 +161,8 @@ credentials grant --device device.key --user-key user.key --node identity.json \
 
 Add `--measurements-bundle measurements.sigstore.json --minimum-release v1.2.0` (to `attest`
 too) to take the measurements from the release itself: they count only if the release workflow
-signed them and Rekor logged it, and the release is not older. Without them the file is what
+signed them and Rekor logged it, and the release is not older. Once a release key is compiled
+in, add `--approval measurements.approval` of the release as well. Without the bundle the file is what
 you trust, and `grant` says so.
 
 The first three options go together. The grant is made only if the document passes every check of
@@ -328,7 +329,8 @@ for `env:VAR` is set with `$env:HMAC_KEY = "..."`.
 | `approve --device F --node ID --pending P [--hash H] [--out\|--send]` | Without `--hash`: prints the lines of the summary of a waiting operation (stderr) and its hash (stdout), signs nothing, exits 6. With the hash printed: approves it (`POST /approve`), or refuses if the summary is another. A pending reply whose id is not its summary's, or a malformed summary, is refused. |
 | `serve --key F --log L [--listen A] [--anchor H] [--threads N] [--owner-threads N] [--streams N] [--owner-streams N] [--max-connections N] [--max-body BYTES]` | The node server. |
 | `host --enclave-cid CID --log-dir D [--listen A] [--allow HOST:PORT...] [--log-bucket REGION/ACCOUNT/BUCKET [--log-credentials CMD]] [--http-port P] [--egress-port P] [--log-port P] [--max-connections N] [--max-per-client N] [--proxy-protocol]` | The parent-instance side of a node in a Nitro Enclave (Linux only). |
-| `hand-over --from-cid CID (--to-cid CID \| --to HOST:PORT) [--statement S --bundle B]` | Hands the state of a running enclave over to another enclave, on this instance or another (Linux parent instance only). With the signed successor statement (`successor.json` and its Sigstore bundle `successor.sigstore.json`), to a newer release; without it, to the same image only. Both enclaves check each other's attestation; this command only carries the messages. |
+| `hand-over --from-cid CID (--to-cid CID \| --to HOST:PORT) [--statement S --bundle B [--approval A]]` | Hands the state of a running enclave over to another enclave, on this instance or another (Linux parent instance only). With the signed successor statement (`successor.json` and its Sigstore bundle `successor.sigstore.json`), to a newer release; without it, to the same image only. Both enclaves check each other's attestation; this command only carries the messages. |
+| `release approve --measurements M --bundle B --commit SHA --key K [--out A]` | The second signature of a release, for whoever keeps a release key: checks that the release workflow signed the measurements at that commit, and has `ssh-keygen` sign them. See [Approving a release](../../docs/operations.md#approving-a-release). |
 | `hand-over --to-cid CID --listen HOST:PORT` | On the other instance: takes the one connection of `--to` and carries it to the enclave that takes over. Let only the first instance reach the address. |
 | `node identity --key F \| --url U [--out ID]` | The node identity JSON. |
 | `verify LOG NODE_KEY [--head H] [--owner O] [--user-key F] [--json]` | Checks a node log offline (own exit codes 0, 1, 2). |

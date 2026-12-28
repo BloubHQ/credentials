@@ -30,12 +30,12 @@ Rust names; Swift and Kotlin use the same names in camel case (`verifyNode`), Ja
 | `Nonce::to_b64()`, `Nonce::bytes()` | `String`, bytes | The nonce to send: `GET /attestation?nonce=<to_b64()>` |
 | `verify_node(document, nonce, measurements_json, identity_json)` | `VerifiedNode` | Verifies the attestation document of the node and that it vouches for the identity |
 | `verify_attestation_reply(reply_json, nonce, measurements_json)` | `VerifiedNode` | The same, on the `{identity, document}` answer of `GET /attestation` |
-| `verify_release(document, nonce, measurements, bundle, minimum_release, identity_json, trusted_root_json?)` | `VerifiedNode` | The same, by the signed measurements of a release (`measurements.json`, `measurements.sigstore.json`), which must not be older than `minimum_release`: the app keeps no list of measurements |
+| `verify_release(document, nonce, measurements, bundle, approval?, minimum_release, identity_json, trusted_root_json?)` | `VerifiedNode` | The same, by the signed measurements of a release (`measurements.json`, `measurements.sigstore.json`), which must not be older than `minimum_release`: the app keeps no list of measurements. `approval` is its `measurements.approval`, asked for once a release key is compiled in |
 | `VerifiedNode::release()`, `module_id()`, `timestamp_ms()`, `verified_ms()`, `pcr(index)`, `identity_json()`, `log_key()` | | What the verified document states |
 | `grant(device_key, user_key, node: VerifiedNode, owner, valid_for_secs, pins_json)` | sealed grant JSON | Grants the node the user key; pins each record given. The node may hand the grant over to a node of a newer release signed by the release workflow |
 | `grant_as_one_of(..., nodes)` | sealed grant JSON | The same, by an owner that grants to `nodes` nodes (1 to 64): each enforces its part of the limits, so all together stay within them |
 | `grant_without_successor(...)` (same arguments) | sealed grant JSON | The same, but the grant never moves to a successor node |
-| `verify_successor(document, nonce, statement, bundle, previous_release, identity_json, trusted_root_json?)` | `VerifiedNode` | When the node the owner granted to is gone: verifies a node of a newer release against the signed successor statement of `previous_release` (`successor.json`, `successor.sigstore.json`) |
+| `verify_successor(document, nonce, statement, bundle, approval?, previous_release, identity_json, trusted_root_json?)` | `VerifiedNode` | When the node the owner granted to is gone: verifies a node of a newer release against the signed successor statement of `previous_release` (`successor.json`, `successor.sigstore.json`) |
 | `VerifiedNode::keeps_log_in(region, bucket, account)` | `Bool` | Whether the attested node stores its log in this S3 bucket under Object Lock before it acts; check it before every grant, to a successor too |
 | `VerifiedNode::successor_of()` | `String?` | The release a successor-verified node succeeds |
 | `regrant(device_key, user_key, node, owner, valid_for_secs, pins_json, policy: SuccessorPolicy, owner_approved, nodes)` | sealed grant JSON | Grants to a node from `verify_successor` if the owner's policy allows: `Automatic`, `AskOwner` (needs `owner_approved`), `Never`. `nodes` as in `grant_as_one_of`, 1 for one node |
@@ -225,8 +225,8 @@ which never holds a secret and may change.
 | `binding_mismatch` | The document verifies but its user data is not the report data of the identity |
 | `verification_expired` | The `VerifiedNode` is older than five minutes |
 | `refused` | The engine refused: a policy that breaks a rule, an invalid record, too many pins; or a re-grant the owner's policy does not allow |
-| `successor_refused` | A successor statement or its node was refused; `reason` names the check: `downgrade`, `not_for_this_release`, `signer_mismatch`, `chain_untrusted`, `signature_invalid`, `log_proof_invalid`, `bundle_invalid`, `trust_root_empty`, ... (a refused attestation of the node is `attestation_refused`) |
-| `release_refused` | The signed measurements of a release were refused; `reason` names the check: `release_too_old`, `measurements_invalid`, or one of `successor_refused` |
+| `successor_refused` | A successor statement or its node was refused; `reason` names the check: `downgrade`, `not_for_this_release`, `signer_mismatch`, `chain_untrusted`, `signature_invalid`, `log_proof_invalid`, `bundle_invalid`, `not_approved`, `trust_root_empty`, ... (a refused attestation of the node is `attestation_refused`) |
+| `release_refused` | The signed measurements of a release were refused; `reason` names the check: `release_too_old`, `measurements_invalid`, `not_approved`, or one of `successor_refused` |
 | `transfer_refused` | A wrong code or a changed message (with the attempts left), too many wrong codes, a transfer older than five minutes, or one already done |
 | `backup_refused` | Another backup key, another owner, or a changed blob |
 

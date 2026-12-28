@@ -419,6 +419,8 @@ credentials grant ... --node identity.json \
 
 使用最后两个选项（应用中为 `client::verify_release`）时，所有者无需自己维护可信列表：只有本仓库的发布工作流在
 对应标签上签名、且签名已记录在 Rekor 中的测量值才有效。文件可以由运营者提供，可接受的最旧版本由所有者决定。
+发布还可以附带第二个签名（`--approval measurements.approval`），由保存在 GitHub 之外的密钥生成；内置了发布密钥的构建在授权和
+节点交接时都会要求它。目前还没有登记密钥，参见[批准发布](../operations.md#approving-a-release)。
 
 `attest::verify`（以及这两个命令）会拒绝文档，除非：
 

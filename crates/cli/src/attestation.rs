@@ -69,6 +69,8 @@ pub struct Accepted<'a> {
     /// Its Sigstore bundle, and the oldest release accepted. Without them the file itself is
     /// what the owner trusts.
     pub signed: Option<(&'a Path, &'a str)>,
+    /// The approval of the release.
+    pub approval: Option<&'a Path>,
 }
 
 impl Accepted<'_> {
@@ -81,12 +83,24 @@ impl Accepted<'_> {
                 .map_err(|e| Failure::io(format!("cannot read {}: {e}", path.display())))
         };
         let (measurements, bundle) = (read(self.measurements)?, read(bundle)?);
+        let approval = self
+            .approval
+            .map(crate::release::read_approval)
+            .transpose()?;
+        let trust =
+            TrustRoot::production().map_err(|e| Failure::new(exit::OTHER, e.to_string()))?;
+        if trust.keys.is_empty() {
+            eprintln!(
+                "note: no release key is compiled in: only GitHub says that this is a release"
+            );
+        }
         let verified = Bundle::from_json(&bundle).and_then(|bundle| {
             continuity::verify_measurements(
                 &measurements,
                 &bundle,
+                approval.as_deref(),
                 minimum,
-                &TrustRoot::production()?,
+                &trust,
                 &WorkflowIdentity::release_workflow(),
             )
         });

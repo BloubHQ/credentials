@@ -13,6 +13,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let trust = TrustRoot {
+        keys: Default::default(),
         authorities: vec![Authority {
             root: vec![0x30, 0x00],
             intermediates: Vec::new(),

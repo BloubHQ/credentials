@@ -556,6 +556,7 @@ dependencies = [
  "base64",
  "ciborium",
  "continuity",
+ "ed25519-dalek",
  "engine",
  "getrandom 0.4.3",
  "p256",

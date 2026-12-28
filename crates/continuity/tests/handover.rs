@@ -240,6 +240,7 @@ fn forged_statements_are_refused() {
         let forged = SignedStatement {
             statement: bytes.clone(),
             bundle: s.sigstore.sign(&bytes, &signer),
+            approval: None,
         };
         assert!(
             matches!(refused(&s, &forged), Error::IdentityMismatch(_)),
@@ -298,9 +299,12 @@ fn forged_statements_are_refused() {
     let json = TrustRoot::from_json(s.sigstore.trusted_root_json().as_bytes()).unwrap();
     verify_statement(&good, &json, &identity()).unwrap();
     // The bundle survives its JSON form.
-    let again =
-        SignedStatement::from_files(&good.statement, &serde_json::to_vec(&good.bundle).unwrap())
-            .unwrap();
+    let again = SignedStatement::from_files(
+        &good.statement,
+        &serde_json::to_vec(&good.bundle).unwrap(),
+        None,
+    )
+    .unwrap();
     verify_statement(&again, &json, &identity()).unwrap();
     assert!(sigstore::Bundle::from_json(b"{}").is_err());
 }
@@ -802,4 +806,65 @@ fn a_node_is_closed_and_opened_over_the_link() {
             assert_eq!(close(&mut link, closed).unwrap(), 0);
         }
     });
+}
+
+/// GitHub taken over: the workflow signed a statement to a build nobody approved.
+#[test]
+fn a_node_with_a_release_key_hands_over_to_an_approved_release_only() {
+    use continuity::testing::TestApprover;
+    let s = setup();
+    grant(&s.old, "alice", true);
+    let person = TestApprover::new(7);
+    let good = s.sigstore.statement(&identity(), &s.v1, &s.v2);
+    let with = |approval: Option<String>| SignedStatement {
+        approval,
+        ..good.clone()
+    };
+    let keyed = |release: &str| {
+        let mut checks = checks(&s.nitro, &s.sigstore, release);
+        checks.trust.keys = person.keys();
+        checks
+    };
+    let refused = [
+        None,
+        // Of the release before, which was approved once,
+        Some(person.approve(&s.v1)),
+        // of the same names with other measurements,
+        Some(person.approve(&measurement("v1.1.0", 9))),
+        // or by somebody else.
+        Some(TestApprover::new(8).approve(&s.v2)),
+    ];
+    let old = Predecessor::new(keyed("v1.0.0"));
+    // A successor that asks for nothing, as the attacker's build would.
+    let lax = SuccessorSide::new(checks(&s.nitro, &s.sigstore, "v1.1.0"));
+    let strict = SuccessorSide::new(keyed("v1.1.0"));
+    let (runs_old, runs_new) = (s.nitro.enclave(&s.v1), s.nitro.enclave(&s.v2));
+    for approval in refused {
+        let signed = with(approval);
+        let challenge = old.challenge(&s.old, now()).unwrap();
+        let offer = strict.offer(&s.new, &runs_new, &challenge, (&signed).into(), now());
+        assert!(matches!(offer, Err(Error::NotApproved(_))));
+        let offer = lax
+            .offer(&s.new, &runs_new, &challenge, (&signed).into(), now())
+            .unwrap();
+        let package = old.hand_over(&s.old, &runs_old, &offer, (&signed).into(), now());
+        assert!(matches!(package, Err(Error::NotApproved(_))));
+        assert!(!s.old.is_handed_over());
+    }
+    // The approval travels with the statement.
+    let signed = serde_json::to_vec(&with(Some(person.approve(&s.v2)))).unwrap();
+    let signed: SignedStatement = serde_json::from_slice(&signed).unwrap();
+    let challenge = old.challenge(&s.old, now()).unwrap();
+    let offer = strict
+        .offer(&s.new, &runs_new, &challenge, (&signed).into(), now())
+        .unwrap();
+    let package = old
+        .hand_over(&s.old, &runs_old, &offer, (&signed).into(), now())
+        .unwrap();
+    strict
+        .take_over(&s.new, &package, (&signed).into(), now())
+        .unwrap();
+    // One without an approval is written as before, so an older node reads it.
+    let plain = serde_json::to_string(&good).unwrap();
+    assert!(!plain.contains("approval"));
 }

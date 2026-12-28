@@ -253,3 +253,51 @@ until owners grant to it.
   hand-over.
 - `GET /identity` names the node that answers. Apps compare it with the node they granted to.
 - Entries of type `use` without `done` near the end of the old log are the acts to look at.
+
+## Approving a release
+
+The release workflow signs what it built, so its signature says that GitHub ran it at a tag of
+this repository. Whoever takes over an account that may push tags gets that signature for code
+of theirs. A release key is the answer: a person signs each release a second time, with an
+OpenSSH key GitHub never sees. Nodes, the client library and `credentials` refuse a release
+without it, from the first build that has the public key on.
+
+**Set up**, once, on a machine of yours:
+
+```sh
+ssh-keygen -t ed25519 -f release-key -C "release key 1"      # give it a passphrase
+ssh-keygen -t ed25519 -f release-key-2 -C "release key 2"    # the spare
+```
+
+Add the two `.pub` lines to `crates/continuity/trust/release_keys`, and release. Keep the spare
+offline, somewhere else. Do not add either key to a GitHub account, and store neither in the
+repository or in the secrets of a workflow.
+
+**Each release** stays a draft until you approve it. In a clone you reviewed:
+
+```sh
+gh release download v1.2.0 --pattern 'measurements*'
+credentials release approve --measurements measurements.json \
+  --bundle measurements.sigstore.json --commit "$(git rev-parse 'v1.2.0^{commit}')" --key release-key
+gh release upload v1.2.0 measurements.approval
+gh release edit v1.2.0 --draft=false
+```
+
+`approve` checks the signature of the workflow and that the build is of the commit you name,
+prints what it signs and has `ssh-keygen` sign it. Name the commit from your own clone: a commit
+copied from the release page approves whatever is there. To be sure that the measurements are
+those of the commit, build it with `build/reproduce.sh` first.
+
+Whoever deploys the release gives the file on: `credentials hand-over ... --approval
+measurements.approval`, `credentials grant ... --approval measurements.approval`, `approval` of
+`client::verify_release` and `verify_successor`.
+
+**A new key.** A release is checked with the keys of the build that checks it. So put the new
+public key in, release that with an old key, and take the old key out in a later release.
+
+**A lost key**: approve with the spare, and release a new pair with it. With both lost, no
+release can be approved for the nodes and apps that are out: apps need an update from their
+store, nodes a new start, and owners grant again.
+
+**A stolen key** approves nothing alone: the signature of the workflow is needed too. Take it out
+in the next release, approved with the other one. Builds that are out go on taking it.

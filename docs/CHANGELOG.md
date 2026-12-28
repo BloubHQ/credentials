@@ -73,6 +73,14 @@ before 1.0, minor versions may break formats and APIs.
 - Limits of the host by client address (#69): `credentials host --max-per-client`, and
   `--proxy-protocol` to read the address a load balancer states (versions 1 and 2).
 
+- A second signature for releases, by a key kept away from GitHub: `credentials release approve`
+  has `ssh-keygen` sign the measurements of a release that its workflow signed. When a public key
+  is in `crates/continuity/trust/release_keys`, nodes, `client::verify_release`,
+  `client::verify_successor`, `credentials grant`, `attest` and `hand-over` (`--approval`) refuse
+  a release without it (`not_approved`), and the workflow leaves the release a draft. There is no
+  key yet, so nothing asks for it. **Breaking:** the two functions of the client take `approval`
+  after `bundle`. How to use it: `docs/operations.md`.
+
 ### Fixed
 
 - A write of log entries whose answer was lost is read back with a listing every S3 server

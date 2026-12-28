@@ -317,6 +317,12 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             flags=(--prerelease --latest=false)
           fi
+          # With a release key in the source, a person approves the release before anyone sees
+          # it (docs/operations.md, "Approving a release"): it stays a draft until then.
+          if grep -q '^ssh-' crates/continuity/trust/release_keys; then
+            flags+=(--draft)
+            echo "::notice::the release is a draft: approve it with credentials release approve, attach measurements.approval and publish it"
+          fi
           # The notes start with the measurements of the enclave image file; the generated
           # notes follow them.
           {

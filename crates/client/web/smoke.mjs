@@ -244,7 +244,7 @@ track("waiting operations");
 // Signed measurements without a bundle that is one are refused.
 assert.deepEqual(
   code(() =>
-    client.verifyRelease(new Uint8Array([0]), client.nonce(), new Uint8Array([123]), new Uint8Array([123]), "v1.0.0", identity),
+    client.verifyRelease(new Uint8Array([0]), client.nonce(), new Uint8Array([123]), new Uint8Array([123]), undefined, "v1.0.0", identity),
   ),
   ["release_refused", "bundle_invalid"],
 );
@@ -253,7 +253,7 @@ assert.deepEqual(
 const successorNonce = client.nonce();
 assert.deepEqual(
   code(() =>
-    client.verifySuccessor(new Uint8Array([0]), successorNonce, new Uint8Array([123]), new Uint8Array([123]), "v1.0.0", identity),
+    client.verifySuccessor(new Uint8Array([0]), successorNonce, new Uint8Array([123]), new Uint8Array([123]), undefined, "v1.0.0", identity),
   ),
   ["successor_refused", "bundle_invalid"],
 );

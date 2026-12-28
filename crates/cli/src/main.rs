@@ -16,6 +16,7 @@
 mod attestation;
 mod client;
 mod files;
+mod release;
 mod serve;
 mod stop;
 
@@ -129,6 +130,9 @@ enum Command {
     /// statement, of the same image without one. Both enclaves check each other's attestation;
     /// this program only carries the messages.
     HandOver(HandOverArgs),
+    /// Approves a release of this repository, for whoever keeps a release key.
+    #[command(subcommand)]
+    Release(ReleaseCommand),
     /// Has the node in an enclave start nothing new, and waits until no operation waits there
     /// for a code or an approval: before its enclave ends or it hands over.
     Drain(DrainArgs),
@@ -301,6 +305,10 @@ struct GrantArgs {
     /// The oldest release to accept, such as v1.2.0.
     #[arg(long, value_name = "RELEASE", requires = "measurements_bundle")]
     minimum_release: Option<String>,
+    /// The approval of the release (`measurements.approval`), a second signature by a key kept
+    /// away from GitHub: asked for once a release key is compiled in.
+    #[arg(long, value_name = "FILE", requires = "measurements_bundle")]
+    approval: Option<PathBuf>,
     /// Grant only if the attested node stores its log in this Amazon S3 bucket under Object
     /// Lock, given as region/account/bucket.
     #[arg(long, value_name = "REGION/ACCOUNT/BUCKET", requires = "attestation")]
@@ -341,6 +349,9 @@ struct HandOverArgs {
     /// Its Sigstore bundle (`successor.sigstore.json`).
     #[arg(long, value_name = "FILE", requires = "statement")]
     bundle: Option<PathBuf>,
+    /// The approval of the newer release (`measurements.approval` of its release).
+    #[arg(long, value_name = "FILE", requires = "statement")]
+    approval: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -354,6 +365,14 @@ struct DrainArgs {
     /// Has the node start new calls again, and does not wait.
     #[arg(long, conflicts_with = "timeout")]
     undo: bool,
+}
+
+#[derive(Subcommand)]
+enum ReleaseCommand {
+    /// Checks that the release workflow signed the measurements at the commit you name, shows
+    /// them, and signs them with `ssh-keygen`, which asks for the passphrase of the key. Attach
+    /// the file to the release as `measurements.approval`.
+    Approve(release::ApproveArgs),
 }
 
 #[derive(Subcommand)]
@@ -400,6 +419,10 @@ struct AttestArgs {
     /// The oldest release to accept, such as v1.2.0.
     #[arg(long, value_name = "RELEASE", requires = "measurements_bundle")]
     minimum_release: Option<String>,
+    /// The approval of the release (`measurements.approval`), a second signature by a key kept
+    /// away from GitHub: asked for once a release key is compiled in.
+    #[arg(long, value_name = "FILE", requires = "measurements_bundle")]
+    approval: Option<PathBuf>,
     /// The node identity JSON: also checks that the user data of the document is its report
     /// data, so the keys in it belong to the attested enclave.
     #[arg(long, value_name = "FILE")]
@@ -1076,6 +1099,7 @@ fn grant(args: &GrantArgs) -> Res<()> {
                     .measurements_bundle
                     .as_deref()
                     .zip(args.minimum_release.as_deref()),
+                approval: args.approval.as_deref(),
             };
             if accepted.signed.is_none() {
                 eprintln!(
@@ -1162,10 +1186,14 @@ fn hand_over(args: &HandOverArgs) -> Res<()> {
         std::fs::read(path).map_err(|e| Failure::io(format!("{}: {e}", path.display())))
     };
     let statement = match (&args.statement, &args.bundle) {
-        (Some(statement), Some(bundle)) => Some(
-            continuity::SignedStatement::from_files(&read(statement)?, &read(bundle)?)
-                .map_err(|e| Failure::usage(format!("{}: {e}", bundle.display())))?,
-        ),
+        (Some(statement), Some(bundle)) => {
+            let approval = args.approval.as_deref().map(release::read_approval);
+            let (statement, signed) = (read(statement)?, read(bundle)?);
+            Some(
+                continuity::SignedStatement::from_files(&statement, &signed, approval.transpose()?)
+                    .map_err(|e| Failure::usage(format!("{}: {e}", bundle.display())))?,
+            )
+        }
         _ => None,
     };
     match host::hand_over(from_cid, &to, statement.as_ref()) {
@@ -1552,6 +1580,7 @@ fn run(command: Command) -> Res<()> {
                     .measurements_bundle
                     .as_deref()
                     .zip(args.minimum_release.as_deref()),
+                approval: args.approval.as_deref(),
             },
             args.identity.as_deref(),
             args.log_bucket.as_ref(),
@@ -1631,6 +1660,7 @@ fn run(command: Command) -> Res<()> {
         Command::HandOver(args) => hand_over(&args),
         Command::Standby(command) => standby(&command),
         Command::Drain(args) => drain(&args),
+        Command::Release(ReleaseCommand::Approve(args)) => release::approve(&args),
         Command::Node(NodeCommand::Identity { key, url, out }) => {
             node_identity(key.as_deref(), url.as_deref(), out.as_deref())
         }

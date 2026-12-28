@@ -64,6 +64,7 @@ impl From<continuity::Error> for ClientError {
             continuity::Error::BundleInvalid(_) => "bundle_invalid",
             continuity::Error::MeasurementsInvalid(_) => "measurements_invalid",
             continuity::Error::ReleaseTooOld { .. } => "release_too_old",
+            continuity::Error::NotApproved(_) => "not_approved",
             _ => "statement_invalid",
         };
         ClientError::SuccessorRefused {
@@ -99,6 +100,7 @@ pub(crate) fn check_successor(
 pub(crate) struct SignedRelease<'a> {
     pub measurements: &'a [u8],
     pub bundle: &'a Bundle,
+    pub approval: Option<&'a str>,
     pub minimum: &'a str,
 }
 
@@ -116,6 +118,7 @@ pub(crate) fn check_release(
     let measurement = verify_measurements(
         release.measurements,
         release.bundle,
+        release.approval,
         release.minimum,
         trust,
         &WorkflowIdentity::release_workflow(),
@@ -143,15 +146,19 @@ fn release_refused(error: impl Into<ClientError>) -> ClientError {
 /// `measurements` and `bundle` are the `measurements.json` and `measurements.sigstore.json` a
 /// release publishes, and anyone may hand them over, the operator of the node too: they count
 /// only when the release workflow of this repository signed them at the tag they name and
-/// Rekor logged it. `minimum_release` is the oldest release the owner accepts, such as
+/// Rekor logged it. `approval` is the `measurements.approval` of the release: builds of this
+/// library with a release key compiled in refuse a release without it ([`continuity::approval`]).
+/// `minimum_release` is the oldest release the owner accepts, such as
 /// `v1.2.0`: raise it when a release fixes a flaw. `trusted_root_json` is as for
 /// [`verify_successor`]. The nonce is used up, even when the check fails.
 #[cfg_attr(not(target_arch = "wasm32"), uniffi::export)]
+#[allow(clippy::too_many_arguments)]
 pub fn verify_release(
     document: Vec<u8>,
     nonce: Arc<Nonce>,
     measurements: Vec<u8>,
     bundle: Vec<u8>,
+    approval: Option<String>,
     minimum_release: String,
     identity_json: String,
     trusted_root_json: Option<String>,
@@ -167,6 +174,7 @@ pub fn verify_release(
     let release = SignedRelease {
         measurements: &measurements,
         bundle: &bundle,
+        approval: approval.as_deref(),
         minimum: &minimum_release,
     };
     let roots = [attest::aws_root()];
@@ -175,7 +183,7 @@ pub fn verify_release(
 
 fn trust_root(trusted_root_json: Option<String>) -> Result<TrustRoot> {
     Ok(match trusted_root_json {
-        Some(json) => TrustRoot::from_json(json.as_bytes())?,
+        Some(json) => TrustRoot::updated(json.as_bytes())?,
         None => TrustRoot::production()?,
     })
 }
@@ -184,22 +192,25 @@ fn trust_root(trusted_root_json: Option<String>) -> Result<TrustRoot> {
 /// of the node the owner had granted to, [`VerifiedNode::release`]), when that node is gone.
 ///
 /// `statement` and `bundle` are the `successor.json` and `successor.sigstore.json` the newer
-/// release publishes; `document`, `nonce` and `identity_json` are as for
+/// release publishes, `approval` its `measurements.approval` (as for [`verify_release`]);
+/// `document`, `nonce` and `identity_json` are as for
 /// [`crate::verify_node`]. `trusted_root_json` replaces the Sigstore trust root compiled in
 /// (a `trusted_root.json` the app updated through Sigstore's TUF repository); leave it out
 /// to use the compiled one. The nonce is used up, even when the check fails.
 #[cfg_attr(not(target_arch = "wasm32"), uniffi::export)]
+#[allow(clippy::too_many_arguments)]
 pub fn verify_successor(
     document: Vec<u8>,
     nonce: Arc<Nonce>,
     statement: Vec<u8>,
     bundle: Vec<u8>,
+    approval: Option<String>,
     previous_release: String,
     identity_json: String,
     trusted_root_json: Option<String>,
 ) -> Result<Arc<VerifiedNode>> {
     let parsed = identity(&identity_json).and_then(|node| {
-        let signed = SignedStatement::from_files(&statement, &bundle)?;
+        let signed = SignedStatement::from_files(&statement, &bundle, approval)?;
         Ok((node, signed, trust_root(trusted_root_json)?))
     });
     let (node, signed, trust) = parsed.inspect_err(|_| {

@@ -245,11 +245,13 @@ pub fn grant_without_successor(
 /// [`crate::verify_release`]: a node of a signed release (`measurements.json`,
 /// `measurements.sigstore.json`) that is not older than `minimumRelease`.
 #[wasm_bindgen(js_name = verifyRelease)]
+#[allow(clippy::too_many_arguments)]
 pub fn verify_release(
     document: Vec<u8>,
     nonce: &JsNonce,
     measurements: Vec<u8>,
     bundle: Vec<u8>,
+    approval: Option<String>,
     minimum_release: String,
     identity_json: String,
     trusted_root_json: Option<String>,
@@ -259,6 +261,7 @@ pub fn verify_release(
         Arc::clone(&nonce.0),
         measurements,
         bundle,
+        approval,
         minimum_release,
         identity_json,
         trusted_root_json,
@@ -268,11 +271,13 @@ pub fn verify_release(
 /// [`crate::verify_successor`]: a node of a newer release, checked against the signed
 /// successor statement of `previousRelease` (`successor.json`, `successor.sigstore.json`).
 #[wasm_bindgen(js_name = verifySuccessor)]
+#[allow(clippy::too_many_arguments)]
 pub fn verify_successor(
     document: Vec<u8>,
     nonce: &JsNonce,
     statement: Vec<u8>,
     bundle: Vec<u8>,
+    approval: Option<String>,
     previous_release: String,
     identity_json: String,
     trusted_root_json: Option<String>,
@@ -282,6 +287,7 @@ pub fn verify_successor(
         Arc::clone(&nonce.0),
         statement,
         bundle,
+        approval,
         previous_release,
         identity_json,
         trusted_root_json,

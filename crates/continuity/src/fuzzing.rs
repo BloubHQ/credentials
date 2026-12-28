@@ -16,6 +16,11 @@ pub fn certificate(der: &[u8]) {
     }
 }
 
+/// Reads the approval of a release, and a list of release keys.
+pub fn approval(text: &str) {
+    crate::approval::fuzz(text);
+}
+
 /// Reads a checkpoint (signed note) of a tree of `size` leaves and root `root`, against a log
 /// key that is not valid (no signature verifies; every other check runs).
 pub fn checkpoint(note: &str, size: u64, root: &[u8; 32]) {
