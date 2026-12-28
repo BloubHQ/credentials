@@ -575,7 +575,8 @@ without it. The other buffers (streams, browser fills, the sandbox) are not yet 
 
 A restarted enclave is a new node, but a node does not have to lose its owners when a new
 release comes out: it hands its state to a node of the newer release (`docs/design.md`,
-section 10).
+section 10). How to stop, replace and recover a node step by step is in
+[docs/operations.md](docs/operations.md).
 
 ```sh
 nitro-cli run-enclave --eif-path enclave-v1.1.0.eif --cpu-count 2 --memory 1024 --enclave-cid 17

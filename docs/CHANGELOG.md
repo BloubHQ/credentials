@@ -25,6 +25,11 @@ before 1.0, minor versions may break formats and APIs.
 - Owners read their entries without the node: `log::OwnerCopy`, the owner's log key sealed to
   its user key (`LogSink::put_owner_copy`), and `credentials verify --user-key --owner-copy`.
 
+- Stopping without cutting a call (#71): on SIGTERM or SIGINT `credentials serve` and
+  `credentials host` take no new request (503, `draining`), answer those that run and exit, 0
+  when nothing was cut; `--drain-timeout`, 130 s by default. `Server::drain`,
+  `host::clients::Drain`; `host::run` takes what waits for the stop. A second signal ends them
+  at once. Unix only. The runbook is `docs/operations.md`.
 - Limits of the host by client address (#69): `credentials host --max-per-client`, and
   `--proxy-protocol` to read the address a load balancer states (versions 1 and 2).
 

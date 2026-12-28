@@ -28,6 +28,8 @@ It does three things, each on its own vsock port (the defaults match the enclave
   connection must then start with a PROXY protocol header (version 1 or 2), which states the
   client's address. It is believed, so nothing but the balancer may reach `--listen`. Like `serve`, it speaks plain HTTP:
   terminate TLS in front of it and limit who can connect.
+  On SIGTERM or SIGINT it takes no new connection, waits until neither a client nor the node
+  had a connection open for 2 seconds (`--drain-timeout`, 130 seconds at most) and exits.
 - **Egress relay** (vsock port `--egress-port`, 5001). The node sends `CONNECT host:port`; the
   host connects over TCP within 10 s and answers `OK`, or `ERR <reason>`, then copies bytes
   both ways (a connection silent for 130 s is closed). TLS ends inside the enclave, so the host

@@ -7,7 +7,8 @@
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The start of a version 2 header.
 const V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
@@ -26,12 +27,15 @@ pub enum Refused {
     Full,
     /// This client has as many open as one client may.
     Client,
+    /// The host is stopping.
+    Draining,
 }
 
 #[derive(Default)]
 struct Open {
     total: usize,
     clients: HashMap<IpAddr, usize>,
+    draining: bool,
 }
 
 /// The open connections.
@@ -57,9 +61,16 @@ impl Clients {
         })
     }
 
+    fn lock(&self) -> MutexGuard<'_, Open> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Counts a connection whose client is not known yet.
     pub fn accept(self: &Arc<Self>) -> Result<Counted, Refused> {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut open = self.lock();
+        if open.draining {
+            return Err(Refused::Draining);
+        }
         if open.total >= self.max {
             return Err(Refused::Full);
         }
@@ -68,6 +79,44 @@ impl Clients {
             clients: Arc::clone(self),
             address: None,
         })
+    }
+}
+
+/// How long nothing may be open before the host counts as drained: an act of the node whose
+/// client left ends with its last egress connection, then writes its last log entry.
+const QUIET: Duration = Duration::from_secs(2);
+/// How often a stopping host looks whether its connections ended.
+const DRAIN_POLL: Duration = Duration::from_millis(20);
+
+/// What a stopping host waits for.
+pub struct Drain {
+    /// The connections of clients.
+    pub clients: Arc<Clients>,
+    /// The connections the node opened through the host.
+    pub egress: Arc<Clients>,
+}
+
+impl Drain {
+    /// Takes no new client and waits at most `limit` until neither a client nor the node had a
+    /// connection open for two seconds. The node may still open connections meanwhile. Gives
+    /// the number still open.
+    pub fn drain(&self, limit: Duration) -> usize {
+        let start = Instant::now();
+        self.clients.lock().draining = true;
+        let mut quiet_since = None;
+        loop {
+            let clients = self.clients.lock().total;
+            let open = clients.saturating_add(self.egress.lock().total);
+            if open > 0 {
+                quiet_since = None;
+            } else if quiet_since.get_or_insert_with(Instant::now).elapsed() >= QUIET {
+                return 0;
+            }
+            if start.elapsed() >= limit {
+                return open;
+            }
+            std::thread::sleep(DRAIN_POLL);
+        }
     }
 }
 
@@ -81,11 +130,7 @@ impl Counted {
             return Ok(());
         }
         let client = client_of(address);
-        let mut open = self
-            .clients
-            .open
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut open = self.clients.lock();
         let count = open.clients.entry(client).or_insert(0);
         if *count >= most {
             return Err(Refused::Client);
@@ -98,11 +143,7 @@ impl Counted {
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        let mut open = self
-            .clients
-            .open
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut open = self.clients.lock();
         open.total = open.total.saturating_sub(1);
         if let Some(address) = self.address
             && let Some(count) = open.clients.get_mut(&address)
@@ -247,6 +288,32 @@ mod tests {
         assert_eq!(clients.accept().err(), Some(Refused::Full));
         drop(held);
         assert!(clients.accept().is_ok());
+    }
+
+    #[test]
+    fn a_stopping_host_waits_for_its_clients_and_for_the_node() {
+        let drain = Drain {
+            clients: Clients::new(4, None),
+            egress: Clients::new(usize::MAX, None),
+        };
+        let (client, egress) = (
+            drain.clients.accept().unwrap(),
+            drain.egress.accept().unwrap(),
+        );
+        assert_eq!(drain.drain(Duration::from_millis(30)), 2);
+        assert_eq!(drain.clients.accept().err(), Some(Refused::Draining));
+        // The node still reaches its destinations.
+        drop(drain.egress.accept().unwrap());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                drop(client);
+                std::thread::sleep(Duration::from_millis(100));
+                drop(egress);
+            });
+            let start = Instant::now();
+            assert_eq!(drain.drain(QUIET * 4), 0);
+            assert!(start.elapsed() >= QUIET + Duration::from_millis(100));
+        });
     }
 
     /// The address, and what is left of the stream.

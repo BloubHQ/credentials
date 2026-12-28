@@ -7,6 +7,8 @@
 
 use std::net::{TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use engine::Error;
 use engine::keys::NodeKey;
@@ -17,8 +19,12 @@ use server::{Options, Server};
 use transport::TlsTransport;
 
 use crate::files::{self, Failure, Res};
+use crate::stop::Stop;
 
 pub use server::{DEFAULT_MAX_BODY, DEFAULT_MAX_BUFFERED, DEFAULT_MAX_CONNECTIONS};
+
+/// How long a stop waits for what runs: a call may take 120 seconds in all.
+pub const DEFAULT_DRAIN_SECS: u64 = 130;
 
 /// A sink that stores nothing; for a node used only to compute its identity.
 pub struct NoSink;
@@ -39,6 +45,8 @@ pub struct Config {
     pub key: PathBuf,
     /// The JSONL log.
     pub log: PathBuf,
+    /// How long a stop waits for the requests that run.
+    pub drain_timeout: Duration,
     /// Address to listen on.
     pub listen: String,
     /// The checkpoint the log must reach.
@@ -79,6 +87,7 @@ fn warn_if_exposed(listen: &str) {
 
 /// Runs the node server until the process ends.
 pub fn serve(config: &Config) -> Res<()> {
+    let stop = Stop::hold()?;
     let key = node_key(&config.key)?;
     let (sink, stored) = FileSink::open(&config.log).map_err(|e| Failure::io(e.to_string()))?;
     let (entries, keys) = (&stored.entries, &stored.keys);
@@ -95,7 +104,7 @@ pub fn serve(config: &Config) -> Res<()> {
             config.log.display()
         ))
     })?;
-    let server = Server::new(
+    let server = Arc::new(Server::new(
         node,
         TlsTransport::new,
         Options {
@@ -108,7 +117,7 @@ pub fn serve(config: &Config) -> Res<()> {
             ..Options::default()
         },
         HeadFile(head_path(&config.log)),
-    );
+    ));
     server.checkpoint();
     warn_if_exposed(&config.listen);
     let listener = TcpListener::bind(config.listen.as_str())
@@ -121,6 +130,11 @@ pub fn serve(config: &Config) -> Res<()> {
         server.node().public_key().to_b64(),
         entries.len()
     );
+    let (draining, limit) = (Arc::clone(&server), config.drain_timeout);
+    std::thread::Builder::new()
+        .name("stop".into())
+        .spawn(move || stop.drain_and_exit(limit, |limit| draining.drain(limit)))
+        .map_err(|e| Failure::io(format!("cannot start a thread: {e}")))?;
     server.run(listener.incoming());
     Ok(())
 }

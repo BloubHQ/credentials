@@ -210,7 +210,7 @@ pub use linux::run;
 
 /// Runs the host program: only on the Linux parent instance of an enclave.
 #[cfg(not(target_os = "linux"))]
-pub fn run(_: &Config) -> Result<(), Error> {
+pub fn run(_: &Config, _: impl FnOnce(clients::Drain) + Send + 'static) -> Result<(), Error> {
     Err(Error::Unsupported)
 }
 
@@ -271,7 +271,7 @@ mod linux {
     use relay::{answer_tunnel, serve_log, splice};
     use transport::Socket;
 
-    use super::clients::{Clients, Refused, read_proxy_header};
+    use super::clients::{Clients, Drain, Refused, read_proxy_header};
     use super::{Config, Error, LogDir, allowed, allowed_datagrams};
 
     /// How long the relay waits to connect to a destination.
@@ -400,6 +400,10 @@ mod linux {
                 503,
                 br#"{"error":"too many connections; try again later","code":"unavailable"}"#,
             ),
+            Refused::Draining => (
+                503,
+                br#"{"error":"the host is stopping; it takes no new connection","code":"draining"}"#,
+            ),
             Refused::Client => (
                 429,
                 br#"{"error":"too many connections from this address","code":"rate_limited"}"#,
@@ -417,8 +421,15 @@ mod linux {
         read_proxy_header(client)
     }
 
-    /// Runs the host program until the TCP listener fails.
-    pub fn run(config: &Config) -> Result<(), Error> {
+    /// Runs the host program until the TCP listener fails. `stop` runs on a thread of its own:
+    /// it waits until the program is to end, drains it and ends it.
+    pub fn run(config: &Config, stop: impl FnOnce(Drain) + Send + 'static) -> Result<(), Error> {
+        let clients = Clients::new(config.max_connections, config.max_per_client);
+        let links = Clients::new(usize::MAX, None);
+        let drain = Drain {
+            clients: Arc::clone(&clients),
+            egress: Arc::clone(&links),
+        };
         let store = Arc::new(LogDir::new(&config.log_dir)?.with_bucket(config.log_bucket.clone()));
         let bind = |port: u32| {
             vsock::listen(port).map_err(|source| Error::Io {
@@ -453,8 +464,14 @@ mod linux {
         spawn("egress", move || {
             for link in egress_listener.incoming() {
                 let Ok(link) = link else { continue };
+                let Ok(counted) = links.accept() else {
+                    continue;
+                };
                 let allow = Arc::clone(&allow);
-                spawn("egress link", move || egress(Vsock(link), &allow));
+                spawn("egress link", move || {
+                    egress(Vsock(link), &allow);
+                    drop(counted);
+                });
             }
         });
 
@@ -468,7 +485,7 @@ mod linux {
             config.log_port,
             config.log_dir.display()
         );
-        let clients = Clients::new(config.max_connections, config.max_per_client);
+        spawn("stop", move || stop(drain));
         let proxied = config.proxy_protocol;
         let (cid, port) = (config.enclave_cid, config.http_port);
         for client in listener.incoming() {

@@ -463,7 +463,8 @@ curl -s "http://127.0.0.1:8700/attestation?nonce=$(head -c 32 /dev/urandom | bas
 ### 移交给新版本
 
 重启的 enclave 是一个新节点，但新版本发布时节点不必失去它的所有者：它把状态移交给更新版本的
-节点（`docs/design.md` 第 10 节）。
+节点（`docs/design.md` 第 10 节）。停止、更换和恢复节点的步骤见
+[docs/operations.md](../operations.md)（英文）。
 
 ```sh
 nitro-cli run-enclave --eif-path enclave-v1.1.0.eif --cpu-count 2 --memory 1024 --enclave-cid 17

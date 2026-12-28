@@ -418,6 +418,11 @@ Every error reply carries, besides `error` (a message for people, which may chan
   authorized only by what it carries (a sealed grant, a device signature, a signed call). It
   binds to `127.0.0.1:8700` by default and warns when it listens on anything else. TLS
   termination and limits on who may connect are the deployer's job.
+- **Stopping.** On SIGTERM or SIGINT the server answers new requests 503 (`draining`), closes
+  the streaming calls, waits for the requests that run, writes a checkpoint and exits: 0 when
+  nothing was cut, 5 when `--drain-timeout` (130 seconds) passed first. A second signal ends
+  it at once. Operations that wait for a code or an approval are lost. On Windows a stop is
+  not drained. See [docs/operations.md](../../docs/operations.md).
 - **Memory.** The binary installs a zeroizing global allocator, so freed buffers (TLS
   records, parsed keys) are erased.
 

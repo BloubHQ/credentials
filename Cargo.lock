@@ -486,6 +486,7 @@ dependencies = [
  "engine",
  "hmac",
  "host",
+ "nix",
  "relay",
  "serde",
  "serde_json",

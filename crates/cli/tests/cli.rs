@@ -1121,3 +1121,34 @@ fn help_lists_the_exit_codes() {
     assert!(ok(&["keygen", "--help"]).contains("icacls"));
     assert_eq!(run(&["no-such-command"]).status.code(), Some(2));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_signal_stops_the_server_once_its_requests_are_answered() {
+    let dir = temp_dir("stop");
+    let key = dir.join("node.key");
+    ok(&["keygen", "node", "--out", s(&key)]);
+    let port = free_port();
+    let log = dir.join("log.jsonl");
+    let mut server = start(&key, &log, port, None);
+    let pid = server.0.id().to_string();
+    // One request is on its way.
+    let running = slow_client(port);
+    std::thread::sleep(Duration::from_millis(300));
+    let sent = Command::new("kill").args(["-TERM", &pid]).status();
+    assert!(sent.unwrap().success());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(server.0.try_wait().unwrap().is_none(), "it did not wait");
+    // The client leaves: nothing runs any more.
+    drop(running);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = server.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the server did not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

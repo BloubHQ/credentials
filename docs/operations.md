@@ -1,0 +1,79 @@
+# Running a node: stopping, replacing, recovering
+
+What to do when a node must stop, and what is lost each time. The design behind it is in
+[design.md](design.md), section 10.
+
+## What a node holds in memory only
+
+| State | On a stop | On a hand-over |
+| --- | --- | --- |
+| Grants (user keys) | lost: owners grant again | move, if the grant allows a successor |
+| Devices, record floors, spending limits, delegations | restored from the log (`credentials serve`); lost with an enclave | devices, floors and limits move |
+| Operations that wait for a code or an approval | lost: the caller starts over | lost |
+| That a call with an idempotency key ran | restored from the log (`serve`); lost with an enclave | moves |
+
+An enclave has no storage of its own: one that starts is always a new node with a new key.
+
+## Stopping
+
+Send SIGTERM (or SIGINT) to `credentials serve` or `credentials host`, and wait for it to exit:
+
+1. New requests are answered 503 with the code `draining`: a load balancer or a caller tries
+   again later or elsewhere. They were not run.
+2. Requests that run are answered. The acts they made are in the log before their answer.
+3. It exits with 0 when nothing was cut, or with 5 after `--drain-timeout` (130 seconds; a
+   call may take 120, a browser fill up to 300).
+
+A second signal ends it at once. An act that was cut may have reached its destination: its
+`use` entry has no `done` entry after it. A caller that signed it with an idempotency key can
+repeat it safely against the restored log or a successor, not against an unrelated new node.
+
+With systemd, give the drain its time:
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/credentials host --enclave-cid 16 --log-dir /var/lib/credentials
+KillSignal=SIGTERM
+TimeoutStopSec=140
+```
+
+**`credentials host` can restart without its enclave.** The enclave keeps its key, its grants
+and what waits, and opens its log link again. It asks what the log ends with first, so give
+the host the same `--log-dir`. The first act after the restart may be refused with
+`log_unconfirmed`, before anything was sent; send it again.
+
+**An enclave** has no signals. Stop `credentials host` first and wait for it: every call
+reaches the node through it, so once it exited with 0 nothing runs in the enclave. Only then
+`nitro-cli terminate-enclave`. This ends the node for good.
+
+## Replacing a node
+
+| Why | What to do | Owners |
+| --- | --- | --- |
+| A newer release | Start its enclave beside the old one, `credentials hand-over --from-cid A --to-cid B --statement successor.json --bundle successor.sigstore.json`, point `credentials host` at the new one, then stop the old one | nothing to do, except grants made `without_successor` |
+| The node crashed, or the instance is gone | Start a new node | grant again; an app that checks the successor statement can do it in the background (`regrant`) |
+
+One `credentials host` keeps the logs of every enclave on its instance and relays their egress,
+but forwards clients to one (`--enclave-cid`). So the order for a newer release is:
+
+1. Start the new enclave while the host runs. Look at it before anything moves, through a
+   second host with ports of its own:
+
+   ```sh
+   credentials host --enclave-cid 17 --listen 127.0.0.1:8701 \
+     --log-port 5102 --egress-port 5101 --log-dir /var/lib/credentials
+   curl 'http://127.0.0.1:8701/attestation?nonce=<base64url>'
+   ```
+
+2. `credentials hand-over`. From here the old node refuses every act, and there is no way back
+   to it. If the command fails, run it again with the same two enclaves: an old node that
+   handed over already gives the same package again, to that successor only.
+3. Restart the host with the CID of the new enclave. Until then clients get `handed_over`.
+4. Terminate the old enclave.
+
+## Checking afterwards
+
+- `credentials verify <old log> <old key> --next <new log>` checks one chain across a
+  hand-over.
+- `GET /identity` names the node that answers. Apps compare it with the node they granted to.
+- Entries of type `use` without `done` near the end of the old log are the acts to look at.

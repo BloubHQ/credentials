@@ -28,6 +28,8 @@ publish = false
 repository = "https://github.com/BloubHQ/credentials"
 
 [workspace.dependencies]
+# The signals that stop `credentials serve` and `credentials host` (`sigwait`, without unsafe code).
+nix = { version = "0.31", default-features = false, features = ["signal"] }
 attest = { path = "crates/attest" }
 continuity = { path = "crates/continuity" }
 engine = { path = "crates/engine" }

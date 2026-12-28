@@ -17,6 +17,7 @@ mod attestation;
 mod client;
 mod files;
 mod serve;
+mod stop;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -544,6 +545,10 @@ struct ServeArgs {
     /// (the bytes, the JSON read from them, the values decoded from that).
     #[arg(long, value_name = "BYTES", default_value_t = serve::DEFAULT_MAX_BUFFERED)]
     max_buffered: usize,
+    /// On SIGTERM or SIGINT the server takes no new request, answers those that run and
+    /// exits; it cuts what still runs after this many seconds. The default lets a call end.
+    #[arg(long, value_name = "SECONDS", default_value_t = serve::DEFAULT_DRAIN_SECS)]
+    drain_timeout: u64,
 }
 
 #[derive(Args)]
@@ -595,6 +600,10 @@ struct HostArgs {
     /// balancer can reach --listen: the header is believed.
     #[arg(long)]
     proxy_protocol: bool,
+    /// On SIGTERM or SIGINT the host takes no new connection, waits for those the node still
+    /// serves and exits; it cuts what is still open after this many seconds.
+    #[arg(long, value_name = "SECONDS", default_value_t = serve::DEFAULT_DRAIN_SECS)]
+    drain_timeout: u64,
 }
 
 #[derive(Subcommand)]
@@ -1370,6 +1379,7 @@ fn run(command: Command) -> Res<()> {
                 log: args.log,
                 listen: args.listen,
                 anchor: args.anchor,
+                drain_timeout: Duration::from_secs(args.drain_timeout),
                 threads: args.threads,
                 streams: args.streams,
                 shares: Shares {
@@ -1384,29 +1394,36 @@ fn run(command: Command) -> Res<()> {
         // Whatever stops the server from starting or running is a key, log or socket
         // failure.
         .map_err(|e| Failure::io(e.message)),
-        Command::Host(args) => host::run(&host::Config {
-            listen: args.listen,
-            enclave_cid: args.enclave_cid,
-            http_port: args.http_port,
-            egress_port: args.egress_port,
-            log_port: args.log_port,
-            log_dir: args.log_dir,
-            log_bucket: args.log_bucket.map(|bucket| {
-                let source = args.log_credentials.map_or(
-                    host::credentials::Source::InstanceRole,
-                    host::credentials::Source::Command,
-                );
-                (bucket, source)
-            }),
-            allow: args.allow,
-            max_connections: args.max_connections,
-            max_per_client: args.max_per_client,
-            proxy_protocol: args.proxy_protocol,
-        })
-        .map_err(|e| match e {
-            host::Error::Unsupported => Failure::usage(e.to_string()),
-            host::Error::Io { .. } => Failure::io(e.to_string()),
-        }),
+        Command::Host(args) => {
+            let stop = stop::Stop::hold()?;
+            let limit = Duration::from_secs(args.drain_timeout);
+            let config = host::Config {
+                listen: args.listen,
+                enclave_cid: args.enclave_cid,
+                http_port: args.http_port,
+                egress_port: args.egress_port,
+                log_port: args.log_port,
+                log_dir: args.log_dir,
+                log_bucket: args.log_bucket.map(|bucket| {
+                    let source = args.log_credentials.map_or(
+                        host::credentials::Source::InstanceRole,
+                        host::credentials::Source::Command,
+                    );
+                    (bucket, source)
+                }),
+                allow: args.allow,
+                max_connections: args.max_connections,
+                max_per_client: args.max_per_client,
+                proxy_protocol: args.proxy_protocol,
+            };
+            host::run(&config, move |drain| {
+                stop.drain_and_exit(limit, |limit| drain.drain(limit))
+            })
+            .map_err(|e| match e {
+                host::Error::Unsupported => Failure::usage(e.to_string()),
+                host::Error::Io { .. } => Failure::io(e.to_string()),
+            })
+        }
         Command::HandOver(args) => hand_over(&args),
         Command::Node(NodeCommand::Identity { key, url, out }) => {
             node_identity(key.as_deref(), url.as_deref(), out.as_deref())

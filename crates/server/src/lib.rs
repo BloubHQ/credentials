@@ -26,7 +26,7 @@ pub mod logfile;
 pub mod stream;
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -84,6 +84,9 @@ pub const fn half(threads: usize, streams: usize) -> Shares {
         connections: halved(streams),
     }
 }
+
+/// How often a stopping server looks whether its requests ended.
+const DRAIN_POLL: Duration = Duration::from_millis(20);
 
 /// A status and a JSON body.
 pub type Reply = (u16, Value);
@@ -242,6 +245,8 @@ struct Shared<S: Sink, T, C: Clock> {
     /// The transports of streaming calls: they stay open, so they do not hold up acts.
     streams: Pool<T>,
     open: Arc<AtomicUsize>,
+    /// Set once the server stops: it takes no request any more.
+    draining: AtomicBool,
     /// The bytes of request bodies held now.
     bodies: BodyBudget,
     options: Options,
@@ -296,6 +301,7 @@ where
                 fills,
                 streams,
                 open: Arc::new(AtomicUsize::new(0)),
+                draining: AtomicBool::new(false),
                 bodies,
                 options,
             }),
@@ -310,6 +316,23 @@ where
     /// Signs a checkpoint and hands it to [`Hooks::checkpoint`].
     pub fn checkpoint(&self) {
         self.shared.write_head_if(None);
+    }
+
+    /// Stops taking requests (a new one is answered 503, code `draining`), ends the streaming
+    /// calls and waits at most `limit` for the requests that run, then writes a checkpoint.
+    /// Gives the number of connections still open: 0 when every request was answered.
+    ///
+    /// Operations that wait for a code or an approval are in memory only and end with the
+    /// program.
+    pub fn drain(&self, limit: Duration) -> usize {
+        let start = Instant::now();
+        self.shared.draining.store(true, Ordering::SeqCst);
+        let open = || self.shared.open.load(Ordering::SeqCst);
+        while open() > 0 && start.elapsed() < limit {
+            std::thread::sleep(DRAIN_POLL);
+        }
+        self.checkpoint();
+        open()
     }
 
     /// Serves the connections of `incoming`, each on a thread of its own, until it ends.
@@ -333,6 +356,12 @@ where
                 http::respond(&mut stream, 503, body.to_string().as_bytes());
                 continue;
             };
+            // After the slot is taken: [`Server::drain`] sets the flag, then counts the slots.
+            if self.shared.draining.load(Ordering::SeqCst) {
+                let body = json!({"error": "the server is stopping; it takes no new request", "code": "draining"});
+                http::respond(&mut stream, 503, body.to_string().as_bytes());
+                continue;
+            }
             let shared = Arc::clone(&self.shared);
             let spawned = std::thread::Builder::new()
                 .name("connection".into())
@@ -593,7 +622,7 @@ impl<S: Sink, T: Transport, C: Clock> Shared<S, T, C> {
         };
         let transport = lease.transport.as_mut()?;
         let before = self.confirmed();
-        let mut relay = stream::ConnectionRelay::new(conn);
+        let mut relay = stream::ConnectionRelay::new(conn, &self.draining);
         let outcome = self.node.relay(&call, transport, &mut relay);
         self.write_head_if(Some(before));
         let record = match &outcome.record {
@@ -1245,6 +1274,47 @@ mod tests {
             .map(|_| shared.fills.try_lease().unwrap())
             .collect();
         assert_eq!(run(&call), 403);
+    }
+
+    #[test]
+    fn a_draining_server_answers_what_runs_and_takes_nothing_new() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let heads = SlowHooks::default();
+        let server = Arc::new(server(heads.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || server.run(listener.incoming()));
+        }
+        let ask = |wire: &[u8]| {
+            let mut client = TcpStream::connect(address).unwrap();
+            client.write_all(wire).unwrap();
+            client
+        };
+        let answer = |mut client: TcpStream| {
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        // A request on its way when the server is told to stop.
+        let mut running = ask(b"POST /revoke HTTP/1.1\r\nContent-Length: 2\r\n\r\n{");
+        while server.shared.open.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // It is not done: a short limit passes and says so.
+        assert_eq!(server.drain(Duration::from_millis(50)), 1);
+        let late = answer(ask(b"GET /identity HTTP/1.1\r\n\r\n"));
+        assert!(late.starts_with("HTTP/1.1 503"), "{late}");
+        assert!(late.contains("\"draining\""), "{late}");
+        std::thread::scope(|scope| {
+            let drained = scope.spawn(|| server.drain(Duration::from_secs(8)));
+            running.write_all(b"}").unwrap();
+            assert!(answer(running).starts_with("HTTP/1.1 400"));
+            assert_eq!(drained.join().unwrap(), 0);
+        });
+        assert_eq!(heads.0.lock().unwrap().len(), 2, "a checkpoint per drain");
     }
 
     #[test]
