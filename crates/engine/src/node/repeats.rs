@@ -391,7 +391,8 @@ mod tests {
         assert!(repeats.answer(&numbered(n), &[0; 32], NOW)?.is_none());
         repeats.room(owner)?;
         let caller = CallerKey::from_bytes(&mut [1; 32]).public();
-        let claim = repeats.claim(numbered(n), owner, (caller, "k"), [0; 32], [0; 16], NOW);
+        let nonce = *numbered(n).first_chunk().unwrap();
+        let claim = repeats.claim(numbered(n), owner, (caller, "k"), [0; 32], nonce, NOW);
         let outcome = Outcome {
             result: Ok(Output::Derive(vec![0; bytes])),
             record: None,
