@@ -175,6 +175,10 @@ pub enum Error {
     /// The owner has as many calls running as it may at once. This one was not run.
     #[error("too many calls of this owner are running")]
     CallsFull,
+    /// The node is about to stop and starts nothing new: only operations that wait for a code
+    /// or an approval go on. This call was not run; send it again later or elsewhere.
+    #[error("the node is about to stop and starts nothing new")]
+    Closing,
     /// The first call with this idempotency key still runs. This one was not run: ask again
     /// with the same key.
     #[error("the first call with this idempotency key is still running")]
@@ -517,6 +521,7 @@ impl Error {
             | Error::CallInProgress
             | Error::RepeatsFull
             | Error::CallsFull
+            | Error::Closing
             | Error::StreamsFull { .. } => true,
             _ => false,
         }
@@ -545,6 +550,7 @@ impl Error {
             Error::IdempotencyMismatch => "idempotency_mismatch",
             Error::RepeatsFull => "repeats_full",
             Error::CallsFull => "calls_full",
+            Error::Closing => "draining",
             Error::ChallengeFailed { .. } => "challenge_failed",
             Error::AnswerInvalid { .. } => "answer_invalid",
             Error::SessionExpired { .. } => "session_expired",

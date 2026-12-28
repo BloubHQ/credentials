@@ -21,7 +21,7 @@ mod stop;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use engine::call::Body;
@@ -129,6 +129,9 @@ enum Command {
     /// statement, of the same image without one. Both enclaves check each other's attestation;
     /// this program only carries the messages.
     HandOver(HandOverArgs),
+    /// Has the node in an enclave start nothing new, and waits until no operation waits there
+    /// for a code or an approval: before its enclave ends or it hands over.
+    Drain(DrainArgs),
     /// A second enclave of the same image, on another instance, that follows a node and takes
     /// its place when it dies (docs/operations.md, "A standby").
     #[command(subcommand)]
@@ -338,6 +341,19 @@ struct HandOverArgs {
     /// Its Sigstore bundle (`successor.sigstore.json`).
     #[arg(long, value_name = "FILE", requires = "statement")]
     bundle: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct DrainArgs {
+    /// The vsock CID of the enclave.
+    #[arg(long)]
+    cid: u32,
+    /// How long to wait at most.
+    #[arg(long, value_name = "SECONDS", default_value_t = 660)]
+    timeout: u64,
+    /// Has the node start new calls again, and does not wait.
+    #[arg(long, conflicts_with = "timeout")]
+    undo: bool,
 }
 
 #[derive(Subcommand)]
@@ -1162,6 +1178,32 @@ fn hand_over(args: &HandOverArgs) -> Res<()> {
     }
 }
 
+fn drain(args: &DrainArgs) -> Res<()> {
+    let start = Instant::now();
+    loop {
+        let waiting = host::close(args.cid, !args.undo).map_err(|e| match e {
+            host::HandOverError::Host(e @ host::Error::Unsupported) => {
+                Failure::usage(e.to_string())
+            }
+            e => Failure::new(1, e.to_string()),
+        })?;
+        if args.undo {
+            eprintln!("the node starts new calls again");
+            return Ok(());
+        }
+        if waiting == 0 {
+            eprintln!("nothing waits: the node can hand over, or its host and enclave can stop");
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_secs(args.timeout) {
+            return Err(Failure::io(format!(
+                "{waiting} operations still wait for a code or an approval"
+            )));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 fn standby(command: &StandbyCommand) -> Res<()> {
     let (result, done) = match command {
         StandbyCommand::Admit { cid, to, to_cid } => {
@@ -1582,6 +1624,7 @@ fn run(command: Command) -> Res<()> {
         }
         Command::HandOver(args) => hand_over(&args),
         Command::Standby(command) => standby(&command),
+        Command::Drain(args) => drain(&args),
         Command::Node(NodeCommand::Identity { key, url, out }) => {
             node_identity(key.as_deref(), url.as_deref(), out.as_deref())
         }

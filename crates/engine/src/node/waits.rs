@@ -242,6 +242,15 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         self.lock().map_or(0, |mut state| state.parked.len(now))
     }
 
+    /// [`Node::waiting`] and the operations that run now and may come to wait: what a node that
+    /// is [closed](Node::close) still has to finish. An operation that just began to wait may
+    /// count twice for a moment.
+    pub fn unfinished(&self) -> usize {
+        // The running ones first: one that begins to wait meanwhile is then seen there.
+        let running = self.holds.held();
+        running.saturating_add(self.waiting())
+    }
+
     /// The owner's approval and the spending limits, before the operation sends anything. A
     /// payment within the limits is counted here, under the same lock as the check, so
     /// payments made at once cannot each fit a limit they exceed together.

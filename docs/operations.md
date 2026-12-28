@@ -9,7 +9,7 @@ What to do when a node must stop, and what is lost each time. The design behind 
 | --- | --- | --- |
 | Grants (user keys) | lost: owners grant again | move, if the grant allows a successor |
 | Devices, record floors, spending limits, delegations | restored from the log (`credentials serve`); lost with an enclave | devices, floors and limits move |
-| Operations that wait for a code or an approval | lost: the caller starts over | lost |
+| Operations that wait for a code or an approval | lost: the caller starts over. A planned stop waits for them | lost, unless `credentials drain` waited for them |
 | That a call with an idempotency key ran | restored from the log (`serve`); lost with an enclave | moves |
 
 An enclave has no storage of its own: one that starts is always a new node with a new key.
@@ -18,8 +18,12 @@ An enclave has no storage of its own: one that starts is always a new node with 
 
 Send SIGTERM (or SIGINT) to `credentials serve` or `credentials host`, and wait for it to exit:
 
-1. New requests are answered 503 with the code `draining`: a load balancer or a caller tries
-   again later or elsewhere. They were not run.
+1. New calls (`serve`) or connections (`host`) are answered 503 with the code `draining`: a
+   load balancer or a caller tries again later or elsewhere. They were not run. `serve` still
+   takes answers, approvals and the calls that go on after them until no operation waits, for
+   at most three quarters of `--drain-timeout`; then it takes nothing.
+   An approval may take 5 minutes: to wait for every one, set `--drain-timeout 400` (and
+   `TimeoutStopSec` above it).
 2. Requests that run are answered. The acts they made are in the log before their answer.
 3. It exits with 0 when nothing was cut, or with 5 after `--drain-timeout` (130 seconds; a
    call may take 120, a browser fill up to 300).
@@ -42,7 +46,14 @@ and what waits, and opens its log link again. It asks what the log ends with fir
 the host the same `--log-dir`. The first act after the restart may be refused with
 `log_unconfirmed`, before anything was sent; send it again.
 
-**An enclave** has no signals. Stop `credentials host` first and wait for it: every call
+**An enclave** has no signals. First have its node start nothing new, and wait for the owners
+who are at a code or an approval, while the host still runs:
+
+```sh
+credentials drain --cid 16      # 0: nothing waits; 5: something still did after 660 s
+```
+
+`--undo` has it start new calls again. Then stop `credentials host` and wait for it: every call
 reaches the node through it, so once it exited with 0 nothing runs in the enclave. Only then
 `nitro-cli terminate-enclave`. This ends the node for good.
 
@@ -67,7 +78,7 @@ but forwards clients to one (`--enclave-cid`). So the order for a newer release 
    curl 'http://127.0.0.1:8701/attestation?nonce=<base64url>'
    ```
 
-2. `credentials hand-over`. From here the old node refuses every act, and there is no way back
+2. `credentials drain --cid A`, then `credentials hand-over`. From here the old node refuses every act, and there is no way back
    to it. If the command fails, run it again with the same two enclaves: an old node that
    handed over already gives the same package again, to that successor only.
 3. Restart the host with the CID of the new enclave. Until then clients get `handed_over`.

@@ -1044,3 +1044,23 @@ fn the_node_caps_all_waiting_operations_across_owners() {
     assert_eq!(node.waiting(), MAX_PARKED);
     assert_eq!(t.sent.len(), MAX_PARKED);
 }
+
+#[test]
+fn a_closed_node_starts_nothing_new_and_finishes_what_waits() {
+    let w = bank_world();
+    let mut t = Script::default();
+    let (id, _) = challenge_of(w.run("login", Body::http_fixed(), &mut t));
+    w.node.close(true);
+    assert_eq!(w.node.unfinished(), 1);
+    let sent = t.sent.len();
+    let new = w.run("login", Body::http_fixed(), &mut t);
+    assert_eq!(new.err(), Some(engine::Error::Closing));
+    assert_eq!(t.sent.len(), sent, "refused before anything was sent");
+    // The owner still answers, and the operation goes on to its end.
+    answer(&w, id, CODE).unwrap();
+    assert_eq!(status_of(w.resume("login", id, &mut t)), 200);
+    assert_eq!(w.node.unfinished(), 0);
+    // The stop was called off.
+    w.node.close(false);
+    challenge_of(w.run("login", Body::http_fixed(), &mut t));
+}

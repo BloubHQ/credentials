@@ -780,3 +780,26 @@ fn no_other_image_gets_the_key_of_a_node() {
     }
     assert!(node.with_sink(|s| s.0.entries().is_empty() && s.1.is_empty()));
 }
+
+#[test]
+fn a_node_is_closed_and_opened_over_the_link() {
+    use continuity::wire::{Service, close};
+    let (nitro, sigstore) = (TestNitro::new(), TestSigstore::new());
+    let image = measurement("v1.0.0", 1);
+    let node = in_bucket(NodeKey::generate());
+    let checks = checks(&nitro, &sigstore, &image.release);
+    let service = Service::new(&node, nitro.enclave(&image), checks);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..2 {
+                let _ = service.serve(&mut listener.accept().unwrap().0);
+            }
+        });
+        for closed in [true, false] {
+            let mut link = std::net::TcpStream::connect(address).unwrap();
+            assert_eq!(close(&mut link, closed).unwrap(), 0);
+        }
+    });
+}

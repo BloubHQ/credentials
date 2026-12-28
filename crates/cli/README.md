@@ -429,10 +429,11 @@ Every error reply carries, besides `error` (a message for people, which may chan
   in S3 under Object Lock before its act; `--log` is a copy then. At start the node adds the
   entries the copy lacks, and does not start while the bucket cannot be read. See
   [the log bucket](../../README.md#the-log-bucket).
-- **Stopping.** On SIGTERM or SIGINT the server answers new requests 503 (`draining`), closes
-  the streaming calls, waits for the requests that run, writes a checkpoint and exits: 0 when
+- **Stopping.** On SIGTERM or SIGINT the server answers new calls 503 (`draining`), waits for
+  the operations that wait for a code or an approval (at most three quarters of
+  `--drain-timeout`), then takes no request, closes the streaming calls, waits for the requests that run, writes a checkpoint and exits: 0 when
   nothing was cut, 5 when `--drain-timeout` (130 seconds) passed first. A second signal ends
-  it at once. Operations that wait for a code or an approval are lost. On Windows a stop is
+  it at once. Operations that still wait then are lost. On Windows a stop is
   not drained. See [docs/operations.md](../../docs/operations.md).
 - **Memory.** The binary installs a zeroizing global allocator, so freed buffers (TLS
   records, parsed keys) are erased.

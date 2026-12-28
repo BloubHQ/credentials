@@ -75,6 +75,10 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- A planned stop no longer cuts an owner who is at a code or an approval: the node starts
+  nothing new (503, `draining`) and finishes what waits. `credentials serve` does so on
+  SIGTERM; `credentials drain --cid` for an enclave, before a hand-over or its end.
+  `Node::close`, `Node::unfinished`, `Error::Closing`, `continuity::wire::close`.
 - A call waits for a free transport only when a caller of the owner signed it, and the calls of
   one owner that wait hold at most half of `--max-buffered` (429, `calls_full`). Before, calls
   nobody had checked could fill that memory. `Node::wait`, `Shares::waiting`; `server::half`

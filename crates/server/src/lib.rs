@@ -352,21 +352,27 @@ where
         self.shared.write_head_if(None);
     }
 
-    /// Stops taking requests (a new one is answered 503, code `draining`), ends the streaming
-    /// calls and waits at most `limit` for the requests that run, then writes a checkpoint.
-    /// Gives the number of connections still open: 0 when every request was answered.
-    ///
-    /// Operations that wait for a code or an approval are in memory only and end with the
-    /// program.
+    /// Starts no new call (503, code `draining`) and waits until no operation waits for a code
+    /// or an approval, as those are in memory only: answers, approvals and the calls that go on
+    /// are still taken. Then takes no request at all, ends the streaming calls, waits for the
+    /// requests that run and writes a checkpoint. All of it at most `limit`, of which the last
+    /// quarter is kept for the requests that run. Gives the number of
+    /// connections and waiting operations left: 0 when nothing was cut.
     pub fn drain(&self, limit: Duration) -> usize {
         let start = Instant::now();
+        let node = &self.shared.node;
+        node.close(true);
+        let patience = limit.saturating_sub(limit / 4);
+        while node.unfinished() > 0 && start.elapsed() < patience {
+            std::thread::sleep(DRAIN_POLL);
+        }
         self.shared.draining.store(true, Ordering::SeqCst);
         let open = || self.shared.open.load(Ordering::SeqCst);
         while open() > 0 && start.elapsed() < limit {
             std::thread::sleep(DRAIN_POLL);
         }
         self.checkpoint();
-        open()
+        open().saturating_add(node.waiting())
     }
 
     /// Serves the connections of `incoming`, each on a thread of its own, until it ends.
@@ -815,7 +821,7 @@ fn status_of(error: &Error) -> u16 {
         | Error::RecordUnpinned
         | Error::RecordStale { .. }
         | Error::PolicySignature => 403,
-        Error::LogUnconfirmed | Error::LogHalted | Error::StateLost { .. } => 503,
+        Error::LogUnconfirmed | Error::LogHalted | Error::StateLost { .. } | Error::Closing => 503,
         Error::Transport(_) | Error::ServerUntrusted { .. } | Error::AuthRefused { .. } => 502,
         Error::CallInProgress | Error::CallRepeated | Error::OwnerChanged => 409,
         Error::RateLimited
@@ -1063,11 +1069,15 @@ mod tests {
 
     /// A call of an owner who granted nothing: the node refuses it (403).
     fn signed_call(server: &Server<TestSink, NoTransport>, operation: Value) -> Vec<u8> {
-        call_of(server, operation, false)
+        call_of(server, operation, None)
     }
 
-    /// A call of an owner who granted, if `granted`.
-    fn call_of(server: &Server<TestSink, NoTransport>, operation: Value, granted: bool) -> Vec<u8> {
+    /// A call of the owner `granted`, who granted, or of one who did not.
+    fn call_of(
+        server: &Server<TestSink, NoTransport>,
+        operation: Value,
+        granted: Option<&str>,
+    ) -> Vec<u8> {
         use engine::policy::{Caller, FieldSpec, Policy};
         let caller = engine::keys::CallerKey::generate();
         let policy = Policy::new()
@@ -1081,11 +1091,18 @@ mod tests {
             .insert("token", b"a token of the test".to_vec())
             .unwrap();
         let user = engine::keys::UserKey::generate();
-        let record = engine::record::Record::seal(&user, "item", "alice", signed, &values).unwrap();
-        if granted {
+        let record = engine::record::Record::seal(
+            &user,
+            "item",
+            granted.unwrap_or("alice"),
+            signed,
+            &values,
+        )
+        .unwrap();
+        if let Some(owner) = granted {
             // Issued after the node started.
             std::thread::sleep(Duration::from_millis(2));
-            let terms = engine::grant::GrantTerms::new("alice", Duration::from_secs(3600));
+            let terms = engine::grant::GrantTerms::new(owner, Duration::from_secs(3600));
             let grant = device.grant(&user, &server.node().identity(), terms.pin(&record));
             server.node().grant(&grant.unwrap()).unwrap();
         }
@@ -1267,7 +1284,7 @@ mod tests {
             method: "POST".into(),
             path: "/call".into(),
             query: String::new(),
-            body: call_of(&server, https(), true),
+            body: call_of(&server, https(), Some("alice")),
         };
         let held = server.shared.pool.try_lease().unwrap();
         let (status, body) = server.shared.route(&call, &mut || false);
@@ -1308,7 +1325,7 @@ mod tests {
         // At once there is a transport: nobody asks.
         let mut never = || panic!("asked without waiting");
         assert_eq!(server.shared.call(&body, &mut never).0, 403);
-        let body = call_of(&server, https(), true);
+        let body = call_of(&server, https(), Some("alice"));
         for (left, code) in [(true, None), (false, Some("transport"))] {
             let held = server.shared.pool.try_lease().unwrap();
             std::thread::scope(|scope| {
@@ -1442,6 +1459,41 @@ mod tests {
             assert_eq!(drained.join().unwrap(), 0);
         });
         assert_eq!(heads.0.lock().unwrap().len(), 2, "a checkpoint per drain");
+    }
+
+    #[test]
+    fn a_draining_server_waits_for_an_approval_and_starts_no_call() {
+        let server = server(NoHooks);
+        let mut asks = https();
+        asks.as_object_mut()
+            .unwrap()
+            .insert("approval".into(), json!(true));
+        let waits = call_of(&server, asks, Some("alice"));
+        let late = call_of(&server, https(), Some("bob"));
+        let (status, body) = server.shared.call(&waits, &mut || false);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body.pointer("/ok/kind"),
+            Some(&json!("approval_required")),
+            "{body}"
+        );
+        let (limit, start) = (Duration::from_secs(4), Instant::now());
+        std::thread::scope(|scope| {
+            let drained = scope.spawn(|| (server.drain(limit), start.elapsed()));
+            std::thread::sleep(limit / 4);
+            let (status, body) = server.shared.call(&late, &mut || false);
+            assert_eq!(
+                (status, body.get("code")),
+                (503, Some(&json!("draining"))),
+                "{body}"
+            );
+            // What an owner signs, and calls that go on, are still taken.
+            assert!(!server.shared.draining.load(Ordering::SeqCst));
+            let (left, took) = drained.join().unwrap();
+            // Nobody approved: it says so, and kept the last quarter for what runs.
+            assert_eq!(left, 1);
+            assert!(took >= limit * 3 / 4 && took < limit, "{took:?}");
+        });
     }
 
     #[test]

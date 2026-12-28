@@ -72,6 +72,12 @@ pub enum Request {
     },
     /// To the standby: the node is gone, take its place.
     TakePlace {},
+    /// To a node that is to stop: start nothing new, or start again
+    /// ([`Node::close`](engine::node::Node::close)).
+    Close {
+        /// Whether to start nothing new.
+        closed: bool,
+    },
 }
 
 /// What an enclave answers.
@@ -96,6 +102,12 @@ pub enum Response {
     /// The standby holds its seat and follows the node, or takes its place: both go on after
     /// this answer.
     Accepted {},
+    /// The node starts nothing new, or starts again.
+    Closed {
+        /// How many operations wait for a code or an approval, or run and may come to
+        /// ([`Node::unfinished`](engine::node::Node::unfinished)).
+        waiting: usize,
+    },
     /// The enclave refused; nothing moved on this side.
     Refused {
         /// Why.
@@ -203,6 +215,12 @@ impl<'a, S: LogSink, C: Clock, A: Attester> Service<'a, S, C, A> {
                 .predecessor
                 .admit(self.node, &self.attester, &offer, now)
                 .map_or_else(refused, |a| Response::Admission(Box::new(a))),
+            Request::Close { closed } => {
+                self.node.close(closed);
+                Response::Closed {
+                    waiting: self.node.unfinished(),
+                }
+            }
             Request::TakeSeat { .. } | Request::TakePlace {} => {
                 refused(Error::Protocol("this enclave is a node, not a standby"))
             }
@@ -346,6 +364,14 @@ pub fn admit<O: Read + Write, N: Read + Write>(node: &mut O, standby: &mut N) ->
     match ask(standby, &Request::TakeSeat { admission })? {
         Response::Accepted {} => Ok(()),
         _ => Err(unexpected()),
+    }
+}
+
+/// Has a node start nothing new, or start again. Gives how many operations wait there.
+pub fn close<T: Read + Write>(node: &mut T, closed: bool) -> Result<usize> {
+    match ask(node, &Request::Close { closed })? {
+        Response::Closed { waiting } => Ok(waiting),
+        _ => Err(Error::Protocol("an enclave answered out of turn")),
     }
 }
 

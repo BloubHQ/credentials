@@ -606,6 +606,8 @@ pub struct Node<S: LogSink, C: Clock> {
     /// Set, under the lock of `state`, when `State::handed_over` is: live loops read it
     /// without taking that lock. It never goes back to false, as `handed_over` never does.
     handed_over: AtomicBool,
+    /// Set while the node starts nothing new ([`Node::close`]).
+    closed: AtomicBool,
     /// The slots held for operations that may wait, while they run.
     holds: park::Holds,
     /// Policies verified before, by their signed bytes.
@@ -701,6 +703,14 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 record: None,
             },
         }
+    }
+
+    /// Has the node start nothing new (`closed`), or start again: a new call is refused with
+    /// [`Error::Closing`]. Operations that wait for a code or an approval go on, and owners'
+    /// acts are taken. Before a stop, close the node and wait until nothing is
+    /// [unfinished](Node::unfinished): what waits is in memory only.
+    pub fn close(&self, closed: bool) {
+        self.closed.store(closed, Ordering::SeqCst);
     }
 
     /// Counts a call that waits until the program around the node has room to run it, with the
@@ -857,6 +867,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             live: live::Slots::new(live::Shares::default()),
             calls: live::Calls::new(live::Shares::default()),
             handed_over: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             holds: park::Holds::default(),
             policies: crate::policy::VerifiedPolicies::default(),
             stops: None,
@@ -1885,6 +1896,10 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             CheckedCall::Runs(policy, operation, checked) => (policy, operation, checked),
             CheckedCall::Repeats(output) => return Ok(output),
         };
+        // Resumed calls went another way: what waits is finished.
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Error::Closing);
+        }
         // A call that streams is bounded by its connection instead.
         let _running = match relay {
             Some(_) => None,

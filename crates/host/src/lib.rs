@@ -304,6 +304,19 @@ pub fn admit_standby(_: u32, _: &To) -> Result<(), HandOverError> {
     Err(HandOverError::Host(Error::Unsupported))
 }
 
+/// Has the node in the enclave `cid` start nothing new, or start again. Gives how many
+/// operations wait there for a code or an approval.
+#[cfg(target_os = "linux")]
+pub fn close(cid: u32, closed: bool) -> Result<usize, HandOverError> {
+    Ok(continuity::wire::close(&mut to_enclave(cid)?, closed)?)
+}
+
+/// Only on the Linux parent instance of the enclave.
+#[cfg(not(target_os = "linux"))]
+pub fn close(_: u32, _: bool) -> Result<usize, HandOverError> {
+    Err(HandOverError::Host(Error::Unsupported))
+}
+
 /// Tells the standby in the enclave `cid` to take the place of the node it follows. The node
 /// takes no act from then on, also if it still runs.
 #[cfg(target_os = "linux")]
