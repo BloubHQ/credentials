@@ -299,8 +299,11 @@ These remain by design; each is listed in the README.
 - **Nitro: the clock is the NSM's.** The node reads the time the NSM states in an attestation
   document, at boot and every minute, and runs on the monotonic clock of the enclave's kernel
   in between; server certificates are judged by the same clock. It never goes back, so an
-  expired grant stays expired. While the NSM does not answer, the clock runs on uncorrected
-  (a warning on stderr). A node outside an enclave uses the system clock, with the effects
+  expired grant stays expired. Each correction takes three readings and uses the one that took
+  the shortest; when no other agrees with it, it is refused, so one wrong reading cannot move
+  the clock ahead for good. While the NSM does not answer, the clock runs on uncorrected (a
+  warning on stderr) for ten minutes; then the node takes no act until it answers again. A
+  node outside an enclave uses the system clock, with the effects
   listed under *Trusted clock* below. Not run on Nitro hardware yet.
 - **Nitro: the host sees traffic metadata.** It learns which `host:port` the node connects to,
   when, and how many bytes flow (not their content), and when entries are logged. It can

@@ -81,6 +81,9 @@ before 1.0, minor versions may break formats and APIs.
   8859-1. Of 17 such forms the search before missed 14. A stream holds back fewer bytes: one
   less than the longest form, not six times that, where the response has no escapes.
   `Scrubber::hold` says that number.
+- The clock of a node in an enclave takes three readings of the NSM for a correction and
+  refuses one that no other agrees with. Ten minutes after its last correction it tells no time,
+  and the node takes no act (`clock_before_epoch`); before, it ran on without end.
 - One owner no longer stops the others (#69): it runs at most half of the calls and keeps at
   most half of the streams open (`Node::with_shares`, `server::Options::shares`, `credentials
   serve --owner-threads --owner-streams`), past that `calls_full` or `streams_full` (429).
