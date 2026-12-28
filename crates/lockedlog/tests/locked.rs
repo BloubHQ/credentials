@@ -77,6 +77,8 @@ impl ObjectHistory for Objects {
         let held = self.held.lock().unwrap();
         Ok(held
             .keys()
+            // Not the order of the entries: the store promises none.
+            .rev()
             .filter(|key| key.starts_with(prefix) && key.as_str() > after)
             .map(|key| Version {
                 key: key.clone(),

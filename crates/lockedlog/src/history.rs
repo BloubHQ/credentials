@@ -25,8 +25,8 @@ pub struct Version {
 
 /// A store whose locked versions can be read back.
 pub trait ObjectHistory: ObjectStore {
-    /// Every version of every object under `prefix` whose key sorts after `after`, in the order
-    /// of the keys. Versions hidden by a delete marker are among them.
+    /// Every version of every object under `prefix` whose key sorts after `after`, in any
+    /// order. Versions hidden by a delete marker are among them.
     fn versions(&self, prefix: &str, after: &str) -> Result<Vec<Version>, Error>;
 
     /// The content of one version.
@@ -106,7 +106,10 @@ fn missing(
     // matter whether a listing includes its marker.
     let from = held.len().saturating_sub(MAX_BATCH_ENTRIES);
     let mut found: Vec<SignedEntry> = Vec::new();
-    for version in store.versions(&prefix, &format!("{prefix}{from:020}"))? {
+    let mut versions = store.versions(&prefix, &format!("{prefix}{from:020}"))?;
+    // The keys sort as the entries do; S3 does not document the order it lists them in.
+    versions.sort_by(|a, b| a.key.cmp(&b.key));
+    for version in versions {
         let malformed = || HistoryError::Malformed {
             key: version.key.clone(),
         };
