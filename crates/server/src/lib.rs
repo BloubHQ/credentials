@@ -73,15 +73,16 @@ pub const DEFAULT_FILLS: usize = 4;
 /// Streaming calls (`/stream`) that run at once by default, each with its own transport.
 pub const DEFAULT_STREAMS: usize = 16;
 
-/// Half of `threads` and `streams` (at least one of each): what one owner may hold at once by
-/// default, so one owner cannot stop the others.
-pub const fn half(threads: usize, streams: usize) -> Shares {
+/// Half of `threads`, `streams` (at least one of each) and `buffered` bytes: what one owner may
+/// hold at once by default, so one owner cannot stop the others.
+pub const fn half(threads: usize, streams: usize, buffered: usize) -> Shares {
     const fn halved(n: usize) -> usize {
         if n < 2 { 1 } else { n / 2 }
     }
     Shares {
         calls: halved(threads),
         connections: halved(streams),
+        waiting: halved(buffered),
     }
 }
 
@@ -200,7 +201,7 @@ impl Default for Options {
             max_buffered: DEFAULT_MAX_BUFFERED,
             fills: DEFAULT_FILLS,
             streams: DEFAULT_STREAMS,
-            shares: half(DEFAULT_THREADS, DEFAULT_STREAMS),
+            shares: half(DEFAULT_THREADS, DEFAULT_STREAMS, DEFAULT_MAX_BUFFERED),
         }
     }
 }
@@ -593,7 +594,7 @@ impl<S: Sink, T: Transport, C: Clock> Shared<S, T, C> {
             Err(reply) => return refused(reply),
         };
         // Which pool is decided before the call is checked: a call that does not verify gives
-        // its transport back at once, whichever it took.
+        // its transport back at once, whichever it took, and does not wait for one.
         let pool = if is_fill(&call) {
             &self.fills
         } else {
@@ -601,6 +602,11 @@ impl<S: Sink, T: Transport, C: Clock> Shared<S, T, C> {
         };
         let mut lease = pool.try_lease();
         if lease.is_none() {
+            // It holds its body while it waits: only a call its owner's caller signed may.
+            let _waiting = match self.node.wait(&call, body.len()) {
+                Ok(waiting) => waiting,
+                Err(e) => return refused((status_of(&e), error_json(&e))),
+            };
             lease = pool.lease(self.options.queue_timeout);
             if lease.is_some() && gone() {
                 return refused(error_reply(
@@ -1055,24 +1061,34 @@ mod tests {
         ]})
     }
 
-    /// A call of an owner who granted nothing: the node refuses it (403) once it
-    /// has a transport.
+    /// A call of an owner who granted nothing: the node refuses it (403).
     fn signed_call(server: &Server<TestSink, NoTransport>, operation: Value) -> Vec<u8> {
+        call_of(server, operation, false)
+    }
+
+    /// A call of an owner who granted, if `granted`.
+    fn call_of(server: &Server<TestSink, NoTransport>, operation: Value, granted: bool) -> Vec<u8> {
         use engine::policy::{Caller, FieldSpec, Policy};
         let caller = engine::keys::CallerKey::generate();
         let policy = Policy::new()
             .with_field(FieldSpec::secret("token"))
             .with_operation(serde_json::from_value(operation).unwrap())
             .with_caller(Caller::new("app", caller.public(), ["act"]));
-        let signed = engine::keys::DeviceKey::generate()
-            .sign_policy(policy)
-            .unwrap();
+        let device = engine::keys::DeviceKey::generate();
+        let signed = device.sign_policy(policy).unwrap();
         let mut values = engine::fields::Fields::new();
         values
             .insert("token", b"a token of the test".to_vec())
             .unwrap();
         let user = engine::keys::UserKey::generate();
         let record = engine::record::Record::seal(&user, "item", "alice", signed, &values).unwrap();
+        if granted {
+            // Issued after the node started.
+            std::thread::sleep(Duration::from_millis(2));
+            let terms = engine::grant::GrantTerms::new("alice", Duration::from_secs(3600));
+            let grant = device.grant(&user, &server.node().identity(), terms.pin(&record));
+            server.node().grant(&grant.unwrap()).unwrap();
+        }
         let node = server.node().public_key();
         let body = engine::call::Body::http_fixed();
         let call = caller.sign_call("app", &node, record, "act", body).unwrap();
@@ -1251,16 +1267,33 @@ mod tests {
             method: "POST".into(),
             path: "/call".into(),
             query: String::new(),
-            body: signed_call(&server, https()),
+            body: call_of(&server, https(), true),
         };
         let held = server.shared.pool.try_lease().unwrap();
         let (status, body) = server.shared.route(&call, &mut || false);
         assert_eq!(status, 503);
         assert!(body.to_string().contains("was not run"));
         assert_eq!(body.get("record"), Some(&Value::Null));
-        // With the transport back the node is asked (and knows no such owner).
+        // With the transport back it runs: waiting spent nothing of it.
         drop(held);
-        assert_eq!(server.shared.route(&call, &mut || false).0, 403);
+        let (_, body) = server.shared.route(&call, &mut || false);
+        assert_eq!(body.get("code"), Some(&json!("transport")), "{body}");
+    }
+
+    #[test]
+    fn a_call_nobody_signed_for_does_not_wait() {
+        let options = Options {
+            threads: 1,
+            queue_timeout: Duration::from_secs(60),
+            ..Options::default()
+        };
+        let node = Node::new(NodeKey::generate(), TestSink::default(), SystemClock);
+        let server = Server::new(node, || NoTransport, options, NoHooks);
+        let _held = server.shared.pool.try_lease().unwrap();
+        let start = Instant::now();
+        let stranger = signed_call(&server, https());
+        assert_eq!(server.shared.call(&stranger, &mut || false).0, 403);
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
@@ -1275,7 +1308,8 @@ mod tests {
         // At once there is a transport: nobody asks.
         let mut never = || panic!("asked without waiting");
         assert_eq!(server.shared.call(&body, &mut never).0, 403);
-        for (left, status) in [(true, 503), (false, 403)] {
+        let body = call_of(&server, https(), true);
+        for (left, code) in [(true, None), (false, Some("transport"))] {
             let held = server.shared.pool.try_lease().unwrap();
             std::thread::scope(|scope| {
                 scope.spawn(|| {
@@ -1283,7 +1317,12 @@ mod tests {
                     drop(held);
                 });
                 let reply = server.shared.call(&body, &mut || left);
-                assert_eq!(reply.0, status, "{}", reply.1);
+                assert_eq!(
+                    reply.1.get("code").and_then(Value::as_str),
+                    code,
+                    "{}",
+                    reply.1
+                );
                 assert_eq!(reply.1.to_string().contains("was not run"), left);
             });
         }
@@ -1408,8 +1447,12 @@ mod tests {
     #[test]
     fn an_owner_gets_half_and_at_least_one() {
         for (threads, streams, calls, connections) in [(4, 16, 2, 8), (1, 0, 1, 1), (3, 5, 1, 2)] {
-            let shares = Shares { calls, connections };
-            assert_eq!(half(threads, streams), shares);
+            let shares = Shares {
+                calls,
+                connections,
+                waiting: 50,
+            };
+            assert_eq!(half(threads, streams, 100), shares);
         }
     }
 

@@ -138,6 +138,8 @@ pub struct Shares {
     pub calls: usize,
     /// Connections that stay open, at most [`MAX_STREAMS_PER_OWNER`].
     pub connections: usize,
+    /// Bytes of calls that wait to run ([`Node::wait`]).
+    pub waiting: usize,
 }
 
 impl Default for Shares {
@@ -146,6 +148,7 @@ impl Default for Shares {
         Self {
             calls: usize::MAX,
             connections: MAX_STREAMS_PER_OWNER,
+            waiting: usize::MAX,
         }
     }
 }
@@ -156,10 +159,33 @@ pub(crate) struct Slots {
     per_owner: usize,
 }
 
-/// The calls that run now, by owner.
+/// The calls that run now, by owner, and the bytes of those that wait.
 pub(crate) struct Calls {
     counts: Mutex<HashMap<String, usize>>,
     per_owner: usize,
+    waiting: Mutex<HashMap<String, usize>>,
+    waiting_per_owner: usize,
+}
+
+/// A call that waits to run ([`Node::wait`]), counted until it is dropped.
+#[must_use]
+pub struct Waiting<'n> {
+    calls: &'n Calls,
+    owner: String,
+    bytes: usize,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut waiting) = self.calls.waiting.lock()
+            && let Some(bytes) = waiting.get_mut(&self.owner)
+        {
+            *bytes = bytes.saturating_sub(self.bytes);
+            if *bytes == 0 {
+                waiting.remove(&self.owner);
+            }
+        }
+    }
 }
 
 /// One running call, counted until it is dropped.
@@ -174,7 +200,29 @@ impl Calls {
         Self {
             counts: Mutex::default(),
             per_owner: shares.calls,
+            waiting: Mutex::default(),
+            waiting_per_owner: shares.waiting,
         }
+    }
+
+    /// Counts `bytes` of a call on `owner`'s record that waits, or fails with
+    /// [`Error::CallsFull`]. Only for a call whose signature verified, as [`Calls::take`].
+    pub(crate) fn wait(&self, owner: &str, bytes: usize) -> Result<Waiting<'_>> {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .map_err(|_| Error::StateLost { sent: false })?;
+        let held = waiting.get(owner).copied().unwrap_or(0);
+        let total = held.saturating_add(bytes);
+        if total > self.waiting_per_owner {
+            return Err(Error::CallsFull);
+        }
+        waiting.insert(owner.to_string(), total);
+        Ok(Waiting {
+            calls: self,
+            owner: owner.to_string(),
+            bytes,
+        })
     }
 
     /// Counts a call on `owner`'s record, or fails with [`Error::CallsFull`]. Only for a call

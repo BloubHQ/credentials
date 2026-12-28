@@ -137,3 +137,44 @@ fn a_call_that_does_not_verify_takes_no_share() {
         Err(Error::CallsFull)
     );
 }
+
+#[test]
+fn only_calls_an_owners_caller_signed_wait_and_each_owner_has_its_share() {
+    let node = Node::new(NodeKey::generate(), MemorySink::new(), SystemClock).with_shares(Shares {
+        waiting: 100,
+        ..Shares::default()
+    });
+    let (alice, bob) = (owner(&node, "alice"), owner(&node, "bob"));
+    let first = node.wait(&alice.call(&node), 60).unwrap();
+    let full = node.wait(&alice.call(&node), 41);
+    assert_eq!(full.err(), Some(Error::CallsFull));
+    let second = node.wait(&alice.call(&node), 40).unwrap();
+    // The share of another owner is its own.
+    let _bob = node.wait(&bob.call(&node), 100).unwrap();
+    drop(first);
+    let _third = node.wait(&alice.call(&node), 60).unwrap();
+    drop(second);
+
+    // Nobody else uses up the share of an owner: not with another key,
+    let mut forged = alice.call(&node);
+    forged.auth = bob.call(&node).auth;
+    let refused = node.wait(&forged, 1).err();
+    assert!(matches!(refused, Some(Error::CallerInvalid { .. })));
+    // not with a policy of its own under the owner's name,
+    let elsewhere = Node::new(NodeKey::generate(), MemorySink::new(), SystemClock);
+    let mallory = owner(&elsewhere, "alice");
+    let refused = node.wait(&mallory.call(&node), 1).err();
+    assert_eq!(refused, Some(Error::PolicySignature));
+    // and not with a call that ran.
+    let ran = alice.call(&node);
+    let mut site = Beside {
+        node: &node,
+        then: Vec::new(),
+        results: Vec::new(),
+    };
+    // Waiting spends nothing: the call still runs.
+    drop(node.wait(&ran, 1).unwrap());
+    node.run(&ran, &mut site).result.unwrap();
+    let refused = node.wait(&ran, 1).err();
+    assert!(matches!(refused, Some(Error::CallerInvalid { .. })));
+}

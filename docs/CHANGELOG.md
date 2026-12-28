@@ -75,6 +75,10 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- A call waits for a free transport only when a caller of the owner signed it, and the calls of
+  one owner that wait hold at most half of `--max-buffered` (429, `calls_full`). Before, calls
+  nobody had checked could fill that memory. `Node::wait`, `Shares::waiting`; `server::half`
+  takes the bytes too.
 - The search for secrets in a response decodes up to three layers of percent escapes, JSON
   string escapes and HTML or XML character references, in any order, and finds a secret (or its
   base64 or hex) under them; also a secret stripped of the spaces around it or read as ISO

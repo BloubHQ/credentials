@@ -66,7 +66,7 @@ pub use browser::{Filled, MAX_CDP_COMMANDS, MAX_CDP_EVENTS};
 pub use handover::{HandOver, MAX_PACKAGE, Successor, TakenOver};
 pub use live::{
     CallerFrame, Closed, FromCaller, MAX_STREAMS, MAX_STREAMS_PER_CALLER, MAX_STREAMS_PER_OWNER,
-    Part, Relay, Shares,
+    Part, Relay, Shares, Waiting,
 };
 pub use park::{MAX_PARKED, MAX_PARKED_BYTES, MAX_PARKED_PER_OWNER};
 pub use proto::{CommandResult, MAX_COMMANDS_PER_CALL, MAX_MAIL_PER_CALL, SessionOutput};
@@ -296,6 +296,26 @@ fn compute_vars(now: u64) -> HashMap<Var, Vec<u8>> {
     let mut vars = stream_vars("", now);
     vars.remove(&Var::Host);
     vars
+}
+
+/// That the authorization was made about `now`.
+fn check_time(auth: &Authorization, now: u64) -> Result<()> {
+    if now.saturating_sub(auth.time_ms) > MAX_SKEW_MS
+        || auth.time_ms.saturating_sub(now) > MAX_FUTURE_MS
+    {
+        return Err(Error::CallerInvalid {
+            rule: "authorization too old or from the future",
+        });
+    }
+    Ok(())
+}
+
+/// What the replay cache knows an authorization of the caller `key` by.
+fn nonce_tag(key: &crate::keys::CallerPublicKey, auth: &Authorization) -> [u8; 32] {
+    let mut tag = Sha256::new();
+    tag.update(key.to_b64().as_bytes());
+    tag.update(auth.nonce);
+    tag.finalize().into()
 }
 
 /// Redacts and checks the projected response before it is handed back.
@@ -681,6 +701,50 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 record: None,
             },
         }
+    }
+
+    /// Counts a call that waits until the program around the node has room to run it, with the
+    /// `bytes` it holds, or refuses it: [`Error::CallsFull`] past the share of its owner
+    /// ([`Shares::waiting`]), and the error of [`Node::run`] when no caller of the owner signed
+    /// it, not lately, or it ran. So a stranger holds nothing here, and one owner not all.
+    ///
+    /// Nothing is spent or logged: the call is checked in full when it runs.
+    pub fn wait(&self, call: &SignedCall, bytes: usize) -> Result<Waiting<'_>> {
+        let (record, auth) = (&call.record, &call.auth);
+        let payload = call.body.payload();
+        let now = self.now()?;
+        let delegated = self.delegation_of(record, auth, &call.operation, &payload)?;
+        let signed = delegated.as_ref().map_or(&record.policy, |d| &d.policy);
+        let asked = Call {
+            node: &self.public,
+            record,
+            operation: &call.operation,
+            payload: payload.sha256(),
+        };
+        let key = match signed.policy.caller(&auth.caller) {
+            Ok(caller) => caller.key,
+            Err(_) if delegated.is_some() => return Err(auth.refuse(&asked)),
+            Err(unknown) => return Err(unknown),
+        };
+        check_time(auth, now)?;
+        auth.verify(&key, &asked)?;
+        let devices = {
+            let state = self.lock()?;
+            if state.nonces.seen.contains_key(&nonce_tag(&key, auth)) {
+                return Err(Error::CallerInvalid {
+                    rule: "authorization used before",
+                });
+            }
+            state.devices(&record.owner)
+        };
+        if delegated
+            .as_ref()
+            .is_some_and(|d| !devices.contains(&d.device))
+        {
+            return Err(Error::DelegationUnknown);
+        }
+        self.policies.verify(signed, &devices)?;
+        self.calls.wait(&record.owner, bytes)
     }
 
     /// Runs a call and, when it has an idempotency key, keeps its outcome for a repeat of it.
@@ -1538,13 +1602,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 operation: name.to_string(),
             });
         }
-        if now.saturating_sub(auth.time_ms) > MAX_SKEW_MS
-            || auth.time_ms.saturating_sub(now) > MAX_FUTURE_MS
-        {
-            return Err(Error::CallerInvalid {
-                rule: "authorization too old or from the future",
-            });
-        }
+        check_time(auth, now)?;
         if !verified {
             auth.verify(&caller.key, &call)?;
         }
@@ -1589,10 +1647,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         if keyed.is_none() {
             current.clone()?;
         }
-        let mut tag = Sha256::new();
-        tag.update(caller.key.to_b64().as_bytes());
-        tag.update(auth.nonce);
-        let tag: [u8; 32] = tag.finalize().into();
+        let tag = nonce_tag(&caller.key, auth);
         let mut who = Sha256::new();
         who.update(record.owner.as_bytes());
         who.update([0]);

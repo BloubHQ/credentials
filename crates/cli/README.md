@@ -399,7 +399,8 @@ Every error reply carries, besides `error` (a message for people, which may chan
   connection (or its sending side) while it waited, is answered 503 and was not run. One owner
   runs at most half of `--threads` (`--owner-threads`) and keeps at most half of `--streams`
   (16) open (`--owner-streams`); past that its call is answered 429 (`calls_full`,
-  `streams_full`). What an owner's device signs (`/revoke`,
+  `streams_full`). A call waits for a place only when a caller of its owner signed it, and the
+  waiting calls of one owner hold at most half of `--max-buffered`. What an owner's device signs (`/revoke`,
   `/approve`, `/limits`, ...), `GET /identity` and `GET /checkpoint` never wait behind them
   or behind slow clients.
 

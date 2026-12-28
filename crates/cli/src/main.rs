@@ -1529,7 +1529,7 @@ fn run(command: Command) -> Res<()> {
         Command::Answer(args) => answer(&args),
         Command::Approve(args) => approve(&args),
         Command::Serve(args) => {
-            let half = server::half(args.threads, args.streams);
+            let half = server::half(args.threads, args.streams, args.max_buffered);
             serve::serve(&serve::Config {
                 key: args.key,
                 log: args.log,
@@ -1542,6 +1542,8 @@ fn run(command: Command) -> Res<()> {
                 shares: Shares {
                     calls: args.owner_threads.unwrap_or(half.calls),
                     connections: args.owner_streams.unwrap_or(half.connections),
+                    // At least one call of the largest size.
+                    waiting: half.waiting.max(args.max_body),
                 },
                 max_connections: args.max_connections,
                 max_body: args.max_body,
