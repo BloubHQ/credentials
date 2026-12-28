@@ -73,6 +73,13 @@ before 1.0, minor versions may break formats and APIs.
 - Limits of the host by client address (#69): `credentials host --max-per-client`, and
   `--proxy-protocol` to read the address a load balancer states (versions 1 and 2).
 
+### Fixed
+
+- A write of log entries whose answer was lost is read back with a listing every S3 server
+  takes. MinIO refused the one before (501), so the node took no act until it was started again.
+  Found by the first run against an S3 server: `crates/lockedlog/tests/minio.rs`, with MinIO on
+  one machine. Amazon S3 itself is still not tested.
+
 ### Changed
 
 - One owner makes at most 200 calls and log entries per second in the long run, five minutes of

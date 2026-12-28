@@ -95,6 +95,8 @@ impl ObjectStore for Objects {
 
 impl ObjectHistory for Objects {
     fn versions(&self, prefix: &str, after: &str) -> Result<Vec<Version>, Error> {
+        // As MinIO, which answers 501 to any other.
+        assert!(after.starts_with(prefix), "{after} is not under {prefix}");
         if self.down.load(Ordering::SeqCst) {
             return Err(Error::NoTime);
         }

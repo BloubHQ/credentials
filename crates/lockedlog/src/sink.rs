@@ -388,8 +388,9 @@ fn create(store: &dyn ObjectHistory, key: &str, body: &[u8]) -> Result<bool, Err
         return Ok(true);
     }
     // An earlier write of this very object, whose answer was lost, or somebody else's.
-    let before = key.strip_suffix(".jsonl").unwrap_or_default();
-    let versions = store.versions(key, before)?;
+    // The marker of a listing must be under its prefix: not every S3 server takes another.
+    let name = key.strip_suffix(".jsonl").unwrap_or(key);
+    let versions = store.versions(name, name)?;
     for version in &versions {
         if store.get(version)? != body {
             return Ok(false);

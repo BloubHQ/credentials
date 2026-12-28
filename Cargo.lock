@@ -1348,11 +1348,14 @@ dependencies = [
  "base64",
  "engine",
  "hmac",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "server",
  "sha2",
  "thiserror",
+ "transport",
  "zeroize",
 ]
 
