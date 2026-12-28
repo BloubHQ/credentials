@@ -40,7 +40,7 @@ use engine::grant::{NodeIdentity, Revocation, SealedGrant};
 use engine::keys::{Endorsement, Retirement};
 use engine::limits::SpendingLimits;
 use engine::log::{LogSink, SignedEntry, SignedHead};
-use engine::node::{Clock, Node, SystemClock};
+use engine::node::{Clock, Node, Shares, SystemClock};
 use engine::record::Pin;
 use engine::session::SealedAnswer;
 use serde::de::DeserializeOwned;
@@ -66,8 +66,24 @@ pub const DEFAULT_THREADS: usize = 4;
 /// and was not run: it does not start long after its caller gave up and sent another.
 pub const DEFAULT_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Browser fills that run at once by default. A fill may take minutes, so it has transports of
+/// its own and does not hold up other calls.
+pub const DEFAULT_FILLS: usize = 4;
+
 /// Streaming calls (`/stream`) that run at once by default, each with its own transport.
 pub const DEFAULT_STREAMS: usize = 16;
+
+/// Half of `threads` and `streams` (at least one of each): what one owner may hold at once by
+/// default, so one owner cannot stop the others.
+pub const fn half(threads: usize, streams: usize) -> Shares {
+    const fn halved(n: usize) -> usize {
+        if n < 2 { 1 } else { n / 2 }
+    }
+    Shares {
+        calls: halved(threads),
+        connections: halved(streams),
+    }
+}
 
 /// A status and a JSON body.
 pub type Reply = (u16, Value);
@@ -128,9 +144,14 @@ pub struct Options {
     /// Bytes of request bodies held at once, across connections; past it a request is
     /// answered 503 before its body is read.
     pub max_buffered: usize,
+    /// Browser fills (`/call`) that run at once, each with its own transport; they wait and
+    /// are refused as calls are.
+    pub fills: usize,
     /// Streaming calls that run at once, each with its own transport; beyond it `/stream`
     /// answers 503 (the node bounds them per caller and owner too).
     pub streams: usize,
+    /// What one owner may hold of these at once; past it a call is answered 429.
+    pub shares: Shares,
 }
 
 impl Default for Options {
@@ -141,7 +162,9 @@ impl Default for Options {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_body: DEFAULT_MAX_BODY,
             max_buffered: DEFAULT_MAX_BUFFERED,
+            fills: DEFAULT_FILLS,
             streams: DEFAULT_STREAMS,
+            shares: half(DEFAULT_THREADS, DEFAULT_STREAMS),
         }
     }
 }
@@ -214,6 +237,8 @@ struct Shared<S: Sink, T, C: Clock> {
     /// Held while a checkpoint is handed over: the [`Sink::confirmed`] the last one covers.
     head_lock: Mutex<u64>,
     pool: Pool<T>,
+    /// The transports of browser fills.
+    fills: Pool<T>,
     /// The transports of streaming calls: they stay open, so they do not hold up acts.
     streams: Pool<T>,
     open: Arc<AtomicUsize>,
@@ -253,10 +278,14 @@ where
             max_connections: options.max_connections.max(1),
             max_body: options.max_body,
             max_buffered: options.max_buffered,
+            fills: options.fills.max(1),
             streams: options.streams,
+            shares: options.shares,
         };
+        let node = node.with_shares(options.shares);
         let bodies = BodyBudget::new(options.max_buffered);
         let pool = Pool::new((0..options.threads).map(|_| transport()).collect());
+        let fills = Pool::new((0..options.fills).map(|_| transport()).collect());
         let streams = Pool::new((0..options.streams).map(|_| transport()).collect());
         Self {
             shared: Arc::new(Shared {
@@ -264,6 +293,7 @@ where
                 hooks: Box::new(hooks),
                 head_lock: Mutex::new(0),
                 pool,
+                fills,
                 streams,
                 open: Arc::new(AtomicUsize::new(0)),
                 bodies,
@@ -491,15 +521,37 @@ impl<S: Sink, T: Transport, C: Clock> Shared<S, T, C> {
         }
     }
 
-    fn call(&self, transport: &mut T, body: &[u8]) -> Reply {
+    /// Runs a call on a transport of its pool. `gone` tells whether the client left; it is
+    /// asked when the call had to wait for a transport, and then the call is not run: nobody
+    /// would learn that it ran.
+    fn call(&self, body: &[u8], gone: &mut dyn FnMut() -> bool) -> Reply {
+        let refused = |(status, reply): Reply| (status, with(reply, "record", Value::Null));
         let call: SignedCall = match parse(body) {
             Ok(call) => call,
-            Err((status, mut reply)) => {
-                if let Some(object) = reply.as_object_mut() {
-                    object.insert("record".into(), Value::Null);
-                }
-                return (status, reply);
+            Err(reply) => return refused(reply),
+        };
+        // Which pool is decided before the call is checked: a call that does not verify gives
+        // its transport back at once, whichever it took.
+        let pool = if is_fill(&call) {
+            &self.fills
+        } else {
+            &self.pool
+        };
+        let mut lease = pool.try_lease();
+        if lease.is_none() {
+            lease = pool.lease(self.options.queue_timeout);
+            if lease.is_some() && gone() {
+                return refused(error_reply(
+                    503,
+                    "the client left before its call had a transport; the call was not run".into(),
+                ));
             }
+        }
+        let Some(transport) = lease.as_mut().and_then(|l| l.transport.as_mut()) else {
+            return refused(error_reply(
+                503,
+                "every transport is busy; the call was not run, try again later".into(),
+            ));
         };
         if let Some(reply) = self.halted() {
             return reply;
@@ -567,7 +619,7 @@ impl<S: Sink, T: Transport, C: Clock> Shared<S, T, C> {
         None
     }
 
-    fn route(&self, request: &Request) -> Reply {
+    fn route(&self, request: &Request, gone: &mut dyn FnMut() -> bool) -> Reply {
         let body = request.body.as_slice();
         let path = request.path.as_str();
         match (request.method.as_str(), path) {
@@ -598,17 +650,7 @@ impl<S: Sink, T: Transport, C: Clock> Shared<S, T, C> {
             ("POST", "/delegation/change") => {
                 self.act(body, |n, c: &DelegationChange| n.change_delegation(c))
             }
-            ("POST", "/call") => {
-                let mut lease = self.pool.lease(self.options.queue_timeout);
-                let Some(transport) = lease.as_mut().and_then(|l| l.transport.as_mut()) else {
-                    let reply = error_reply(
-                        503,
-                        "every transport is busy; the call was not run, try again later".into(),
-                    );
-                    return (reply.0, with(reply.1, "record", Value::Null));
-                };
-                self.call(transport, body)
-            }
+            ("POST", "/call") => self.call(body, gone),
             (
                 method,
                 "/identity" | "/checkpoint" | "/grant" | "/revoke" | "/pin" | "/device/add"
@@ -660,7 +702,7 @@ impl<S: Sink, T: Transport, C: Clock> Shared<S, T, C> {
                 }
                 // The body stays counted until its request is answered.
                 Ok((request, _held)) => {
-                    let (status, body) = self.route(&request);
+                    let (status, body) = self.route(&request, &mut || http::is_gone(&mut stream));
                     (status, body, format!("{} {}", request.method, request.path))
                 }
                 Err(ReadError::Reply(status, message)) => (
@@ -682,6 +724,12 @@ impl<S: Sink, T: Transport, C: Clock> Shared<S, T, C> {
     }
 }
 
+/// Whether the call runs a browser fill, by the policy it carries.
+fn is_fill(call: &SignedCall) -> bool {
+    let operation = call.record.policy.policy.operation(&call.operation);
+    operation.is_ok_and(|o| o.connection() == Some(engine::policy::Connection::Browser))
+}
+
 fn status_of(error: &Error) -> u16 {
     match error {
         // Failures before the caller is authenticated share one status, so the status tells
@@ -694,9 +742,11 @@ fn status_of(error: &Error) -> u16 {
         Error::LogUnconfirmed | Error::LogHalted | Error::StateLost { .. } => 503,
         Error::Transport(_) | Error::ServerUntrusted { .. } | Error::AuthRefused { .. } => 502,
         Error::CallInProgress | Error::CallRepeated => 409,
-        Error::RateLimited | Error::ParkedFull | Error::RepeatsFull | Error::StreamsFull { .. } => {
-            429
-        }
+        Error::RateLimited
+        | Error::ParkedFull
+        | Error::RepeatsFull
+        | Error::CallsFull
+        | Error::StreamsFull { .. } => 429,
         e if e.is_caller_error() => 400,
         _ => 403,
     }
@@ -909,6 +959,56 @@ mod tests {
         }
     }
 
+    fn https() -> Value {
+        json!({"name": "act", "steps": [
+            {"do": "open", "connection": "https",
+             "destinations": [{"host": "api.example.com", "port": 443}]},
+            {"do": "send", "request": {"from": "fixed", "method": "GET", "path": "/"},
+             "inject": [{"target": {"kind": "header", "name": "Authorization"},
+                         "template": "Bearer {{token}}"}]},
+            {"do": "return"}
+        ]})
+    }
+
+    fn fill() -> Value {
+        json!({"name": "act", "steps": [
+            {"do": "open", "connection": "browser",
+             "destinations": [{"host": "cdp.example.com", "port": 443}]},
+            {"do": "send", "request": {"from": "fixed", "method": "GET", "path": "/b1"},
+             "inject": [{"target": {"kind": "header", "name": "Authorization"},
+                         "template": "Bearer {{token}}"}]},
+            {"do": "send", "fill": {
+                "origin": "https://site.example.com",
+                "fields": [{"selector": "#pw", "template": "{{token}}"}],
+                "submit": {"selector": "form"}, "wait_ms": 300}},
+            {"do": "return"}
+        ]})
+    }
+
+    /// A call of an owner who granted nothing: the node refuses it (403) once it
+    /// has a transport.
+    fn signed_call(server: &Server<TestSink, NoTransport>, operation: Value) -> Vec<u8> {
+        use engine::policy::{Caller, FieldSpec, Policy};
+        let caller = engine::keys::CallerKey::generate();
+        let policy = Policy::new()
+            .with_field(FieldSpec::secret("token"))
+            .with_operation(serde_json::from_value(operation).unwrap())
+            .with_caller(Caller::new("app", caller.public(), ["act"]));
+        let signed = engine::keys::DeviceKey::generate()
+            .sign_policy(policy)
+            .unwrap();
+        let mut values = engine::fields::Fields::new();
+        values
+            .insert("token", b"a token of the test".to_vec())
+            .unwrap();
+        let user = engine::keys::UserKey::generate();
+        let record = engine::record::Record::seal(&user, "item", "alice", signed, &values).unwrap();
+        let node = server.node().public_key();
+        let body = engine::call::Body::http_fixed();
+        let call = caller.sign_call("app", &node, record, "act", body).unwrap();
+        serde_json::to_vec(&call).unwrap()
+    }
+
     fn server(hooks: impl Hooks + 'static) -> Server<TestSink, NoTransport> {
         let node = Node::new(NodeKey::generate(), TestSink::default(), SystemClock);
         Server::new(node, || NoTransport, Options::default(), hooks)
@@ -974,7 +1074,7 @@ mod tests {
             for request in &requests {
                 let shared = &server.shared;
                 scope.spawn(move || {
-                    let reply = shared.route(request);
+                    let reply = shared.route(request, &mut || false);
                     assert_eq!(reply.0, 200, "{}", reply.1);
                 });
             }
@@ -1007,7 +1107,10 @@ mod tests {
     fn a_node_state_poisoned_by_a_panic_halts_the_server() {
         let server = server(NoHooks);
         assert!(server.shared.halted().is_none());
-        assert_eq!(server.shared.route(&get("/checkpoint")).0, 200);
+        assert_eq!(
+            server.shared.route(&get("/checkpoint"), &mut || false).0,
+            200
+        );
         let poisoned = catch_unwind(AssertUnwindSafe(|| {
             server
                 .node()
@@ -1019,7 +1122,10 @@ mod tests {
         assert_eq!(status, 503);
         assert!(body.to_string().contains("lost to a panic"));
         // No checkpoint of the lost state is signed either.
-        assert_ne!(server.shared.route(&get("/checkpoint")).0, 200);
+        assert_ne!(
+            server.shared.route(&get("/checkpoint"), &mut || false).0,
+            200
+        );
     }
 
     /// A slow `/call` holds every transport; what an owner sends to stop or steer the node
@@ -1053,7 +1159,7 @@ mod tests {
                     query: String::new(),
                     body: b"{}".to_vec(),
                 };
-                let _ = done.send(shared.route(&request).0);
+                let _ = done.send(shared.route(&request, &mut || false).0);
             });
             // `{}` is none of these acts: 400 shows the act was reached.
             let status = answer.recv_timeout(std::time::Duration::from_secs(2));
@@ -1075,16 +1181,78 @@ mod tests {
             method: "POST".into(),
             path: "/call".into(),
             query: String::new(),
-            body: b"{}".to_vec(),
+            body: signed_call(&server, https()),
         };
         let held = server.shared.pool.try_lease().unwrap();
-        let (status, body) = server.shared.route(&call);
+        let (status, body) = server.shared.route(&call, &mut || false);
         assert_eq!(status, 503);
         assert!(body.to_string().contains("was not run"));
         assert_eq!(body.get("record"), Some(&Value::Null));
-        // With the transport back the call is read (and `{}` is not one).
+        // With the transport back the node is asked (and knows no such owner).
         drop(held);
-        assert_eq!(server.shared.route(&call).0, 400);
+        assert_eq!(server.shared.route(&call, &mut || false).0, 403);
+    }
+
+    #[test]
+    fn a_call_whose_client_left_while_it_waited_is_not_run() {
+        let node = Node::new(NodeKey::generate(), TestSink::default(), SystemClock);
+        let options = Options {
+            threads: 1,
+            ..Options::default()
+        };
+        let server = Server::new(node, || NoTransport, options, NoHooks);
+        let body = signed_call(&server, https());
+        // At once there is a transport: nobody asks.
+        let mut never = || panic!("asked without waiting");
+        assert_eq!(server.shared.call(&body, &mut never).0, 403);
+        for (left, status) in [(true, 503), (false, 403)] {
+            let held = server.shared.pool.try_lease().unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(50));
+                    drop(held);
+                });
+                let reply = server.shared.call(&body, &mut || left);
+                assert_eq!(reply.0, status, "{}", reply.1);
+                assert_eq!(reply.1.to_string().contains("was not run"), left);
+            });
+        }
+        // It gave its transport back.
+        assert!(server.shared.pool.try_lease().is_some());
+    }
+
+    #[test]
+    fn a_browser_fill_and_a_call_do_not_wait_for_each_other() {
+        let server = server(NoHooks);
+        let (call, fill) = (signed_call(&server, https()), signed_call(&server, fill()));
+        let shared = &server.shared;
+        let run = |body: &[u8]| {
+            let start = Instant::now();
+            let status = shared.call(body, &mut || true).0;
+            assert!(start.elapsed() < DEFAULT_QUEUE_TIMEOUT);
+            status
+        };
+        let calls: Vec<_> = (0..DEFAULT_THREADS)
+            .map(|_| shared.pool.try_lease().unwrap())
+            .collect();
+        assert_eq!(
+            run(&fill),
+            403,
+            "reached the node, which knows no such owner"
+        );
+        drop(calls);
+        let _fills: Vec<_> = (0..DEFAULT_FILLS)
+            .map(|_| shared.fills.try_lease().unwrap())
+            .collect();
+        assert_eq!(run(&call), 403);
+    }
+
+    #[test]
+    fn an_owner_gets_half_and_at_least_one() {
+        for (threads, streams, calls, connections) in [(4, 16, 2, 8), (1, 0, 1, 1), (3, 5, 1, 2)] {
+            let shares = Shares { calls, connections };
+            assert_eq!(half(threads, streams), shares);
+        }
     }
 
     #[test]

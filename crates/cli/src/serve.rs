@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use engine::Error;
 use engine::keys::NodeKey;
 use engine::log::{KeyRecord, LogSink, SignedEntry, SignedHead};
-use engine::node::{Node, SystemClock};
+use engine::node::{Node, Shares, SystemClock};
 use server::logfile::{FileSink, HeadFile, head_path};
 use server::{Options, Server};
 use transport::TlsTransport;
@@ -45,6 +45,10 @@ pub struct Config {
     pub anchor: Option<PathBuf>,
     /// Requests that run acts at once (each with its own TLS transport).
     pub threads: usize,
+    /// Streaming calls at once.
+    pub streams: usize,
+    /// Calls and open connections one owner may hold at once.
+    pub shares: Shares,
     /// Most connections open at once.
     pub max_connections: usize,
     /// Largest request body, in bytes.
@@ -99,7 +103,8 @@ pub fn serve(config: &Config) -> Res<()> {
             max_connections: config.max_connections,
             max_body: config.max_body,
             max_buffered: config.max_buffered,
-            streams: server::DEFAULT_STREAMS,
+            streams: config.streams,
+            shares: config.shares,
             ..Options::default()
         },
         HeadFile(head_path(&config.log)),

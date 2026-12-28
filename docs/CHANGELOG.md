@@ -25,8 +25,18 @@ before 1.0, minor versions may break formats and APIs.
 - Owners read their entries without the node: `log::OwnerCopy`, the owner's log key sealed to
   its user key (`LogSink::put_owner_copy`), and `credentials verify --user-key --owner-copy`.
 
+- Limits of the host by client address (#69): `credentials host --max-per-client`, and
+  `--proxy-protocol` to read the address a load balancer states (versions 1 and 2).
+
 ### Changed
 
+- One owner no longer stops the others (#69): it runs at most half of the calls and keeps at
+  most half of the streams open (`Node::with_shares`, `server::Options::shares`, `credentials
+  serve --owner-threads --owner-streams`), past that `calls_full` or `streams_full` (429).
+  Before, four slow calls of one owner held every place. Browser fills, which may take
+  minutes, run in places of their own (`Options::fills`, 4).
+- Server: a call whose client closed the connection while the call waited for a place is not
+  run. The head of a request has 2 seconds (`http::HEAD_DEADLINE`) instead of 10.
 - **Breaking (API):** `CallerKey::authorize_as` is `authorize_with` and takes `CallTerms` (the
   delegation and the idempotency key).
 - Engine: an act waits for the storage of its entry with the node's state unlocked

@@ -28,7 +28,7 @@ use engine::caller::CallTerms;
 use engine::fields::Fields;
 use engine::grant::{GrantTerms, LogBucket, NodeIdentity};
 use engine::keys::{CallerKey, DeviceKey, DevicePublicKey, NodeKey, UserKey};
-use engine::node::{Node, SystemClock, now_ms};
+use engine::node::{Node, Shares, SystemClock, now_ms};
 use engine::policy::ChallengeKind;
 use engine::policy::{Destination, Method, Policy, SignedPolicy};
 use engine::record::Record;
@@ -518,12 +518,22 @@ struct ServeArgs {
     /// operator cannot roll it back.
     #[arg(long)]
     anchor: Option<PathBuf>,
-    /// Requests that run acts (grant, pin, call...) at once; reads of the identity and the
-    /// checkpoint do not wait for them.
-    #[arg(long, default_value_t = 4)]
+    /// Calls that run at once, besides browser fills and streaming calls; what owners' devices
+    /// sign (grant, revoke, pin...) does not wait for them.
+    #[arg(long, default_value_t = server::DEFAULT_THREADS)]
     threads: usize,
+    /// Calls one owner may run at once; half of --threads by default. A further one is
+    /// answered 429.
+    #[arg(long, value_name = "N")]
+    owner_threads: Option<usize>,
+    /// Streaming calls at once; beyond it the server answers 503.
+    #[arg(long, default_value_t = server::DEFAULT_STREAMS)]
+    streams: usize,
+    /// Connections one owner may keep open at once (at most 16); half of --streams by default.
+    #[arg(long, value_name = "N")]
+    owner_streams: Option<usize>,
     /// Most connections open at once; beyond it the server answers 503. Each client has
-    /// 10 seconds to send its whole request.
+    /// 2 seconds to send the head of its request and 10 for all of it.
     #[arg(long, default_value_t = serve::DEFAULT_MAX_CONNECTIONS)]
     max_connections: usize,
     /// Largest request body, in bytes; a larger one is refused (413) before it is read.
@@ -575,6 +585,16 @@ struct HostArgs {
     /// Most client connections open at once; beyond it the host answers 503.
     #[arg(long, default_value_t = serve::DEFAULT_MAX_CONNECTIONS)]
     max_connections: usize,
+    /// Most of them from one client address (an IPv6 /64 counts as one); beyond it the host
+    /// answers 429. Without it one client may take them all. Behind a load balancer, use it
+    /// with --proxy-protocol, or every client has the address of the balancer.
+    #[arg(long, value_name = "N")]
+    max_per_client: Option<usize>,
+    /// Expect a PROXY protocol header (version 1 or 2) at the start of each connection, as a
+    /// load balancer sends it, and refuse a connection without one. Only when nothing but the
+    /// balancer can reach --listen: the header is believed.
+    #[arg(long)]
+    proxy_protocol: bool,
 }
 
 #[derive(Subcommand)]
@@ -1343,16 +1363,24 @@ fn run(command: Command) -> Res<()> {
         }
         Command::Answer(args) => answer(&args),
         Command::Approve(args) => approve(&args),
-        Command::Serve(args) => serve::serve(&serve::Config {
-            key: args.key,
-            log: args.log,
-            listen: args.listen,
-            anchor: args.anchor,
-            threads: args.threads,
-            max_connections: args.max_connections,
-            max_body: args.max_body,
-            max_buffered: args.max_buffered,
-        })
+        Command::Serve(args) => {
+            let half = server::half(args.threads, args.streams);
+            serve::serve(&serve::Config {
+                key: args.key,
+                log: args.log,
+                listen: args.listen,
+                anchor: args.anchor,
+                threads: args.threads,
+                streams: args.streams,
+                shares: Shares {
+                    calls: args.owner_threads.unwrap_or(half.calls),
+                    connections: args.owner_streams.unwrap_or(half.connections),
+                },
+                max_connections: args.max_connections,
+                max_body: args.max_body,
+                max_buffered: args.max_buffered,
+            })
+        }
         // Whatever stops the server from starting or running is a key, log or socket
         // failure.
         .map_err(|e| Failure::io(e.message)),
@@ -1372,6 +1400,8 @@ fn run(command: Command) -> Res<()> {
             }),
             allow: args.allow,
             max_connections: args.max_connections,
+            max_per_client: args.max_per_client,
+            proxy_protocol: args.proxy_protocol,
         })
         .map_err(|e| match e {
             host::Error::Unsupported => Failure::usage(e.to_string()),

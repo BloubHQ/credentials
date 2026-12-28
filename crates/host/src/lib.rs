@@ -15,6 +15,7 @@
 // The log writer and the checks are used by the Linux program (and the tests) only.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+pub mod clients;
 pub mod credentials;
 
 use std::collections::HashMap;
@@ -70,6 +71,11 @@ pub struct Config {
     pub allow: Vec<String>,
     /// Most client connections open at once.
     pub max_connections: usize,
+    /// Most of them from one client address; `None`: no bound of its own.
+    pub max_per_client: Option<usize>,
+    /// Every connection starts with a PROXY protocol header (version 1 or 2) of the load
+    /// balancer in front of this host, which states the client address.
+    pub proxy_protocol: bool,
 }
 
 /// Whether the relay may connect to `host:port` over TCP: any destination with an empty
@@ -255,9 +261,8 @@ pub enum HandOverError {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io;
-    use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+    use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::Duration;
 
@@ -266,10 +271,13 @@ mod linux {
     use relay::{answer_tunnel, serve_log, splice};
     use transport::Socket;
 
+    use super::clients::{Clients, Refused, read_proxy_header};
     use super::{Config, Error, LogDir, allowed, allowed_datagrams};
 
     /// How long the relay waits to connect to a destination.
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+    /// How long a load balancer has to send its PROXY protocol header.
+    const PROXY_TIMEOUT: Duration = Duration::from_secs(2);
     /// How long a relayed connection may stay silent (the node gives up after 120 s).
     const IDLE_TIMEOUT: Duration = Duration::from_secs(130);
 
@@ -386,6 +394,29 @@ mod linux {
         }
     }
 
+    fn refuse(client: &mut TcpStream, refused: Refused) {
+        let (status, body): (u16, &[u8]) = match refused {
+            Refused::Full => (
+                503,
+                br#"{"error":"too many connections; try again later","code":"unavailable"}"#,
+            ),
+            Refused::Client => (
+                429,
+                br#"{"error":"too many connections from this address","code":"rate_limited"}"#,
+            ),
+        };
+        server::http::respond(client, status, body);
+    }
+
+    /// The address of the client: of the connection, or as the load balancer states it.
+    fn client_address(client: &mut TcpStream, proxied: bool) -> io::Result<Option<IpAddr>> {
+        if !proxied {
+            return client.peer_addr().map(|address| Some(address.ip()));
+        }
+        client.set_read_timeout(Some(PROXY_TIMEOUT))?;
+        read_proxy_header(client)
+    }
+
     /// Runs the host program until the TCP listener fails.
     pub fn run(config: &Config) -> Result<(), Error> {
         let store = Arc::new(LogDir::new(&config.log_dir)?.with_bucket(config.log_bucket.clone()));
@@ -437,21 +468,34 @@ mod linux {
             config.log_port,
             config.log_dir.display()
         );
-        let open = Arc::new(AtomicUsize::new(0));
-        let max = config.max_connections.max(1);
+        let clients = Clients::new(config.max_connections, config.max_per_client);
+        let proxied = config.proxy_protocol;
         let (cid, port) = (config.enclave_cid, config.http_port);
         for client in listener.incoming() {
             let Ok(mut client) = client else { continue };
-            if open.fetch_add(1, Ordering::SeqCst) >= max {
-                open.fetch_sub(1, Ordering::SeqCst);
-                let body = br#"{"error":"too many connections; try again later"}"#;
-                server::http::respond(&mut client, 503, body);
-                continue;
-            }
-            let open = Arc::clone(&open);
+            let mut counted = match clients.accept() {
+                Ok(counted) => counted,
+                Err(refused) => {
+                    refuse(&mut client, refused);
+                    continue;
+                }
+            };
             spawn("forward", move || {
+                let address = match client_address(&mut client, proxied) {
+                    Ok(address) => address,
+                    Err(e) => {
+                        eprintln!("refused a connection: {e}");
+                        return;
+                    }
+                };
+                if let Some(address) = address
+                    && let Err(refused) = counted.of(address)
+                {
+                    refuse(&mut client, refused);
+                    return;
+                }
                 forward(client, cid, port);
-                open.fetch_sub(1, Ordering::SeqCst);
+                drop(counted);
             });
         }
         Ok(())

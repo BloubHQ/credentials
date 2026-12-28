@@ -172,6 +172,9 @@ pub enum Error {
     /// Too many operations wait for the owner, or for all owners of the node.
     #[error("too many operations wait for an answer or an approval")]
     ParkedFull,
+    /// The owner has as many calls running as it may at once. This one was not run.
+    #[error("too many calls of this owner are running")]
+    CallsFull,
     /// The first call with this idempotency key still runs. This one was not run: ask again
     /// with the same key.
     #[error("the first call with this idempotency key is still running")]
@@ -507,6 +510,7 @@ impl Error {
             | Error::ParkedFull
             | Error::CallInProgress
             | Error::RepeatsFull
+            | Error::CallsFull
             | Error::StreamsFull { .. } => true,
             _ => false,
         }
@@ -534,6 +538,7 @@ impl Error {
             Error::CallRepeated => "call_repeated",
             Error::IdempotencyMismatch => "idempotency_mismatch",
             Error::RepeatsFull => "repeats_full",
+            Error::CallsFull => "calls_full",
             Error::ChallengeFailed { .. } => "challenge_failed",
             Error::AnswerInvalid { .. } => "answer_invalid",
             Error::SessionExpired { .. } => "session_expired",

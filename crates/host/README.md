@@ -22,7 +22,11 @@ It does three things, each on its own vsock port (the defaults match the enclave
   of `credentials serve` ([crates/cli](../cli#the-server)) plus
   `GET /attestation?nonce=<base64url>` (`{"identity": ..., "document": <base64url NSM
   attestation document>}`). At most `--max-connections` (64) are open at once; beyond that
-  it answers 503, and 502 when the enclave is unreachable. Like `serve`, it speaks plain HTTP:
+  it answers 503, and 502 when the enclave is unreachable. `--max-per-client N` lets one
+  address (an IPv6 /64 counts as one) hold at most N of them and answers 429 past it; without
+  it one client can take them all. Behind a load balancer add `--proxy-protocol`: each
+  connection must then start with a PROXY protocol header (version 1 or 2), which states the
+  client's address. It is believed, so nothing but the balancer may reach `--listen`. Like `serve`, it speaks plain HTTP:
   terminate TLS in front of it and limit who can connect.
 - **Egress relay** (vsock port `--egress-port`, 5001). The node sends `CONNECT host:port`; the
   host connects over TCP within 10 s and answers `OK`, or `ERR <reason>`, then copies bytes

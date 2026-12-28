@@ -488,6 +488,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             CheckedCall::Runs(policy, operation, checked) => (policy, operation, checked),
             CheckedCall::Repeats(output) => return Ok(output),
         };
+        let _running = self.calls.take(&record.owner)?;
         // A protocol connection or a browser is open for the whole call: the call that goes
         // on takes one of the bounded slots, as the one that started it did. Taken before the
         // waiting operation is, so a full node leaves it waiting.

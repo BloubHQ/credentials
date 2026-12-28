@@ -64,7 +64,7 @@ pub use browser::{Filled, MAX_CDP_COMMANDS, MAX_CDP_EVENTS};
 pub use handover::{HandOver, MAX_PACKAGE, Successor, TakenOver};
 pub use live::{
     CallerFrame, Closed, FromCaller, MAX_STREAMS, MAX_STREAMS_PER_CALLER, MAX_STREAMS_PER_OWNER,
-    Part, Relay,
+    Part, Relay, Shares,
 };
 pub use park::{MAX_PARKED, MAX_PARKED_BYTES, MAX_PARKED_PER_OWNER};
 pub use proto::{CommandResult, MAX_COMMANDS_PER_CALL, MAX_MAIL_PER_CALL, SessionOutput};
@@ -566,6 +566,8 @@ pub struct Node<S: LogSink, C: Clock> {
     state: Mutex<State<S>>,
     /// The connections open now (WebSockets, streamed responses).
     live: live::Slots,
+    /// The calls that run now.
+    calls: live::Calls,
     /// Set, under the lock of `state`, when `State::handed_over` is: live loops read it
     /// without taking that lock. It never goes back to false, as `handed_over` never does.
     handed_over: AtomicBool,
@@ -743,6 +745,13 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         self
     }
 
+    /// Bounds what one owner may hold of this node at once, so the others find room.
+    pub fn with_shares(mut self, shares: Shares) -> Self {
+        self.live = live::Slots::new(shares);
+        self.calls = live::Calls::new(shares);
+        self
+    }
+
     fn with_log(
         log: Log,
         seal: (SealSecret, NodeSealKey),
@@ -764,7 +773,8 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             seal: seal.0,
             state_key,
             clock,
-            live: live::Slots::default(),
+            live: live::Slots::new(live::Shares::default()),
+            calls: live::Calls::new(live::Shares::default()),
             handed_over: AtomicBool::new(false),
             holds: park::Holds::default(),
             policies: crate::policy::VerifiedPolicies::default(),
@@ -1723,6 +1733,11 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         let (policy, operation, checked) = match checked {
             CheckedCall::Runs(policy, operation, checked) => (policy, operation, checked),
             CheckedCall::Repeats(output) => return Ok(output),
+        };
+        // A call that streams is bounded by its connection instead.
+        let _running = match relay {
+            Some(_) => None,
+            None => Some(self.calls.take(&record.owner)?),
         };
         // What the caller sends is checked in full before the record is opened, so a refused
         // request leaves no entry and reaches no server.

@@ -321,8 +321,8 @@ for `env:VAR` is set with `$env:HMAC_KEY = "..."`.
 | `call resume --caller-key F --caller N --node ID --record R --operation OP --pending P [--out\|--send]` | Goes on with an operation that waited, once the owner answered or approved. |
 | `answer --device F --owner O --node ID --pending P --code @path\|env:V [--out\|--send]` | Answers the challenge of a waiting operation (`POST /answer`), signed by the device and sealed to the node. |
 | `approve --device F --node ID --pending P [--hash H] [--out\|--send]` | Without `--hash`: prints the lines of the summary of a waiting operation (stderr) and its hash (stdout), signs nothing, exits 6. With the hash printed: approves it (`POST /approve`), or refuses if the summary is another. A pending reply whose id is not its summary's, or a malformed summary, is refused. |
-| `serve --key F --log L [--listen A] [--anchor H] [--threads N] [--max-connections N] [--max-body BYTES]` | The node server. |
-| `host --enclave-cid CID --log-dir D [--listen A] [--allow HOST:PORT...] [--log-bucket REGION/ACCOUNT/BUCKET [--log-credentials CMD]] [--http-port P] [--egress-port P] [--log-port P] [--max-connections N]` | The parent-instance side of a node in a Nitro Enclave (Linux only). |
+| `serve --key F --log L [--listen A] [--anchor H] [--threads N] [--owner-threads N] [--streams N] [--owner-streams N] [--max-connections N] [--max-body BYTES]` | The node server. |
+| `host --enclave-cid CID --log-dir D [--listen A] [--allow HOST:PORT...] [--log-bucket REGION/ACCOUNT/BUCKET [--log-credentials CMD]] [--http-port P] [--egress-port P] [--log-port P] [--max-connections N] [--max-per-client N] [--proxy-protocol]` | The parent-instance side of a node in a Nitro Enclave (Linux only). |
 | `hand-over --from-cid CID --to-cid CID --statement S --bundle B` | Hands the state of a running enclave over to an enclave of a newer release (Linux parent instance only). Both enclaves check the signed successor statement (`successor.json` and its Sigstore bundle `successor.sigstore.json`) and each other's attestation; this command only carries the messages. |
 | `node identity --key F \| --url U [--out ID]` | The node identity JSON. |
 | `verify LOG NODE_KEY [--head H] [--owner O] [--user-key F] [--json]` | Checks a node log offline (own exit codes 0, 1, 2). |
@@ -384,12 +384,16 @@ Every error reply carries, besides `error` (a message for people, which may chan
   no_grant (request ...)`).
 
 - **Limits.** One request per connection (`Connection: close`). At most `--max-connections`
-  (64) connections are open at once; beyond that the server answers 503. A client has 10
-  seconds to send its whole request; the head is limited to 16 KiB, and a body larger than
+  (64) connections are open at once; beyond that the server answers 503. A client has 2
+  seconds to send the head of its request and 10 for all of it; the head is limited to 16 KiB, and a body larger than
   `--max-body` (4 MiB: a call with a 1 MiB input and a record of about 2 MiB) is refused with
   413 before it is read. A POST needs `Content-Length`; chunked bodies are refused. At most
-  `--threads` (4) calls (`POST /call`) run at once; one that finds no free place within 5
-  seconds is answered 503 and was not run. What an owner's device signs (`/revoke`,
+  `--threads` (4) calls (`POST /call`) run at once, browser fills in 4 places
+  of their own; one that finds no free place within 5 seconds, or whose client closed the
+  connection (or its sending side) while it waited, is answered 503 and was not run. One owner
+  runs at most half of `--threads` (`--owner-threads`) and keeps at most half of `--streams`
+  (16) open (`--owner-streams`); past that its call is answered 429 (`calls_full`,
+  `streams_full`). What an owner's device signs (`/revoke`,
   `/approve`, `/limits`, ...), `GET /identity` and `GET /checkpoint` never wait behind them
   or behind slow clients.
 
