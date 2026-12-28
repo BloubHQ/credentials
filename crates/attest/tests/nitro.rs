@@ -143,6 +143,16 @@ fn a_real_document_verifies() {
 }
 
 #[test]
+fn the_time_of_a_real_document_is_read() {
+    assert_eq!(
+        attest::stated_time_ms(DOCUMENT).unwrap() / 1000,
+        TIMESTAMP_S
+    );
+    assert!(attest::stated_time_ms(b"").is_err());
+    assert!(attest::stated_time_ms(&vec![0; attest::MAX_DOCUMENT_LEN + 1]).is_err());
+}
+
+#[test]
 fn a_tagged_document_verifies() {
     let mut tagged = vec![0xd2];
     tagged.extend_from_slice(DOCUMENT);

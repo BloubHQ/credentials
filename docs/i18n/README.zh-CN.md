@@ -392,7 +392,8 @@ flowchart LR
 - **日志。** 条目发往主机，主机将每个条目追加到 `<log-dir>/<node log key>.jsonl`，并在确认之前对其执行
   `sync_data`；节点只有在收到该确认后才把条目视为已存储，否则停止，并与主机报告的内容进行核对。
   检查点写入 `<node log key>.jsonl.head.json`。照常用 `credentials verify` 检查日志。
-- **时钟。** 节点使用 enclave 的系统时钟，它来自主机的 hypervisor（见[威胁模型](../threat-model.md)）。
+- **时钟。** 节点使用 NSM 的时间（证明文档中写明的时间）来判断授权、调用和服务器证书，每分钟校正一次，
+  不读取 enclave 的系统时钟（见[威胁模型](../threat-model.md)）。
 
 ### 授权前验证节点
 

@@ -37,10 +37,12 @@ use std::time::{Duration, Instant};
 
 use engine::egress::{Arrived, ClientIdentity, Stream, Transport, Version, Versions};
 use engine::error::TransportKind;
+use engine::node::{Clock as _, SystemClock};
 use engine::policy::Destination;
 use engine::{Error, Result};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::time_provider::TimeProvider;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -292,6 +294,28 @@ pub struct TlsTransport {
     stream_timeout: Duration,
     connector: Arc<dyn Connector>,
     datagrams: Box<dyn udp::DatagramConnector>,
+    clock: Arc<WallClock>,
+}
+
+/// The time certificates are judged by.
+struct WallClock(Box<dyn Fn() -> Option<u64> + Send + Sync>);
+
+impl WallClock {
+    fn now(&self) -> Option<UnixTime> {
+        (self.0)().map(|ms| UnixTime::since_unix_epoch(Duration::from_millis(ms)))
+    }
+}
+
+impl std::fmt::Debug for WallClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WallClock")
+    }
+}
+
+impl TimeProvider for WallClock {
+    fn current_time(&self) -> Option<UnixTime> {
+        self.now()
+    }
 }
 
 impl Default for TlsTransport {
@@ -322,6 +346,7 @@ impl TlsTransport {
             stream_timeout: Duration::from_secs(3600),
             connector: Arc::new(TcpConnector::new()),
             datagrams: Box::new(udp::UdpConnector::new()),
+            clock: Arc::new(WallClock(Box::new(|| SystemClock.checked_now_ms()))),
         }
     }
 
@@ -347,6 +372,13 @@ impl TlsTransport {
         self.connector(TcpConnector::with_resolver(resolve))
     }
 
+    /// Judges the certificates of servers by this clock (Unix milliseconds) instead of the
+    /// system clock. While it answers `None` every connection is refused.
+    pub fn clock(mut self, now_ms: impl Fn() -> Option<u64> + Send + Sync + 'static) -> Self {
+        self.clock = Arc::new(WallClock(Box::new(now_ms)));
+        self
+    }
+
     /// Replaces what opens the datagram sockets of `udp` and `dtls` operations
     /// ([`udp::UdpConnector`] by default; in an enclave, the relay's).
     pub fn datagrams(mut self, connector: impl udp::DatagramConnector + 'static) -> Self {
@@ -366,11 +398,13 @@ impl TlsTransport {
         alpn: &[&[u8]],
     ) -> Result<Arc<ClientConfig>> {
         let tls = |_| fault(TransportKind::Tls, false);
-        let builder =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(tls)?
-                .with_root_certificates(self.roots.clone());
+        let builder = ClientConfig::builder_with_details(
+            Arc::new(rustls::crypto::ring::default_provider()),
+            self.clock.clone(),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(tls)?
+        .with_root_certificates(self.roots.clone());
         let mut config = match identity {
             None => builder.with_no_client_auth(),
             Some(identity) => {
@@ -753,7 +787,12 @@ impl Transport for TlsTransport {
             .datagrams
             .open(&destination.host, destination.port, deadline)
             .map_err(|e| fault(io_kind(&e), false))?;
-        let trust = dtls::Trust::new(self.roots.clone(), &destination.host, pins, intermediates);
+        let now = self
+            .clock
+            .now()
+            .ok_or_else(|| fault(TransportKind::Tls, false))?;
+        let trust =
+            dtls::Trust::new(self.roots.clone(), &destination.host, pins, intermediates).at(now);
         let stream =
             dtls::DtlsStream::connect(socket, trust, self.io_timeout.min(udp::READ_WAIT), deadline)
                 .map_err(|e| e.into_engine(false))?;

@@ -419,7 +419,8 @@ flowchart LR
   뒤에 확정합니다. 노드는 그 확정을 받은 뒤에만 항목이 저장된 것으로 보고, 그렇지 않으면 멈추며, host가
   알려 주는 상태와 조정(reconcile)합니다. 체크포인트는 `<node log key>.jsonl.head.json`에 저장됩니다.
   로그는 평소처럼 `credentials verify`로 검증하세요.
-- **시계.** 노드는 enclave의 시스템 시계를 쓰며, 이 시계는 host 하이퍼바이저에서 옵니다
+- **시계.** 노드는 grant, 호출, 서버 인증서를 판단할 때 NSM의 시간(attestation 문서에 적힌 시간)을
+  쓰고 1분마다 보정합니다. enclave의 시스템 시계는 읽지 않습니다
   ([위협 모델](../threat-model.md) 참고).
 
 ### grant 전에 노드 검증

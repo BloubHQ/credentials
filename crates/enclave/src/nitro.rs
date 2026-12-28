@@ -12,7 +12,7 @@ use aws_nitro_enclaves_nsm_api::api::{Request, Response};
 use aws_nitro_enclaves_nsm_api::driver::{nsm_exit, nsm_init, nsm_process_request};
 use continuity::wire::{HANDOVER_PORT, Service};
 use engine::keys::NodeKey;
-use engine::node::{Node, SystemClock};
+use engine::node::{Clock, Node};
 use relay::datagram::RelayDatagramConnector;
 use relay::vsock::{self, Vsock};
 use relay::{
@@ -22,6 +22,7 @@ use server::{Options, Server};
 use transport::{Socket, TlsTransport};
 
 use crate::attestation::{AttestError, Attester, EnclaveHooks, ForHandOver};
+use crate::clock::{CORRECTION_INTERVAL, TrustedClock};
 
 /// The kernel file that names the active hardware random source.
 const RNG_CURRENT: &str = "/sys/class/misc/hw_random/rng_current";
@@ -135,17 +136,37 @@ pub fn run() -> Result<(), NitroError> {
     }
     let link = Arc::new(Mutex::new(link));
     let nsm = Arc::new(nsm);
-    let node = Node::new(key, RelaySink::new(Arc::clone(&link), None), SystemClock);
+    // Grants, calls and certificates are judged by the time of the NSM, not the system clock.
+    let clock = Arc::new(TrustedClock::start(Arc::clone(&nsm))?);
+    let node = Node::new(
+        key,
+        RelaySink::new(Arc::clone(&link), None),
+        Arc::clone(&clock),
+    );
+    let tls_clock = Arc::clone(&clock);
     let server = Server::new(
         node,
-        || {
+        move || {
+            let clock = Arc::clone(&tls_clock);
             TlsTransport::new()
+                .clock(move || clock.checked_now_ms())
                 .connector(RelayConnector::new(|| dial(EGRESS_PORT)))
                 .datagrams(RelayDatagramConnector::new(|| dial(EGRESS_PORT)))
         },
         Options::default(),
         EnclaveHooks::new(Arc::clone(&nsm), link),
     );
+    // Not scoped: the program ends when the listener fails, whatever this thread does.
+    std::thread::Builder::new()
+        .name("clock".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(CORRECTION_INTERVAL);
+                if let Err(e) = clock.correct() {
+                    eprintln!("warning: the clock was not corrected: {e}");
+                }
+            }
+        })?;
     server.checkpoint();
     let listener = vsock::listen(HTTP_PORT)?;
     eprintln!(
@@ -169,8 +190,8 @@ pub fn run() -> Result<(), NitroError> {
 }
 
 /// Serves the hand-over protocol, one connection of the host at a time.
-fn serve_hand_over<A: continuity::Attester>(
-    service: &Service<'_, RelaySink, SystemClock, A>,
+fn serve_hand_over<C: Clock, A: continuity::Attester>(
+    service: &Service<'_, RelaySink, C, A>,
     listener: &vsock::VsockListener,
 ) {
     for stream in listener.incoming() {

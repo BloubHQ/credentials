@@ -384,8 +384,10 @@ Every error reply carries, besides `error` (a message for people, which may chan
   seconds to send its whole request; the head is limited to 16 KiB, and a body larger than
   `--max-body` (4 MiB: a call with a 1 MiB input and a record of about 2 MiB) is refused with
   413 before it is read. A POST needs `Content-Length`; chunked bodies are refused. At most
-  `--threads` (4) acts run at once; `GET /identity` and `GET /checkpoint` never wait behind
-  them or behind slow clients.
+  `--threads` (4) calls (`POST /call`) run at once; one that finds no free place within 5
+  seconds is answered 503 and was not run. What an owner's device signs (`/revoke`,
+  `/approve`, `/limits`, ...), `GET /identity` and `GET /checkpoint` never wait behind them
+  or behind slow clients.
 
 - **Log.** Each entry is appended as one line, flushed and `sync_data`'d before the act goes
   on. When a write fails the node halts (it takes no act); the server cuts the file back to the

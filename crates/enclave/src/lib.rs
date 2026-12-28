@@ -25,6 +25,7 @@
 //! successor statement, or takes over from one. See `docs/design.md`, section 10.
 
 pub mod attestation;
+pub mod clock;
 
 /// The release this image was built as (`CREDENTIALS_RELEASE` at build time, set by
 /// `build/build.sh` from the tag). `None` for a build that is not a release: such a node

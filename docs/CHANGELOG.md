@@ -7,6 +7,19 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- Enclave: the node's time comes from the NSM, not from the system clock of the enclave
+  (`enclave::clock::TrustedClock`): read from an attestation document at boot, where a failure
+  stops the start, and every minute; it never goes back. Server certificates (TLS and DTLS)
+  are judged by it too (`TlsTransport::clock`, `dtls::Trust::at`). `Server` and `ServerNode`
+  take the clock as a type parameter, the system clock by default; `attest::stated_time_ms`
+  reads the time of a document without verifying it. Not run on Nitro hardware yet.
+- Server: a revocation no longer waits behind calls (#69). Every act took one of the 4
+  transports of `/call`, so four slow calls held up `/revoke` for as long as they ran. Only
+  `/call` takes one now; `/grant`, `/revoke`, `/pin`, `/device/*`, `/answer`, `/approve`,
+  `/limits`, `/delegate` and `/delegation/change` run at once. A call waits at most
+  `Options::queue_timeout` (5 s, `server::DEFAULT_QUEUE_TIMEOUT`) for a transport, then is
+  answered 503 and was not run; before, it waited without end and ran after its caller had
+  given up.
 - Server: request bodies held at once, across connections, are bounded (#70):
   `Options::max_buffered`, 32 MiB by default (`server::DEFAULT_MAX_BUFFERED`, eight bodies of
   the largest size), `--max-buffered` for `credentials serve`. Room for a body is taken before

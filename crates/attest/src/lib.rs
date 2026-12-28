@@ -276,6 +276,16 @@ pub fn verify(
     })
 }
 
+/// The time a document states, Unix milliseconds. **Nothing is verified**: it is for a node
+/// that reads the time from the module of its own enclave, never for a document someone sent.
+pub fn stated_time_ms(document: &[u8]) -> Result<u64> {
+    if document.len() > MAX_DOCUMENT_LEN {
+        return Err(Error::DocumentTooLarge);
+    }
+    let sign1 = cose::parse_sign1(document)?;
+    Ok(cose::parse_payload(&sign1.payload)?.timestamp_ms)
+}
+
 /// Checks that a verified document vouches for `identity`: its user data must be
 /// [`NodeIdentity::report_data`], so the keys the owner grants to belong to the attested
 /// enclave.

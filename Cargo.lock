@@ -895,6 +895,7 @@ dependencies = [
 name = "enclave"
 version = "0.1.0"
 dependencies = [
+ "attest",
  "aws-nitro-enclaves-nsm-api",
  "base64",
  "continuity",

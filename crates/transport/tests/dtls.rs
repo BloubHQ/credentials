@@ -34,7 +34,7 @@ use rcgen::{
     PKCS_ECDSA_P384_SHA384, PublicKeyData, date_time_ymd,
 };
 use rustls::RootCertStore;
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{CertificateDer, UnixTime};
 use transport::TlsTransport;
 use transport::dtls::{DtlsError, DtlsStream, MAX_RECORD, Trust};
 use transport::udp::{DatagramConnector, DatagramSocket};
@@ -384,6 +384,18 @@ fn refusal(leaf: Leaf, trust: Trust) -> DtlsError {
     assert!(seen.records.is_empty(), "nothing is sent before the check");
     assert!(!seen.connected, "the client never finished the handshake");
     error
+}
+
+#[test]
+fn a_certificate_expired_at_the_time_given_is_refused() {
+    let pki = authority();
+    let leaf = issued(&pki, params(HOST));
+    // rcgen's certificates end in 4096.
+    let late = UnixTime::since_unix_epoch(Duration::from_secs(100_000_000_000));
+    assert_eq!(
+        refusal(leaf, trust(&pki, HOST, &[]).at(late)),
+        DtlsError::Certificate
+    );
 }
 
 #[test]
