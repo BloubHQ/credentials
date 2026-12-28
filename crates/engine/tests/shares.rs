@@ -22,6 +22,7 @@ type TestNode = Node<MemorySink, SystemClock>;
 
 struct Owner {
     app: CallerKey,
+    device: DeviceKey,
     record: Record,
 }
 
@@ -48,7 +49,11 @@ fn owner(node: &TestNode, name: &str) -> Owner {
     let terms = GrantTerms::new(name, Duration::from_secs(3600)).pin(&record);
     node.grant(&device.grant(&user, &node.identity(), terms).unwrap())
         .unwrap();
-    Owner { app, record }
+    Owner {
+        app,
+        device,
+        record,
+    }
 }
 
 impl Owner {
@@ -177,4 +182,40 @@ fn only_calls_an_owners_caller_signed_wait_and_each_owner_has_its_share() {
     node.run(&ran, &mut site).result.unwrap();
     let refused = node.wait(&ran, 1).err();
     assert!(matches!(refused, Some(Error::CallerInvalid { .. })));
+}
+
+#[test]
+fn an_owner_past_its_volume_is_refused_and_the_others_and_its_devices_are_not() {
+    let node = Node::new(NodeKey::generate(), MemorySink::new(), SystemClock).with_shares(Shares {
+        entries: 1,
+        ..Shares::default()
+    });
+    let (alice, bob) = (owner(&node, "alice"), owner(&node, "bob"));
+    let mut site = Beside {
+        node: &node,
+        then: Vec::new(),
+        results: Vec::new(),
+    };
+    // Five minutes of one per second; each call counts one and writes two entries.
+    let mut ran = 0;
+    let refused = loop {
+        match node.run(&alice.call(&node), &mut site).result {
+            Ok(_) => ran += 1,
+            Err(e) => break e,
+        }
+        assert!(ran < 200, "never refused");
+    };
+    assert_eq!(refused, Error::RateLimited);
+    // The seconds the test itself took are regained.
+    assert!((100..110).contains(&ran), "{ran}");
+    node.run(&bob.call(&node), &mut site).result.unwrap();
+    // Taking back is never refused.
+    let now = engine::node::now_ms();
+    node.revoke(
+        &alice
+            .device
+            .revoke("alice", &node.public_key(), now)
+            .unwrap(),
+    )
+    .unwrap();
 }

@@ -619,6 +619,11 @@ struct ServeArgs {
     /// Connections one owner may keep open at once (at most 16); half of --streams by default.
     #[arg(long, value_name = "N")]
     owner_streams: Option<usize>,
+    /// Calls and log entries of one owner per second in the long run, five minutes of it at
+    /// once. A call of one request writes two entries, so it counts three.
+    #[arg(long, value_name = "N", default_value_t = server::DEFAULT_OWNER_ENTRIES,
+          value_parser = clap::value_parser!(u32).range(1..))]
+    owner_entries: u32,
     /// Most connections open at once; beyond it the server answers 503. Each client has
     /// 2 seconds to send the head of its request and 10 for all of it.
     #[arg(long, default_value_t = serve::DEFAULT_MAX_CONNECTIONS)]
@@ -1586,6 +1591,7 @@ fn run(command: Command) -> Res<()> {
                     connections: args.owner_streams.unwrap_or(half.connections),
                     // At least one call of the largest size.
                     waiting: half.waiting.max(args.max_body),
+                    entries: args.owner_entries,
                 },
                 max_connections: args.max_connections,
                 max_body: args.max_body,

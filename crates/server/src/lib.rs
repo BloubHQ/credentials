@@ -73,6 +73,13 @@ pub const DEFAULT_FILLS: usize = 4;
 /// Streaming calls (`/stream`) that run at once by default, each with its own transport.
 pub const DEFAULT_STREAMS: usize = 16;
 
+/// Calls and log entries of one owner per second by default: some 60 calls of one request each,
+/// for as long as it likes. A call is remembered for six minutes at most; with the five an owner
+/// may use at once, that is less than a fifth of the recent calls a node keeps
+/// ([`engine::node::MAX_NONCES`]).
+pub const DEFAULT_OWNER_ENTRIES: u32 = 200;
+const _: () = assert!(DEFAULT_OWNER_ENTRIES as usize * 660 <= engine::node::MAX_NONCES / 5);
+
 /// Half of `threads`, `streams` (at least one of each) and `buffered` bytes: what one owner may
 /// hold at once by default, so one owner cannot stop the others.
 pub const fn half(threads: usize, streams: usize, buffered: usize) -> Shares {
@@ -83,6 +90,7 @@ pub const fn half(threads: usize, streams: usize, buffered: usize) -> Shares {
         calls: halved(threads),
         connections: halved(streams),
         waiting: halved(buffered),
+        entries: DEFAULT_OWNER_ENTRIES,
     }
 }
 
@@ -1503,6 +1511,7 @@ mod tests {
                 calls,
                 connections,
                 waiting: 50,
+                entries: DEFAULT_OWNER_ENTRIES,
             };
             assert_eq!(half(threads, streams, 100), shares);
         }

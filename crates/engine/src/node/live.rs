@@ -140,6 +140,10 @@ pub struct Shares {
     pub connections: usize,
     /// Bytes of calls that wait to run ([`Node::wait`]).
     pub waiting: usize,
+    /// Calls and log entries per second in the long run; five minutes of it at once. A call
+    /// counts one, and each entry it writes one. Past it a new call is refused with
+    /// [`Error::RateLimited`]; what an owner's device signs never is.
+    pub entries: u32,
 }
 
 impl Default for Shares {
@@ -149,6 +153,7 @@ impl Default for Shares {
             calls: usize::MAX,
             connections: MAX_STREAMS_PER_OWNER,
             waiting: usize::MAX,
+            entries: u32::MAX,
         }
     }
 }

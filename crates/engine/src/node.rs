@@ -60,6 +60,7 @@ mod proto;
 mod repeats;
 mod standby;
 mod stopped;
+mod volume;
 mod waits;
 
 pub use browser::{Filled, MAX_CDP_COMMANDS, MAX_CDP_EVENTS};
@@ -350,6 +351,8 @@ struct Owner {
     issued_ms: u64,
     /// How the node finds what the owner takes back at other nodes.
     watch: Option<stopped::Watch>,
+    /// The calls and entries of late.
+    volume: volume::Volume,
 }
 
 type RecordKey = (String, String);
@@ -499,6 +502,10 @@ impl<S: LogSink> State<S> {
         self.started_ms
     }
 
+    fn volume(&mut self, owner: &str) -> &mut volume::Volume {
+        &mut self.owners.entry(owner.to_string()).or_default().volume
+    }
+
     fn issued(&mut self, owner: &str, issued_ms: u64) {
         let owner = self.owners.entry(owner.to_string()).or_default();
         owner.issued_ms = owner.issued_ms.max(issued_ms);
@@ -603,6 +610,8 @@ pub struct Node<S: LogSink, C: Clock> {
     live: live::Slots,
     /// The calls that run now.
     calls: live::Calls,
+    /// Calls and log entries of one owner per second ([`Shares::entries`]).
+    entries: u32,
     /// Set, under the lock of `state`, when `State::handed_over` is: live loops read it
     /// without taking that lock. It never goes back to false, as `handed_over` never does.
     handed_over: AtomicBool,
@@ -840,6 +849,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     pub fn with_shares(mut self, shares: Shares) -> Self {
         self.live = live::Slots::new(shares);
         self.calls = live::Calls::new(shares);
+        self.entries = shares.entries;
         self
     }
 
@@ -866,6 +876,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             clock,
             live: live::Slots::new(live::Shares::default()),
             calls: live::Calls::new(live::Shares::default()),
+            entries: live::Shares::default().entries,
             handed_over: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             holds: park::Holds::default(),
@@ -1671,9 +1682,14 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 rule: "authorization made before this node started",
             });
         }
+        // Before the call takes a place among the recent calls, which all owners share.
+        if !state.volume(&record.owner).has_room(self.entries, now) {
+            return Err(Error::RateLimited);
+        }
         state
             .nonces
             .insert(tag, who, auth.time_ms.saturating_add(MAX_SKEW_MS), now)?;
+        state.volume(&record.owner).count(self.entries, now);
         if let (Some(_), Some(id)) = (delegated, auth.delegation) {
             // In force, not lapsed; with a waiting period, requested and past it.
             delegate::admit(&mut state, record, id, &label, now)?;
@@ -2764,10 +2780,23 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         self.log_act(run.now, run.who, event).map(|_| ())
     }
 
+    /// Writes the entry of an act of a call and counts it for the owner of the record.
+    fn write_act(
+        &self,
+        mut state: MutexGuard<'_, State<S>>,
+        now: u64,
+        who: (&str, &str, &str),
+        event: Event,
+    ) -> Result<Written> {
+        let written = state.write(now, who, event)?;
+        state.volume(who.0).count(self.entries, now);
+        Ok(written)
+    }
+
     /// Writes the entry of an act and waits, with the state unlocked, until it is stored: acts
     /// that run side by side do not wait for each other's entries.
     fn log_act(&self, now: u64, who: (&str, &str, &str), event: Event) -> Result<(u64, Confirmed)> {
-        let written = self.lock()?.write(now, who, event)?;
+        let written = self.write_act(self.lock()?, now, who, event)?;
         Ok((written.seq(), written.confirm()?))
     }
 
@@ -2780,7 +2809,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         who: (&str, &str, &str),
         event: Event,
     ) -> Result<(u64, Confirmed)> {
-        let written = self.lock()?.write(now, who, event)?;
+        let written = self.write_act(self.lock()?, now, who, event)?;
         let heeded = self.heed_stops(who.0, now);
         let seq = written.seq();
         let confirmed = written.confirm()?;
@@ -2822,7 +2851,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             fields: core::mem::take(&mut run.captured.changed),
         };
         // The changed fields came back in a response: the request went out.
-        let written = self.lock_sent()?.write(run.now, run.who, event)?;
+        let written = self.write_act(self.lock_sent()?, run.now, run.who, event)?;
         written.confirm()?;
         self.lock_sent()?
             .raise(&record.owner, &record.id, generation);

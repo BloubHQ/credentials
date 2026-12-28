@@ -75,6 +75,10 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- One owner makes at most 200 calls and log entries per second in the long run, five minutes of
+  it at once (`credentials serve --owner-entries`, `Shares::entries`); past it a new call is
+  answered 429 (`rate_limited`). What a device signs is never refused for it. Before, an owner
+  with ten callers could fill the cache of recent calls and so stop every owner of the node.
 - A planned stop no longer cuts an owner who is at a code or an approval: the node starts
   nothing new (503, `draining`) and finishes what waits. `credentials serve` does so on
   SIGTERM; `credentials drain --cid` for an enclave, before a hand-over or its end.
