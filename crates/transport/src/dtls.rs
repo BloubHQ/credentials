@@ -121,6 +121,7 @@ pub struct Trust {
     host: String,
     pins: Vec<[u8; 32]>,
     intermediates: Vec<CertificateDer<'static>>,
+    now: Option<UnixTime>,
 }
 
 impl fmt::Debug for Trust {
@@ -153,14 +154,21 @@ impl Trust {
                 .iter()
                 .map(|der| CertificateDer::from(der.clone()))
                 .collect(),
+            now: None,
         }
+    }
+
+    /// Judges the certificate at `now` instead of the time of the system clock.
+    pub fn at(mut self, now: UnixTime) -> Self {
+        self.now = Some(now);
+        self
     }
 
     /// Checks the server's leaf certificate (DER).
     pub fn check(&self, leaf: &[u8]) -> Result<(), DtlsError> {
         let name = ServerName::try_from(self.host.clone()).map_err(|_| DtlsError::Certificate)?;
         let leaf = CertificateDer::from(leaf.to_vec());
-        let now = UnixTime::now();
+        let now = self.now.unwrap_or_else(UnixTime::now);
         let pinned = if self.pins.is_empty() {
             false
         } else {

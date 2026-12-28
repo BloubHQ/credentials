@@ -283,10 +283,12 @@ These remain by design; each is listed in the README.
   availability matter: nothing granted to the old node opens on the new one), and the floors
   and devices learnt by the old node do not carry over; pins in new grants bring the floors
   back.
-- **Nitro: the clock comes from the host.** The enclave reads its time from the hypervisor of
-  the parent instance; the NSM attests nothing about it. A host that sets it back or forward
-  has the effects listed under *Trusted clock* below. Owners should keep grant lifetimes
-  short and watch checkpoint times.
+- **Nitro: the clock is the NSM's.** The node reads the time the NSM states in an attestation
+  document, at boot and every minute, and runs on the monotonic clock of the enclave's kernel
+  in between; server certificates are judged by the same clock. It never goes back, so an
+  expired grant stays expired. While the NSM does not answer, the clock runs on uncorrected
+  (a warning on stderr). A node outside an enclave uses the system clock, with the effects
+  listed under *Trusted clock* below. Not run on Nitro hardware yet.
 - **Nitro: the host sees traffic metadata.** It learns which `host:port` the node connects to,
   when, and how many bytes flow (not their content), and when entries are logged. It can
   refuse any of it; the node then fails closed.

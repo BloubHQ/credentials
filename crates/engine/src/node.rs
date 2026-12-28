@@ -110,6 +110,16 @@ pub trait Clock {
     }
 }
 
+impl<C: Clock + ?Sized> Clock for std::sync::Arc<C> {
+    fn now_ms(&self) -> u64 {
+        (**self).now_ms()
+    }
+
+    fn checked_now_ms(&self) -> Option<u64> {
+        (**self).checked_now_ms()
+    }
+}
+
 /// Now by the system clock, Unix milliseconds: the time unit of every `_ms` value.
 pub fn now_ms() -> u64 {
     SystemClock.now_ms()

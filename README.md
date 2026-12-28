@@ -451,8 +451,9 @@ flowchart LR
   `<node log key>.jsonl.head.json`. Each log file is locked while its host holds it, so a
   second `credentials host` on the same `--log-dir` cannot open a node's log the first one
   writes. Check the log with `credentials verify` as usual.
-- **Clock.** The node uses the system clock of the enclave, which comes from the host
-  hypervisor (see the [threat model](docs/threat-model.md)).
+- **Clock.** The node takes its time from the NSM (the time its attestation documents
+  state), corrected every minute, for grants, calls and server certificates; it does not read
+  the system clock of the enclave (see the [threat model](docs/threat-model.md)).
 
 ### Verify the node before a grant
 

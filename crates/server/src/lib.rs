@@ -40,7 +40,7 @@ use engine::grant::{NodeIdentity, Revocation, SealedGrant};
 use engine::keys::{Endorsement, Retirement};
 use engine::limits::SpendingLimits;
 use engine::log::{LogSink, SignedEntry, SignedHead};
-use engine::node::{Node, SystemClock};
+use engine::node::{Clock, Node, SystemClock};
 use engine::record::Pin;
 use engine::session::SealedAnswer;
 use serde::de::DeserializeOwned;
@@ -136,8 +136,8 @@ impl Default for Options {
     }
 }
 
-/// The node of a server.
-pub type ServerNode<S> = Node<S, SystemClock>;
+/// The node of a server, by the system clock unless it is given another.
+pub type ServerNode<S, C = SystemClock> = Node<S, C>;
 
 /// A node behind an HTTP server.
 ///
@@ -194,12 +194,12 @@ pub type ServerNode<S> = Node<S, SystemClock>;
 /// # Ok(())
 /// # }
 /// ```
-pub struct Server<S: Sink, T> {
-    shared: Arc<Shared<S, T>>,
+pub struct Server<S: Sink, T, C: Clock = SystemClock> {
+    shared: Arc<Shared<S, T, C>>,
 }
 
-struct Shared<S: Sink, T> {
-    node: ServerNode<S>,
+struct Shared<S: Sink, T, C: Clock> {
+    node: ServerNode<S, C>,
     hooks: Box<dyn Hooks>,
     head_lock: Mutex<()>,
     pool: Pool<T>,
@@ -223,14 +223,15 @@ fn request_id() -> String {
     }
 }
 
-impl<S, T> Server<S, T>
+impl<S, T, C> Server<S, T, C>
 where
     S: Sink + 'static,
     T: Transport + Send + 'static,
+    C: Clock + Send + Sync + 'static,
 {
     /// A server of `node`, with `options.threads` transports made by `transport`.
     pub fn new(
-        node: ServerNode<S>,
+        node: ServerNode<S, C>,
         mut transport: impl FnMut() -> T,
         options: Options,
         hooks: impl Hooks + 'static,
@@ -261,7 +262,7 @@ where
     }
 
     /// The node.
-    pub fn node(&self) -> &ServerNode<S> {
+    pub fn node(&self) -> &ServerNode<S, C> {
         &self.shared.node
     }
 
@@ -271,10 +272,10 @@ where
     }
 
     /// Serves the connections of `incoming`, each on a thread of its own, until it ends.
-    pub fn run<C, I>(&self, incoming: I)
+    pub fn run<N, I>(&self, incoming: I)
     where
-        C: Connection + Send + 'static,
-        I: IntoIterator<Item = io::Result<C>>,
+        N: Connection + Send + 'static,
+        I: IntoIterator<Item = io::Result<N>>,
     {
         let max_connections = self.shared.options.max_connections;
         for stream in incoming {
@@ -394,7 +395,7 @@ impl<T> Drop for Lease<'_, T> {
     }
 }
 
-impl<S: Sink, T: Transport> Shared<S, T> {
+impl<S: Sink, T: Transport, C: Clock> Shared<S, T, C> {
     fn confirmed(&self) -> u64 {
         self.node.with_sink(|sink| sink.confirmed())
     }
@@ -451,7 +452,7 @@ impl<S: Sink, T: Transport> Shared<S, T> {
     fn act<V: DeserializeOwned>(
         &self,
         body: &[u8],
-        run: impl FnOnce(&ServerNode<S>, &V) -> engine::Result<()>,
+        run: impl FnOnce(&ServerNode<S, C>, &V) -> engine::Result<()>,
     ) -> Reply {
         let value: V = match parse(body) {
             Ok(value) => value,
@@ -502,9 +503,9 @@ impl<S: Sink, T: Transport> Shared<S, T> {
 
     /// A streaming call on `conn`: `None` when it streamed (the end frame is written), else
     /// the JSON reply of a call refused before anything was handed back.
-    fn stream_call<C: Connection>(
+    fn stream_call<N: Connection>(
         &self,
-        conn: &mut C,
+        conn: &mut N,
         call: SignedCall,
         request: &str,
     ) -> Option<Reply> {
@@ -615,7 +616,7 @@ impl<S: Sink, T: Transport> Shared<S, T> {
         object.insert("request".into(), json!(request));
     }
 
-    fn handle<C: Connection>(&self, mut stream: C) {
+    fn handle<N: Connection>(&self, mut stream: N) {
         let request_id = request_id();
         let (status, mut body, label) =
             match http::read_request(&mut stream, self.options.max_body, &self.bodies) {

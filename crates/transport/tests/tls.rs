@@ -183,6 +183,22 @@ fn refuses_a_server_the_roots_do_not_trust() {
     assert!(got.recv().unwrap().is_empty());
 }
 
+/// The fixtures are valid from 2026 to 2126, whatever the time of the machine.
+#[test]
+fn certificates_are_judged_by_the_clock_given() {
+    const YEAR_2100: u64 = 4_102_444_800_000;
+    const YEAR_2200: u64 = 7_258_118_400_000;
+    let with_clock = |now: Option<u64>| {
+        let (address, got) = serve(server_config(&load("api"), None), http(OK.to_vec()));
+        let mut transport = transport(address).clock(move || now);
+        let sent = send(&mut transport, "api.test", None, 1 << 20);
+        (sent.is_ok(), !got.recv().unwrap().is_empty())
+    };
+    assert_eq!(with_clock(Some(YEAR_2100)), (true, true));
+    assert_eq!(with_clock(Some(YEAR_2200)), (false, false));
+    assert_eq!(with_clock(None), (false, false));
+}
+
 #[test]
 fn stops_at_the_size_limit() {
     let server = load("api");
