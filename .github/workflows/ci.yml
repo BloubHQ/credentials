@@ -43,7 +43,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    # macOS runs on macos-15. The matrix keeps the old name because the ruleset of main
+    # requires the check `test (macos-latest)`. When GitHub has no runner: retry.yml.
+    runs-on: ${{ matrix.os == 'macos-latest' && 'macos-15' || matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -298,19 +300,39 @@ jobs:
 
   # The client crate for apps: the web package (wasm-bindgen, with a smoke test in Node), the
   # Android libraries with the Kotlin bindings, and an XCFramework with the Swift bindings
-  # (build/client.sh). Not a required check.
+  # (build/client.sh). Not a required check. macOS runners are scarce: a pull request that
+  # cannot affect the iOS build goes without it (build/ios-needed.sh); main always has it.
+  client-platforms:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      exclude: ${{ steps.ios.outputs.exclude }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The merge commit of the pull request, and its first parent: the base.
+          fetch-depth: 2
+      - id: ios
+        shell: bash
+        run: |
+          needed=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/changed"
+            needed=$(build/ios-needed.sh < "$RUNNER_TEMP/changed")
+          fi
+          echo "iOS build needed: $needed"
+          if [ "$needed" = true ]; then exclude='[]'; else exclude='[{"platform":"ios"}]'; fi
+          echo "exclude=$exclude" >> "$GITHUB_OUTPUT"
+
   client:
+    needs: client-platforms
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: wasm
-            os: ubuntu-latest
-          - platform: android
-            os: ubuntu-latest
-          - platform: ios
-            os: macos-latest
-    runs-on: ${{ matrix.os }}
+        platform: [wasm, android, ios]
+        exclude: ${{ fromJSON(needs.client-platforms.outputs.exclude) }}
+    runs-on: ${{ matrix.platform == 'ios' && 'macos-15' || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
       # The Android NDK: its clang builds ring's C code for Android and wasm32.
