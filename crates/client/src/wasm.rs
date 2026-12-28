@@ -25,7 +25,8 @@ impl From<ClientError> for JsValue {
         // Setting a property of a fresh Error object does not fail.
         let _ = js_sys::Reflect::set(&js, &"code".into(), &error.code().into());
         if let ClientError::AttestationRefused { reason, .. }
-        | ClientError::SuccessorRefused { reason, .. } = &error
+        | ClientError::SuccessorRefused { reason, .. }
+        | ClientError::ReleaseRefused { reason, .. } = &error
         {
             let _ = js_sys::Reflect::set(&js, &"reason".into(), &reason.as_str().into());
         }
@@ -239,6 +240,29 @@ pub fn grant_without_successor(
         u64::from(valid_for_secs),
         pins_json,
     )?)
+}
+
+/// [`crate::verify_release`]: a node of a signed release (`measurements.json`,
+/// `measurements.sigstore.json`) that is not older than `minimumRelease`.
+#[wasm_bindgen(js_name = verifyRelease)]
+pub fn verify_release(
+    document: Vec<u8>,
+    nonce: &JsNonce,
+    measurements: Vec<u8>,
+    bundle: Vec<u8>,
+    minimum_release: String,
+    identity_json: String,
+    trusted_root_json: Option<String>,
+) -> Result<JsVerifiedNode> {
+    Ok(JsVerifiedNode(crate::verify_release(
+        document,
+        Arc::clone(&nonce.0),
+        measurements,
+        bundle,
+        minimum_release,
+        identity_json,
+        trusted_root_json,
+    )?))
 }
 
 /// [`crate::verify_successor`]: a node of a newer release, checked against the signed

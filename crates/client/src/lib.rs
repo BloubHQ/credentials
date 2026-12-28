@@ -84,7 +84,7 @@ pub use backup::{
     BACKUP_FORMAT, BackedUpKey, MAX_BACKUP_KEYS, generate_backup_key, unwrap_keys, wrap_keys,
 };
 pub use caller::{sign_call, sign_derive_call, sign_describe_call, sign_idempotent_call};
-pub use continuity::{SuccessorPolicy, regrant, verify_successor};
+pub use continuity::{SuccessorPolicy, regrant, verify_release, verify_successor};
 pub use delegation::{change_delegation, delegate, sign_delegated_call};
 pub use error::{ClientError, Result};
 pub use keys::{KeyKind, generate_key, import_key, public_key};

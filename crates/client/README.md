@@ -30,6 +30,7 @@ Rust names; Swift and Kotlin use the same names in camel case (`verifyNode`), Ja
 | `Nonce::to_b64()`, `Nonce::bytes()` | `String`, bytes | The nonce to send: `GET /attestation?nonce=<to_b64()>` |
 | `verify_node(document, nonce, measurements_json, identity_json)` | `VerifiedNode` | Verifies the attestation document of the node and that it vouches for the identity |
 | `verify_attestation_reply(reply_json, nonce, measurements_json)` | `VerifiedNode` | The same, on the `{identity, document}` answer of `GET /attestation` |
+| `verify_release(document, nonce, measurements, bundle, minimum_release, identity_json, trusted_root_json?)` | `VerifiedNode` | The same, by the signed measurements of a release (`measurements.json`, `measurements.sigstore.json`), which must not be older than `minimum_release`: the app keeps no list of measurements |
 | `VerifiedNode::release()`, `module_id()`, `timestamp_ms()`, `verified_ms()`, `pcr(index)`, `identity_json()`, `log_key()` | | What the verified document states |
 | `grant(device_key, user_key, node: VerifiedNode, owner, valid_for_secs, pins_json)` | sealed grant JSON | Grants the node the user key; pins each record given. The node may hand the grant over to a node of a newer release signed by the release workflow |
 | `grant_as_one_of(..., nodes)` | sealed grant JSON | The same, by an owner that grants to `nodes` nodes (1 to 64): each enforces its part of the limits, so all together stay within them |
@@ -137,8 +138,8 @@ attestation: `sign_call` and the other `sign_*_call` functions, with `identity_j
 `GET /identity`. The key files of the CLI are the client's key strings, so the same caller
 key works in both.
 
-`grant` takes a `VerifiedNode`, never a bare identity, and only `verify_node` and
-`verify_attestation_reply` make one; it must be at most five minutes old. So an app cannot
+`grant` takes a `VerifiedNode`, never a bare identity, and only `verify_node`,
+`verify_attestation_reply`, `verify_release` and `verify_successor` make one; it must be at most five minutes old. So an app cannot
 seal the user key to a node whose attestation it did not check in the same flow, with a
 nonce of its own: a `Nonce` is made only by `nonce()` and is spent by its first
 verification, even a failed one.
@@ -225,6 +226,7 @@ which never holds a secret and may change.
 | `verification_expired` | The `VerifiedNode` is older than five minutes |
 | `refused` | The engine refused: a policy that breaks a rule, an invalid record, too many pins; or a re-grant the owner's policy does not allow |
 | `successor_refused` | A successor statement or its node was refused; `reason` names the check: `downgrade`, `not_for_this_release`, `signer_mismatch`, `chain_untrusted`, `signature_invalid`, `log_proof_invalid`, `bundle_invalid`, `trust_root_empty`, ... (a refused attestation of the node is `attestation_refused`) |
+| `release_refused` | The signed measurements of a release were refused; `reason` names the check: `release_too_old`, `measurements_invalid`, or one of `successor_refused` |
 | `transfer_refused` | A wrong code or a changed message (with the attempts left), too many wrong codes, a transfer older than five minutes, or one already done |
 | `backup_refused` | Another backup key, another owner, or a changed blob |
 

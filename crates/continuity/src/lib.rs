@@ -33,7 +33,9 @@ mod x509;
 pub mod testing;
 
 pub use protocol::{Attester, Challenge, Checks, Offer, Package, Predecessor, SuccessorSide};
-pub use statement::{SignedStatement, Statement, VerifiedStatement, verify_statement};
+pub use statement::{
+    SignedStatement, Statement, VerifiedStatement, verify_measurements, verify_statement,
+};
 
 /// Why a statement or a hand-over was refused.
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +47,17 @@ pub enum Error {
     /// A release name is not a version.
     #[error("release name {0:?} is not a version (vMAJOR.MINOR.PATCH)")]
     ReleaseInvalid(String),
+    /// The signed measurements are not those of one release.
+    #[error("signed measurements invalid: {0}")]
+    MeasurementsInvalid(&'static str),
+    /// The release is older than the owner accepts.
+    #[error("release {release} is older than {minimum}, the oldest the owner accepts")]
+    ReleaseTooOld {
+        /// The release of the measurements.
+        release: String,
+        /// The oldest release accepted.
+        minimum: String,
+    },
     /// The statement hands over to a release that is not newer.
     #[error("downgrade refused: {from} to {to}")]
     Downgrade {

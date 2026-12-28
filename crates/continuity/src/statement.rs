@@ -143,3 +143,29 @@ pub fn verify_statement(
         log_index: verified.log_index,
     })
 }
+
+/// Verifies what a release says its enclave measures: `measurements`, the exact bytes of its
+/// `measurements.json`, signed with `bundle` (`measurements.sigstore.json`) by `identity` at
+/// the tag of the release they name, and logged in a log of `trust`. Refuses a release older
+/// than `minimum`, so whoever runs a node cannot choose one whose flaws are known.
+pub fn verify_measurements(
+    measurements: &[u8],
+    bundle: &Bundle,
+    minimum: &str,
+    trust: &TrustRoot,
+    identity: &WorkflowIdentity,
+) -> Result<Measurement> {
+    if measurements.len() > MAX_STATEMENT_LEN {
+        return Err(Error::MeasurementsInvalid("larger than one release's"));
+    }
+    let measurement: Measurement = serde_json::from_slice(measurements)
+        .map_err(|_| Error::MeasurementsInvalid("not the measurements of one release"))?;
+    if Version::parse(&measurement.release)? < Version::parse(minimum)? {
+        return Err(Error::ReleaseTooOld {
+            release: measurement.release,
+            minimum: minimum.to_string(),
+        });
+    }
+    sigstore::verify(bundle, measurements, &measurement.release, identity, trust)?;
+    Ok(measurement)
+}

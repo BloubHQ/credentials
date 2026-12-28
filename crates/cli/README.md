@@ -159,7 +159,12 @@ credentials grant --device device.key --user-key user.key --node identity.json \
     --send http://127.0.0.1:8700
 ```
 
-The three options go together. The grant is made only if the document passes every check of
+Add `--measurements-bundle measurements.sigstore.json --minimum-release v1.2.0` (to `attest`
+too) to take the measurements from the release itself: they count only if the release workflow
+signed them and Rekor logged it, and the release is not older. Without them the file is what
+you trust, and `grant` says so.
+
+The first three options go together. The grant is made only if the document passes every check of
 `credentials attest` and vouches for `identity.json`; otherwise nothing is written or sent and
 `grant` exits 3. Without `--attestation`, `grant` warns that nothing shows what code holds the
 seal key.

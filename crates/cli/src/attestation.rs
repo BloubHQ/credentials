@@ -8,6 +8,8 @@ use std::path::Path;
 use attest::{Measurements, Verified};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use continuity::sigstore::{Bundle, WorkflowIdentity};
+use continuity::trust::TrustRoot;
 use engine::grant::{LogBucket, NodeIdentity};
 
 use crate::files::{Failure, Res, exit};
@@ -60,16 +62,49 @@ fn failure(error: attest::Error) -> Failure {
     }
 }
 
+/// The releases a node may run.
+pub struct Accepted<'a> {
+    /// The `measurements.json`.
+    pub measurements: &'a Path,
+    /// Its Sigstore bundle, and the oldest release accepted. Without them the file itself is
+    /// what the owner trusts.
+    pub signed: Option<(&'a Path, &'a str)>,
+}
+
+impl Accepted<'_> {
+    fn measurements(&self) -> Res<Measurements> {
+        let Some((bundle, minimum)) = self.signed else {
+            return Measurements::load(self.measurements).map_err(failure);
+        };
+        let read = |path: &Path| {
+            std::fs::read(path)
+                .map_err(|e| Failure::io(format!("cannot read {}: {e}", path.display())))
+        };
+        let (measurements, bundle) = (read(self.measurements)?, read(bundle)?);
+        let verified = Bundle::from_json(&bundle).and_then(|bundle| {
+            continuity::verify_measurements(
+                &measurements,
+                &bundle,
+                minimum,
+                &TrustRoot::production()?,
+                &WorkflowIdentity::release_workflow(),
+            )
+        });
+        let refused = |e| Failure::new(exit::REFUSED, format!("release refused: {e}"));
+        Ok(Measurements::new(vec![verified.map_err(refused)?]))
+    }
+}
+
 /// Verifies the document against the pinned AWS root and the measurements, and, when an
 /// identity is given, that it binds that identity.
 pub fn check(
     document: &Path,
     nonce: &str,
-    measurements: &Path,
+    accepted: &Accepted<'_>,
     identity: Option<&NodeIdentity>,
 ) -> Res<Verified> {
     let nonce = read_nonce(nonce)?;
-    let accepted = Measurements::load(measurements).map_err(failure)?;
+    let accepted = accepted.measurements()?;
     let bytes = read_document(document)?;
     let verified = attest::verify(&bytes, &nonce, accepted.as_slice(), &[attest::aws_root()])
         .map_err(failure)?;
@@ -114,12 +149,12 @@ pub fn print(verified: &Verified, identity: Option<&NodeIdentity>) {
 pub fn attest(
     document: &Path,
     nonce: &str,
-    measurements: &Path,
+    accepted: &Accepted<'_>,
     identity: Option<&Path>,
     log_bucket: Option<&LogBucket>,
 ) -> Res<()> {
     let identity: Option<NodeIdentity> = identity.map(crate::files::read_json).transpose()?;
-    let verified = check(document, nonce, measurements, identity.as_ref())?;
+    let verified = check(document, nonce, accepted, identity.as_ref())?;
     if let (Some(identity), Some(bucket)) = (&identity, log_bucket) {
         check_log_bucket(identity, bucket)?;
     }

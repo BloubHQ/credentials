@@ -439,8 +439,13 @@ grant를 봉인하기 전에 노드에 새 무작위 nonce(32바이트)를 보�
 credentials attest --document doc.cbor --nonce <base64url> --measurements measurements.json \
     --identity identity.json
 credentials grant ... --node identity.json \
-    --attestation doc.cbor --nonce <base64url> --measurements measurements.json
+    --attestation doc.cbor --nonce <base64url> --measurements measurements.json \
+    --measurements-bundle measurements.sigstore.json --minimum-release v1.2.0
 ```
+
+마지막 두 옵션(앱에서는 `client::verify_release`)을 쓰면 소유자가 믿을 목록을 따로 관리하지 않아도 됩니다.
+이 저장소의 릴리스 워크플로가 해당 태그에서 서명했고 그 서명이 Rekor에 기록된 측정값만 인정합니다. 파일은
+운영자가 건네도 되며, 받아들일 가장 오래된 릴리스는 소유자가 정합니다.
 
 `attest::verify`(와 두 명령 모두)는 다음을 모두 만족하지 않으면 문서를 거부합니다.
 

@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use continuity::sigstore::WorkflowIdentity;
-use continuity::testing::{TestNitro, TestSigstore, measurement};
+use continuity::testing::{TestNitro, TestSigner, TestSigstore, measurement};
 use engine::grant::SealedGrant;
 use engine::keys::NodeKey;
 use engine::log::MemorySink;
@@ -19,7 +19,7 @@ use engine::node::{Node, SystemClock};
 
 use crate::attestation::{Nonce, VerifiedNode};
 use crate::backup::{BackedUpKey, generate_backup_key, unwrap_keys, wrap_keys};
-use crate::continuity::{SuccessorPolicy, check_successor, regrant};
+use crate::continuity::{SignedRelease, SuccessorPolicy, check_release, check_successor, regrant};
 use crate::error::ClientError;
 use crate::keys::{KeyKind, generate_key};
 use crate::time::now_ms;
@@ -77,6 +77,95 @@ fn reason(result: Result<VerifiedNode, ClientError>) -> String {
         Err(other) => panic!("unexpected error kind {}", other.code()),
         Ok(_) => panic!("a successor was accepted"),
     }
+}
+
+/// Verifies the world's node, which runs `runs`, by measurements signed at the tag `tag`.
+fn release(
+    w: &World,
+    says: &attest::Measurement,
+    tag: &str,
+    minimum: &str,
+    runs: &attest::Measurement,
+) -> Result<VerifiedNode, ClientError> {
+    let bytes = serde_json::to_vec_pretty(says).unwrap();
+    let signer = TestSigner::release(&WorkflowIdentity::release_workflow(), tag);
+    let bundle = w.sigstore.sign(&bytes, &signer);
+    let n = nonce();
+    let data = w.node.identity().report_data();
+    let document = w.nitro.document(runs, &data, &n.bytes());
+    let release = SignedRelease {
+        measurements: &bytes,
+        bundle: &bundle,
+        minimum,
+    };
+    let (trust, roots) = (w.sigstore.trust_root(), [w.nitro.root()]);
+    check_release(&document, &n, &release, w.node.identity(), &trust, &roots)
+}
+
+fn release_reason(result: Result<VerifiedNode, ClientError>) -> String {
+    match result {
+        Err(ClientError::ReleaseRefused { reason, .. }) => reason,
+        other => reason(other),
+    }
+}
+
+#[test]
+fn a_first_grant_goes_to_a_signed_release_the_owner_accepts() {
+    let w = world();
+    let (v1, v2) = (measurement("v1.0.0", 1), measurement("v1.1.0", 2));
+    let node = release(&w, &v2, "v1.1.0", "v1.1.0", &v2).unwrap();
+    assert_eq!(
+        (node.release(), node.successor_of()),
+        ("v1.1.0".into(), None)
+    );
+    // A release with a known flaw, though it is signed.
+    let old = release(&w, &v1, "v1.0.0", "v1.1.0", &v1);
+    assert_eq!(release_reason(old), "release_too_old");
+    let candidate = measurement("v1.1.0-rc.1", 3);
+    let early = release(&w, &candidate, "v1.1.0-rc.1", "v1.1.0", &candidate);
+    assert_eq!(release_reason(early), "release_too_old");
+    // Another image than the release's.
+    let other = release(&w, &v2, "v1.1.0", "v1.0.0", &v1);
+    assert_eq!(release_reason(other), "unknown_measurement");
+    // An old release cannot sign for a new name.
+    let renamed = release(&w, &v2, "v1.0.0", "v1.0.0", &v2);
+    assert_eq!(release_reason(renamed), "signer_mismatch");
+}
+
+#[test]
+fn measurements_nobody_signed_are_no_release() {
+    let w = world();
+    let v1 = measurement("v1.0.0", 1);
+    let signer = TestSigner::release(&WorkflowIdentity::release_workflow(), "v1.0.0");
+    let bytes = serde_json::to_vec(&v1).unwrap();
+    let bundle = w.sigstore.sign(&bytes, &signer);
+    let check = |bytes: &[u8], sigstore: &TestSigstore| {
+        let n = nonce();
+        let data = w.node.identity().report_data();
+        let document = w.nitro.document(&v1, &data, &n.bytes());
+        let release = SignedRelease {
+            measurements: bytes,
+            bundle: &bundle,
+            minimum: "v0.1.0",
+        };
+        let (trust, roots) = (sigstore.trust_root(), [w.nitro.root()]);
+        release_reason(check_release(
+            &document,
+            &n,
+            &release,
+            w.node.identity(),
+            &trust,
+            &roots,
+        ))
+    };
+    let changed = serde_json::to_vec(&measurement("v1.0.0", 9)).unwrap();
+    assert_eq!(check(&changed, &w.sigstore), "signature_invalid");
+    assert_ne!(check(&bytes, &TestSigstore::new()), "unknown_measurement");
+    // A list, or a successor statement of the same signer, is not one release's.
+    let list = serde_json::to_vec(&[&v1]).unwrap();
+    assert_eq!(check(&list, &w.sigstore), "measurements_invalid");
+    let statement = continuity::testing::statement_bytes(&v1, &measurement("v1.1.0", 2));
+    assert_eq!(check(&statement, &w.sigstore), "measurements_invalid");
 }
 
 #[test]

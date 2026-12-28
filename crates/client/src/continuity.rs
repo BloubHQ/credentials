@@ -18,9 +18,10 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use continuity::sigstore::Bundle;
 use continuity::sigstore::WorkflowIdentity;
 use continuity::trust::TrustRoot;
-use continuity::{SignedStatement, verify_statement};
+use continuity::{SignedStatement, verify_measurements, verify_statement};
 use engine::grant::NodeIdentity;
 use rustls_pki_types::CertificateDer;
 
@@ -61,6 +62,8 @@ impl From<continuity::Error> for ClientError {
             | continuity::Error::LogUntrusted
             | continuity::Error::LogProofInvalid(_) => "log_proof_invalid",
             continuity::Error::BundleInvalid(_) => "bundle_invalid",
+            continuity::Error::MeasurementsInvalid(_) => "measurements_invalid",
+            continuity::Error::ReleaseTooOld { .. } => "release_too_old",
             _ => "statement_invalid",
         };
         ClientError::SuccessorRefused {
@@ -90,6 +93,84 @@ pub(crate) fn check_successor(
     let document = attest::verify(document, nonce, std::slice::from_ref(&to), nitro_roots)?;
     attest::bind(&node, &document)?;
     VerifiedNode::from_verified(node, document, now, Some(previous_release.to_string()))
+}
+
+/// What a release signed about itself, and the oldest release the owner accepts.
+pub(crate) struct SignedRelease<'a> {
+    pub measurements: &'a [u8],
+    pub bundle: &'a Bundle,
+    pub minimum: &'a str,
+}
+
+/// The checks of [`verify_release`], with the roots it trusts.
+pub(crate) fn check_release(
+    document: &[u8],
+    nonce: &Nonce,
+    release: &SignedRelease<'_>,
+    node: NodeIdentity,
+    trust: &TrustRoot,
+    nitro_roots: &[CertificateDer<'static>],
+) -> Result<VerifiedNode> {
+    let now = now_ms();
+    let nonce = nonce.take(now)?;
+    let measurement = verify_measurements(
+        release.measurements,
+        release.bundle,
+        release.minimum,
+        trust,
+        &WorkflowIdentity::release_workflow(),
+    )
+    .map_err(release_refused)?;
+    let accepted = std::slice::from_ref(&measurement);
+    let document = attest::verify(document, nonce, accepted, nitro_roots)?;
+    attest::bind(&node, &document)?;
+    VerifiedNode::from_verified(node, document, now, None)
+}
+
+/// The same reasons as for a successor, under the code of a release.
+fn release_refused(error: impl Into<ClientError>) -> ClientError {
+    match error.into() {
+        ClientError::SuccessorRefused { reason, detail } => {
+            ClientError::ReleaseRefused { reason, detail }
+        }
+        other => other,
+    }
+}
+
+/// Verifies a node before a grant, as [`crate::verify_node`] does, without a list of
+/// measurements the app must keep and trust: it takes them from the release itself.
+///
+/// `measurements` and `bundle` are the `measurements.json` and `measurements.sigstore.json` a
+/// release publishes, and anyone may hand them over, the operator of the node too: they count
+/// only when the release workflow of this repository signed them at the tag they name and
+/// Rekor logged it. `minimum_release` is the oldest release the owner accepts, such as
+/// `v1.2.0`: raise it when a release fixes a flaw. `trusted_root_json` is as for
+/// [`verify_successor`]. The nonce is used up, even when the check fails.
+#[cfg_attr(not(target_arch = "wasm32"), uniffi::export)]
+pub fn verify_release(
+    document: Vec<u8>,
+    nonce: Arc<Nonce>,
+    measurements: Vec<u8>,
+    bundle: Vec<u8>,
+    minimum_release: String,
+    identity_json: String,
+    trusted_root_json: Option<String>,
+) -> Result<Arc<VerifiedNode>> {
+    let parsed = identity(&identity_json).and_then(|node| {
+        let bundle = Bundle::from_json(&bundle).map_err(release_refused)?;
+        let trust = trust_root(trusted_root_json).map_err(release_refused)?;
+        Ok((node, bundle, trust))
+    });
+    let (node, bundle, trust) = parsed.inspect_err(|_| {
+        nonce.used.store(true, Ordering::SeqCst);
+    })?;
+    let release = SignedRelease {
+        measurements: &measurements,
+        bundle: &bundle,
+        minimum: &minimum_release,
+    };
+    let roots = [attest::aws_root()];
+    check_release(&document, &nonce, &release, node, &trust, &roots).map(Arc::new)
 }
 
 fn trust_root(trusted_root_json: Option<String>) -> Result<TrustRoot> {

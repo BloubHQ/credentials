@@ -38,6 +38,7 @@ use engine::session::Pending;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::attestation::Accepted;
 use crate::files::{Failure, Res};
 
 /// Every freed heap block is erased, including the buffers of dependencies (TLS records,
@@ -286,6 +287,13 @@ struct GrantArgs {
     /// The measurements.json of the releases to accept (one object or an array).
     #[arg(long, value_name = "FILE", requires = "attestation")]
     measurements: Option<PathBuf>,
+    /// The Sigstore bundle of the measurements (`measurements.sigstore.json` of the release):
+    /// they count only if the release workflow signed them. Needs --minimum-release.
+    #[arg(long, value_name = "FILE", requires_all = ["measurements", "minimum_release"])]
+    measurements_bundle: Option<PathBuf>,
+    /// The oldest release to accept, such as v1.2.0.
+    #[arg(long, value_name = "RELEASE", requires = "measurements_bundle")]
+    minimum_release: Option<String>,
     /// Grant only if the attested node stores its log in this Amazon S3 bucket under Object
     /// Lock, given as region/account/bucket.
     #[arg(long, value_name = "REGION/ACCOUNT/BUCKET", requires = "attestation")]
@@ -340,6 +348,13 @@ struct AttestArgs {
     /// The measurements.json of the releases to accept (one object or an array).
     #[arg(long, value_name = "FILE")]
     measurements: PathBuf,
+    /// The Sigstore bundle of the measurements (`measurements.sigstore.json` of the release):
+    /// they count only if the release workflow signed them. Needs --minimum-release.
+    #[arg(long, value_name = "FILE", requires_all = ["measurements", "minimum_release"])]
+    measurements_bundle: Option<PathBuf>,
+    /// The oldest release to accept, such as v1.2.0.
+    #[arg(long, value_name = "RELEASE", requires = "measurements_bundle")]
+    minimum_release: Option<String>,
     /// The node identity JSON: also checks that the user data of the document is its report
     /// data, so the keys in it belong to the attested enclave.
     #[arg(long, value_name = "FILE")]
@@ -996,7 +1011,21 @@ fn grant(args: &GrantArgs) -> Res<()> {
     let node: NodeIdentity = files::read_json(&args.node)?;
     match (&args.attestation, &args.nonce, &args.measurements) {
         (Some(document), Some(nonce), Some(measurements)) => {
-            let verified = attestation::check(document, nonce, measurements, Some(&node))?;
+            let accepted = Accepted {
+                measurements,
+                signed: args
+                    .measurements_bundle
+                    .as_deref()
+                    .zip(args.minimum_release.as_deref()),
+            };
+            if accepted.signed.is_none() {
+                eprintln!(
+                    "warning: no --measurements-bundle given: only {} says that these are the \
+                     measurements of a release",
+                    measurements.display()
+                );
+            }
+            let verified = attestation::check(document, nonce, &accepted, Some(&node))?;
             eprintln!(
                 "attestation verified: release {}, module {}, at {}; it vouches for the node identity",
                 verified.release,
@@ -1402,7 +1431,13 @@ fn run(command: Command) -> Res<()> {
         Command::Attest(args) => attestation::attest(
             &args.document,
             &args.nonce,
-            &args.measurements,
+            &Accepted {
+                measurements: &args.measurements,
+                signed: args
+                    .measurements_bundle
+                    .as_deref()
+                    .zip(args.minimum_release.as_deref()),
+            },
             args.identity.as_deref(),
             args.log_bucket.as_ref(),
         ),

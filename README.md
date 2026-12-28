@@ -475,8 +475,15 @@ releases it accepts (`{"release": ..., "git_commit": ..., "pcr0": ..., "pcr1": .
 credentials attest --document doc.cbor --nonce <base64url> --measurements measurements.json \
     --identity identity.json
 credentials grant ... --node identity.json \
-    --attestation doc.cbor --nonce <base64url> --measurements measurements.json
+    --attestation doc.cbor --nonce <base64url> --measurements measurements.json \
+    --measurements-bundle measurements.sigstore.json --minimum-release v1.2.0
 ```
+
+With the last two options (`client::verify_release` in an app) the owner needs no list it
+trusts: each release from the first after v0.1.0-rc.3 publishes `measurements.sigstore.json`,
+and the measurements count only if the release workflow of this repository signed them at the
+tag they name and the signature is in Rekor. Anyone may hand the files over, the operator too;
+the owner chooses the oldest release it accepts.
 
 `attest::verify` (and both commands) refuse the document unless:
 

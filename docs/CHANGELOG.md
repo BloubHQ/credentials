@@ -31,6 +31,11 @@ before 1.0, minor versions may break formats and APIs.
   the bucket cannot be read. New error `owner_changed` (409): send the call again. `grant`,
   `retire` and `revoke` entries say how (`stops`, `by`, `stop`). The role of the instance now
   also needs `s3:ListBucketVersions`, and to write under `stops/`.
+- A first grant by a signed release: releases publish `measurements.sigstore.json`, and
+  `client::verify_release` (`verifyRelease`), `credentials attest` and `credentials grant`
+  (`--measurements-bundle`, `--minimum-release`) accept only measurements the release workflow
+  signed at their tag and Rekor logged, of a release that is not older than the owner says.
+  Before, only a hand-over was checked so. New client error `release_refused`.
 - `credentials serve --log-bucket` (with `--log-credentials`): the log goes to S3 under Object
   Lock before each act, as for `credentials host`, and an older copy of the log file no longer
   makes a restarted node forget revocations, floors and limits (#147): at start it adds the

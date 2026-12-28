@@ -444,8 +444,13 @@ AWS Nitro Enclave 内のノードは、アテステーションドキュメン�
 credentials attest --document doc.cbor --nonce <base64url> --measurements measurements.json \
     --identity identity.json
 credentials grant ... --node identity.json \
-    --attestation doc.cbor --nonce <base64url> --measurements measurements.json
+    --attestation doc.cbor --nonce <base64url> --measurements measurements.json \
+    --measurements-bundle measurements.sigstore.json --minimum-release v1.2.0
 ```
+
+最後の 2 つのオプション (アプリでは `client::verify_release`) を使えば、所有者は信頼するリストを自分で管理
+する必要がありません。このリポジトリのリリースワークフローがそのタグで署名し、その署名が Rekor に記録された
+測定値だけを認めます。ファイルは運用者が渡しても構わず、受け入れる最も古いリリースは所有者が決めます。
 
 `attest::verify` (と両方のコマンド) は、次をすべて満たさない限りドキュメントを拒否します。
 
