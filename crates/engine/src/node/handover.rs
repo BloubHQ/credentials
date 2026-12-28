@@ -31,12 +31,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use super::stopped::Watch;
 use super::{Clock, Grant, Node, State};
 use crate::encoding::{b64_array, b64_vec, canonical};
 use crate::grant::{NodeIdentity, RecordPin};
 use crate::keys::{DevicePublicKey, NodePublicKey, UserKey};
 use crate::limits::{Ledger, LedgerState, StateKey};
-use crate::log::{CarriedLimits, Event, LogSink, SignedEntry};
+use crate::log::{CarriedCall, CarriedLimits, Event, LogSink, SignedEntry};
 use crate::record::check_name;
 use crate::{Error, Result};
 
@@ -168,6 +169,11 @@ struct CarriedOwner {
     head: [u8; 32],
     grant: Option<CarriedGrant>,
     limits: Vec<CarriedLedger>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    calls: Vec<CarriedCall>,
+    /// How to find what the owner takes back at other nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stops: Option<Watch>,
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -176,6 +182,18 @@ struct CarriedGrant {
     #[serde(with = "b64_array")]
     user_key: [u8; 32],
     expires_ms: u64,
+    /// Among how many nodes the owner divides its limits; absent when 1.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    nodes: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde calls it with a reference
+fn is_one(nodes: &u32) -> bool {
+    *nodes == 1
 }
 
 #[derive(Serialize, Deserialize)]
@@ -201,6 +219,7 @@ fn gather<S: LogSink>(state: &State<S>, now: u64) -> Result<(Vec<CarriedOwner>, 
             ledger: ledger.snapshot(),
         });
     }
+    let mut calls = state.repeats.carry(now);
     let names: BTreeSet<&str> = state
         .owners
         .keys()
@@ -208,6 +227,7 @@ fn gather<S: LogSink>(state: &State<S>, now: u64) -> Result<(Vec<CarriedOwner>, 
         .chain(state.grants.keys().map(String::as_str))
         .chain(floors.keys().copied())
         .chain(limits.keys().copied())
+        .chain(calls.keys().copied())
         .collect();
     let mut grants = 0u64;
     let mut carried = Vec::with_capacity(names.len());
@@ -220,6 +240,7 @@ fn gather<S: LogSink>(state: &State<S>, now: u64) -> Result<(Vec<CarriedOwner>, 
             .map(|g| CarriedGrant {
                 user_key: *g.user_key.to_bytes(),
                 expires_ms: g.expires_ms,
+                nodes: g.nodes,
             });
         if grant.is_some() {
             grants = grants.saturating_add(1);
@@ -237,6 +258,8 @@ fn gather<S: LogSink>(state: &State<S>, now: u64) -> Result<(Vec<CarriedOwner>, 
             head: state.log.owner_head(name).unwrap_or([0; 32]),
             grant,
             limits: ledgers,
+            calls: calls.remove(name).unwrap_or_default(),
+            stops: owner.and_then(|o| o.watch.clone()),
         });
     }
     Ok((carried, grants))
@@ -286,10 +309,25 @@ fn check_carried(owner: &CarriedOwner) -> Result<()> {
     Ok(())
 }
 
+impl<S> super::State<S> {
+    /// Refuses unless the node has done nothing yet.
+    fn fresh(&self) -> Result<()> {
+        if !self.log.is_empty()
+            || !self.owners.is_empty()
+            || !self.grants.is_empty()
+            || self.handed_over.is_some()
+        {
+            return Err(invalid("only a node that has done nothing yet takes over"));
+        }
+        Ok(())
+    }
+}
+
 impl<S: LogSink, C: Clock> Node<S, C> {
     /// Hands everything this node holds over to `successor` and stops: see the module
     /// documentation. Call it only after the hand-over protocol checked the successor's
-    /// attestation against a signed successor statement (crate `continuity` does).
+    /// attestation against a signed successor statement or its own image (crate `continuity`
+    /// does).
     ///
     /// Grants whose owners did not allow a successor stay behind and are erased. Called again
     /// with the same successor, it hands back the same [`HandOver`] (one that did not arrive);
@@ -300,7 +338,10 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         let state = &mut *guard;
         if let Some(done) = &state.handed_over {
             return match &done.hand_over {
-                Some((to, hand_over)) if *to == successor.identity => Ok(hand_over.clone()),
+                Some((to, hand_over)) if *to == successor.identity => {
+                    state.sink.settled().wait()?;
+                    Ok(hand_over.clone())
+                }
                 _ => Err(Error::HandedOver),
             };
         }
@@ -308,6 +349,13 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             || successor.identity.seal_key == self.identity.seal_key
         {
             return Err(invalid("a node cannot hand over to itself"));
+        }
+        // The owners granted to a node whose log the operator cannot delete: their keys do not
+        // move to one without it.
+        if self.identity.log_bucket.is_some()
+            && successor.identity.log_bucket != self.identity.log_bucket
+        {
+            return Err(invalid("the successor stores its log in another place"));
         }
         if state.log.is_halted() {
             return Err(Error::LogHalted);
@@ -343,9 +391,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             grants,
         };
         // Logged first, like every act: a hand-over the sink did not take changes nothing.
-        let (entry, _confirmed) = state
-            .log
-            .commit(&mut state.sink, now, ("", "", ""), event)?;
+        let (entry, written) = state.log.write(&mut state.sink, now, ("", "", ""), event)?;
         let hand_over = HandOver {
             entry,
             enc,
@@ -361,7 +407,11 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         state.grants.clear();
         for owner in owners {
             state.parked.drop_owner(&owner);
+            state.repeats.drop_answers(&owner);
         }
+        // The entry ends the chain from the moment the sink took it, so the node stops even if
+        // it is not confirmed yet: the same successor asks again.
+        written.confirm()?;
         Ok(hand_over)
     }
 
@@ -441,13 +491,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         let now = self.now()?;
         let mut guard = self.lock()?;
         let state = &mut *guard;
-        if !state.log.is_empty()
-            || !state.owners.is_empty()
-            || !state.grants.is_empty()
-            || state.handed_over.is_some()
-        {
-            return Err(invalid("only a node that has done nothing yet takes over"));
-        }
+        state.fresh()?;
         let heads: HashMap<String, [u8; 32]> = package
             .owners
             .iter()
@@ -455,7 +499,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             .map(|o| (o.owner.clone(), o.head))
             .collect();
         state.log.rebase(entry, heads)?;
-        state.commit(
+        let mut written = state.write(
             now,
             ("", "", ""),
             Event::Continue {
@@ -467,6 +511,11 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         // Every owner is written before any state is taken on.
         let mut take = Vec::with_capacity(package.owners.len());
         for carried in &package.owners {
+            let watch = carried.stops.as_ref().and_then(|w| self.take_watch(w));
+            let stops = watch
+                .as_ref()
+                .map(|w| self.seal_watch(&carried.owner, w))
+                .transpose()?;
             let mut sealed = Vec::with_capacity(carried.limits.len());
             for ledger in &carried.limits {
                 Ledger::from_state(ledger.ledger.clone())?;
@@ -480,7 +529,11 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                     )?,
                 });
             }
-            state.commit(
+            if let Some(grant) = &carried.grant {
+                let mut bytes = grant.user_key;
+                state.copy_log_key(&carried.owner, &UserKey::from_bytes(&mut bytes))?;
+            }
+            written = state.write(
                 now,
                 (&carried.owner, "", ""),
                 Event::Carry(Box::new(crate::log::Carried {
@@ -490,11 +543,15 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                     pins: carried.floors.clone(),
                     grant_expires_ms: carried.grant.as_ref().map(|g| g.expires_ms),
                     limits: sealed.clone(),
+                    calls: carried.calls.clone(),
+                    stops,
                 })),
             )?;
-            take.push(sealed);
+            take.push((sealed, watch, written.seq()));
         }
-        for (carried, sealed) in package.owners.iter().zip(take) {
+        // The last entry is stored only after all before it.
+        written.confirm()?;
+        for (carried, (sealed, watch, seq)) in package.owners.iter().zip(take) {
             restore_carry(
                 state,
                 &self.state_key,
@@ -503,6 +560,8 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 &carried.floors,
                 &sealed,
             )?;
+            state.repeats.take(&carried.owner, &carried.calls);
+            state.owners.entry(carried.owner.clone()).or_default().watch = watch;
             if let Some(grant) = &carried.grant {
                 let mut bytes = grant.user_key;
                 state.grants.insert(
@@ -511,6 +570,8 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                         user_key: Arc::new(UserKey::from_bytes(&mut bytes)),
                         expires_ms: grant.expires_ms,
                         allow_successor: true,
+                        nodes: grant.nodes,
+                        seq,
                     },
                 );
             }
@@ -519,6 +580,12 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             owners: *owners,
             grants: *grants,
         })
+    }
+
+    /// Whether this node may still take over: only one that has done nothing yet does. A
+    /// successor checks it before the predecessor stops for it, not only at the end.
+    pub fn may_take_over(&self) -> Result<()> {
+        self.lock()?.fresh()
     }
 
     /// True once this node handed over to a successor.

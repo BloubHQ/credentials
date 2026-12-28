@@ -882,6 +882,14 @@ As built (part 10):
   not a TLS session: HPKE (X25519, HKDF-SHA256, ChaCha20-Poly1305) to the new node's seal key,
   with the hand-over header as additional data, inside a hand-over entry signed by the old
   node. The host sees ciphertext only.
+- **Same image** (without a statement, `credentials hand-over` with no `--statement`): each
+  node reads its own PCR0, PCR1 and PCR2 from its module and takes only a peer whose document
+  shows the same, so the grants stay with the code that had them. The `HandOver` entry names
+  the SHA-256 of `{"type": ".../same-image/v1", "release", "pcr0", "pcr1", "pcr2"}` in place of
+  a statement's. The log format is unchanged. A successor that already did something refuses
+  at message 2, before the old node stops.
+- **Between instances**: the four messages also go over one TCP connection between the two
+  parents (`--to`, `--listen`). Neither parent is trusted with more than on one instance.
 - **What moves**: for every owner, devices, retired devices, the issue time of the last grant,
   record floors and spending limits (the protective state, always); the user key only for
   grants with `allow_successor` that have not expired. Records stay sealed under the user key
@@ -894,6 +902,21 @@ As built (part 10):
 - **Crash path**: `client::verify_successor` checks a newer node against the statement of the
   release the owner granted to, then `client::regrant` grants under the owner's
   `SuccessorPolicy` (`Automatic`, `AskOwner`, `Never`).
+- **Standby** (a node that dies without a hand-over): the node admits an enclave of its own
+  image beforehand. Messages 1 to 4 are those of a same-image hand-over, but message 3 carries
+  the node key sealed to the standby (`Seat`, HPKE, both identities as additional data) and the
+  node goes on. It writes a `Standby` entry, and keeps from then on under `nodes/<key>/kept/`
+  what a reader of the log alone lacks: the owners' log keys and the user keys of its grants,
+  sealed under its state key. The standby replays entries and kept items (`Node::follow`) and
+  takes no act. Keeping the same key is the point: a signed call, a grant and a limit name the
+  node, so nothing has to be signed again.
+- **One of two with the same key**: entries are written with `If-None-Match: *`, so S3 takes one
+  object per place in the log. An operator can defeat that with a delete marker over the object.
+  So a standby first stores a locked `terms/<n>` object, whose versions are listed whatever
+  covers them, waits until every write begun before is confirmed or never will be
+  (`TERM_WAIT`, 20 s), reads the rest, and writes a `TookPlace` entry. A node with a standby
+  lists the terms beside each write and confirms nothing once there is a newer one, or while it
+  cannot know.
 - **Keys on a new phone**: `client::wrap_keys` (format `credentials-key-backup/v1`,
   XChaCha20-Poly1305 under a random backup key the app keeps in iCloud Keychain or Google
   Block Store; no passphrase mode, as a memorable passphrase is guessable offline from the

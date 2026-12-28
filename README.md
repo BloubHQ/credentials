@@ -451,6 +451,14 @@ flowchart LR
   `<node log key>.jsonl.head.json`. Each log file is locked while its host holds it, so a
   second `credentials host` on the same `--log-dir` cannot open a node's log the first one
   writes. Check the log with `credentials verify` as usual.
+- **A log the operator cannot delete.** With `--log-bucket <region>/<account>/<bucket>` the
+  node first writes its entries to that Amazon S3 bucket under Object Lock (compliance mode,
+  365 days; nobody can delete them, the AWS root user included), over TLS that ends inside the
+  enclave, and acts only after S3 answered 200; the files on the host are a copy then. The
+  bucket is part of the attested identity (`NodeIdentity::log_bucket`), so an owner checks it
+  before a grant: `credentials grant --log-bucket ...`, `VerifiedNode::keeps_log_in`. A node
+  does not hand over to one that logs elsewhere. Without the option the log is only as safe as
+  the host's disk. See [the log bucket](#the-log-bucket).
 - **Clock.** The node takes its time from the NSM (the time its attestation documents
   state), corrected every minute, for grants, calls and server certificates; it does not read
   the system clock of the enclave (see the [threat model](docs/threat-model.md)).
@@ -467,8 +475,18 @@ releases it accepts (`{"release": ..., "git_commit": ..., "pcr0": ..., "pcr1": .
 credentials attest --document doc.cbor --nonce <base64url> --measurements measurements.json \
     --identity identity.json
 credentials grant ... --node identity.json \
-    --attestation doc.cbor --nonce <base64url> --measurements measurements.json
+    --attestation doc.cbor --nonce <base64url> --measurements measurements.json \
+    --measurements-bundle measurements.sigstore.json --minimum-release v1.2.0
 ```
+
+With the last two options (`client::verify_release` in an app) the owner needs no list it
+trusts: each release from the first after v0.1.0-rc.3 publishes `measurements.sigstore.json`,
+and the measurements count only if the release workflow of this repository signed them at the
+tag they name and the signature is in Rekor. Anyone may hand the files over, the operator too;
+the owner chooses the oldest release it accepts. A release can carry a second signature, by a key
+kept away from GitHub (`--approval measurements.approval`): builds with a release key compiled in
+ask for it, for a grant and for a hand-over. There is none yet; see
+[approving a release](docs/operations.md#approving-a-release).
 
 `attest::verify` (and both commands) refuse the document unless:
 
@@ -523,6 +541,56 @@ curl -s "http://127.0.0.1:8700/attestation?nonce=$(head -c 32 /dev/urandom | bas
 Start `credentials host` first or right after: the node connects to its log writer at boot and
 stops if it cannot.
 
+### The log bucket
+
+Create the bucket with versioning and Object Lock (`aws s3api create-bucket
+--object-lock-enabled-for-bucket ...`), without a default retention, block public access, and
+give the role of the instance `s3:PutObject` and `s3:PutObjectRetention` on `nodes/*` and
+`stops/*` of it, `s3:GetObjectVersion` on `nodes/*` (to compare what a write met, and for a
+standby) and `s3:ListBucketVersions` on the bucket, no more. Then start the host with it:
+
+```sh
+credentials host --enclave-cid 16 --log-dir /var/lib/credentials \
+  --log-bucket ap-northeast-2/123456789012/credentials-log
+```
+
+The host hands the enclave the credentials of the instance role (IMDSv2), or what
+`--log-credentials '<command>'` prints (`credential_process` form). They decide only whether
+the node may write. A node that cannot write its first object does not start; while S3 does
+not answer, the node takes no act. Entries of acts that run side by side share one object.
+
+Under `nodes/<node log key>/` are `entries/*.jsonl` (locked) and `owners/<name>.json`: the log
+key of each owner, sealed to its user key and not locked. With it an owner reads its entries
+when the node is gone, and whoever runs the bucket erases an owner by deleting that object and
+the key record on the host:
+
+```sh
+cat entries/*.jsonl > log.jsonl     # downloaded from nodes/<node log key>/
+credentials verify log.jsonl <node-public-key> --user-key key.txt   # prints the <name>
+credentials verify log.jsonl <node-public-key> --user-key key.txt --owner-copy <name>.json
+```
+
+`credentials serve` takes the same `--log-bucket` and `--log-credentials`. It keeps its key
+across restarts, so it also reads the bucket at start: entries that `--log` lacks, because an
+older copy of it was put back, are added again before the node acts.
+
+**One revocation for every node.** Nodes that share a bucket share what owners take back. A
+revocation, or the withdrawal of a device, that one node accepted is stored under `stops/` as a
+locked object, and every node asks for new ones before each use of a key, while the entry of
+that use is being stored. So it adds a request to S3 per use and little time. A node that gets
+no answer uses no key. The name of the object carries a MAC under a key derived from the user
+key: the operator can neither forge a stop nor remove one.
+
+**A standby for a node that dies.** A second enclave of the same image, on another instance
+with the same bucket, follows the log of a node and takes its place when it is gone, with the
+same keys: owners and callers do nothing, and limits, revocations and idempotency keys go on.
+Only one of the two can act, also when the first was only cut off. How to set it up, and how
+long the stop is: [A standby](docs/operations.md#a-standby).
+
+An owner that must not depend on the operator keeping `owners/<name>.json` downloads it while
+the node runs. An entry whose act was refused because S3 did not confirm in time can still
+appear in the log later: it is an act that did not happen (an HTTP use has no `done` entry).
+
 Request bodies are held at once up to a budget across all connections (32 MiB by default, in
 the enclave too; `--max-buffered` for `credentials serve`), so many large requests cannot
 exhaust the enclave's memory: past it a request is answered 503 before its body is kept.
@@ -535,7 +603,9 @@ without it. The other buffers (streams, browser fills, the sandbox) are not yet 
 
 A restarted enclave is a new node, but a node does not have to lose its owners when a new
 release comes out: it hands its state to a node of the newer release (`docs/design.md`,
-section 10).
+section 10). How to stop, replace and recover a node step by step is in
+[docs/operations.md](docs/operations.md). It also hands over to a node of its own
+release, on the same instance or another, without a statement.
 
 ```sh
 nitro-cli run-enclave --eif-path enclave-v1.1.0.eif --cpu-count 2 --memory 1024 --enclave-cid 17
@@ -633,10 +703,11 @@ explains each.
   whoever runs it can read its memory. A Nitro node has no sealed storage: a restart is a new
   node, and owners grant again.
 - **Reflection search finds known encodings only**: raw, base64 (both alphabets, also inside
-  a longer base64 value), percent (either case, `+` for spaces), JSON, hex (any case), and
-  escaped JSON strings. A server that splits, compresses in its own way or
-  encrypts a secret it echoes is not caught. Secret fields of 4 to 7 bytes are searched raw
-  only, and their bytes appearing by chance drop the response.
+  a longer base64 value) and hex (any case), each of them and the secret itself also under up
+  to three layers of percent escapes, JSON string escapes and HTML or XML character
+  references, in any order. A server that splits, compresses in its own way or
+  encrypts a secret it echoes is not caught. Secret fields of 4 to 7 bytes are not searched in
+  base64 or hex, and their bytes appearing by chance drop the response.
 - **TLS reads take time to decide.** A caller's delimiter never ends a read inside an echoed
   secret, but deciding takes longer next to one, and the caller sees the time of its call
   ([threat model](docs/threat-model.md)).
@@ -680,6 +751,7 @@ explains each.
 | [`engine`](crates/engine) | Secrets, policies, templates, records, grants, callers, the log, responses, the node |
 | [`transport`](crates/transport) | TLS transport (rustls) over TCP or any `Connector`, and an end-to-end example |
 | [`server`](crates/server) | The HTTP server of a node, and its log kept in a JSONL file |
+| [`lockedlog`](crates/lockedlog) | The log of an enclave node in Amazon S3 under Object Lock: signed writes, grouped entries |
 | [`relay`](crates/relay) | The vsock wire between an enclave and its host: ports, the egress `CONNECT` tunnel, the log protocol |
 | [`enclave`](crates/enclave) | The node program inside an AWS Nitro Enclave (NSM attestation) |
 | [`host`](crates/host) | The program on the parent instance of an enclave, run as `credentials host` |

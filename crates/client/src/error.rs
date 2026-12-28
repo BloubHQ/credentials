@@ -73,6 +73,16 @@ pub enum ClientError {
         /// What is wrong.
         detail: String,
     },
+    /// The signed measurements of a release were refused; `reason` is a stable code of the
+    /// check that failed (`release_too_old`, `signer_mismatch`, `chain_untrusted`,
+    /// `signature_invalid`, `log_proof_invalid`, ...).
+    #[error("release refused ({reason}): {detail}")]
+    ReleaseRefused {
+        /// The stable code of the failed check.
+        reason: String,
+        /// What is wrong.
+        detail: String,
+    },
     /// A device transfer was refused: a wrong code, a changed message, too many attempts, or
     /// a transfer that expired.
     #[error("transfer refused: {detail}")]
@@ -101,6 +111,7 @@ impl ClientError {
             ClientError::VerificationExpired { .. } => "verification_expired",
             ClientError::Refused { .. } => "refused",
             ClientError::SuccessorRefused { .. } => "successor_refused",
+            ClientError::ReleaseRefused { .. } => "release_refused",
             ClientError::TransferRefused { .. } => "transfer_refused",
             ClientError::BackupRefused { .. } => "backup_refused",
         }

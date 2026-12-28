@@ -75,15 +75,19 @@ pub struct SignedStatement {
     pub statement: Vec<u8>,
     /// The Sigstore bundle of its signature.
     pub bundle: Bundle,
+    /// The [approval](crate::approval) of the release it hands over to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
 }
 
 impl SignedStatement {
     /// Reads the two files the release publishes: `successor.json` and
-    /// `successor.sigstore.json`.
-    pub fn from_files(statement: &[u8], bundle: &[u8]) -> Result<Self> {
+    /// `successor.sigstore.json`, and its approval (`measurements.approval`), if it has one.
+    pub fn from_files(statement: &[u8], bundle: &[u8], approval: Option<String>) -> Result<Self> {
         Ok(Self {
             statement: statement.to_vec(),
             bundle: Bundle::from_json(bundle)?,
+            approval,
         })
     }
 }
@@ -122,7 +126,8 @@ pub struct VerifiedStatement {
 
 /// Verifies a signed statement: its form ([`Statement::from_json`]: never a downgrade) and its
 /// Sigstore bundle, signed by `identity` at the tag of the `to` release, logged in a log of
-/// `trust` ([`sigstore::verify`]).
+/// `trust` ([`sigstore::verify`]). When `trust` has release keys, one of them must have approved
+/// the `to` release.
 pub fn verify_statement(
     signed: &SignedStatement,
     trust: &TrustRoot,
@@ -136,10 +141,42 @@ pub fn verify_statement(
         identity,
         trust,
     )?;
+    trust
+        .keys
+        .check(&statement.to, signed.approval.as_deref())?;
     Ok(VerifiedStatement {
         statement,
         sha256: Sha256::digest(&signed.statement).into(),
         integrated_time: verified.integrated_time,
         log_index: verified.log_index,
     })
+}
+
+/// Verifies what a release says its enclave measures: `measurements`, the exact bytes of its
+/// `measurements.json`, signed with `bundle` (`measurements.sigstore.json`) by `identity` at
+/// the tag of the release they name, and logged in a log of `trust`. Refuses a release older
+/// than `minimum`, so whoever runs a node cannot choose one whose flaws are known, and, when
+/// `trust` has release keys, one that none of them [approved](crate::approval).
+pub fn verify_measurements(
+    measurements: &[u8],
+    bundle: &Bundle,
+    approval: Option<&str>,
+    minimum: &str,
+    trust: &TrustRoot,
+    identity: &WorkflowIdentity,
+) -> Result<Measurement> {
+    if measurements.len() > MAX_STATEMENT_LEN {
+        return Err(Error::MeasurementsInvalid("larger than one release's"));
+    }
+    let measurement: Measurement = serde_json::from_slice(measurements)
+        .map_err(|_| Error::MeasurementsInvalid("not the measurements of one release"))?;
+    if Version::parse(&measurement.release)? < Version::parse(minimum)? {
+        return Err(Error::ReleaseTooOld {
+            release: measurement.release,
+            minimum: minimum.to_string(),
+        });
+    }
+    sigstore::verify(bundle, measurements, &measurement.release, identity, trust)?;
+    trust.keys.check(&measurement, approval)?;
+    Ok(measurement)
 }

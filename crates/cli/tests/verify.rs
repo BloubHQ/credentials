@@ -71,6 +71,7 @@ fn write_log(name: &str) -> Written {
                     record_id: "rec".into(),
                     generation: 1,
                 }],
+                nodes: 1,
             },
         )
         .unwrap();
@@ -106,6 +107,8 @@ fn write_log(name: &str) -> Written {
     )
     .unwrap();
     std::fs::write(dir.join("user.key"), to_b64(&user_key)).unwrap();
+    let copy = node.with_sink(|s| s.owner_copies()[0].clone());
+    std::fs::write(dir.join("copy.json"), serde_json::to_string(&copy).unwrap()).unwrap();
     Written {
         dir,
         log,
@@ -298,6 +301,47 @@ fn json_prints_one_summary() {
 }
 
 #[test]
+fn an_owner_opens_the_whole_log_without_the_node() {
+    let w = write_log("copy");
+    let path = |name: &str| w.dir.join(name).to_str().unwrap().to_string();
+    let (log, key, copy) = (path("log.jsonl"), path("user.key"), path("copy.json"));
+
+    // Without the copy, the owner is told its name in the bucket.
+    let out = verify(&[&log, &w.node_key, "--user-key", &key]);
+    assert_eq!(out.status.code(), Some(2));
+    let stored: engine::log::OwnerCopy =
+        serde_json::from_str(&std::fs::read_to_string(&copy).unwrap()).unwrap();
+    assert!(text(&out.stderr).contains(&format!("{}.json", to_b64(&stored.name))));
+
+    let head = path("head.json");
+    let with_copy = [
+        log.as_str(),
+        &w.node_key,
+        "--user-key",
+        &key,
+        "--owner-copy",
+        &copy,
+        "--head",
+        &head,
+    ];
+    let out = verify(&with_copy);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let lines = text(&out.stdout);
+    assert_eq!(lines.matches("input_sha256").count(), 2, "{lines}");
+
+    // Another user key opens nothing, and a cut log does not reach the checkpoint.
+    let other = w.dir.join("other.key");
+    std::fs::write(&other, to_b64(&[4u8; 32])).unwrap();
+    let mut wrong = with_copy;
+    wrong[3] = other.to_str().unwrap();
+    assert_eq!(verify(&wrong).status.code(), Some(2));
+    let whole = std::fs::read_to_string(&log).unwrap();
+    let cut: Vec<&str> = whole.lines().take(2).collect();
+    std::fs::write(&log, cut.join("\n")).unwrap();
+    assert_eq!(verify(&with_copy).status.code(), Some(1));
+}
+
+#[test]
 fn help_lists_every_option_and_exit_code() {
     for flag in ["--help", "-h"] {
         let out = verify(&["log.jsonl", flag]);
@@ -307,6 +351,7 @@ fn help_lists_every_option_and_exit_code() {
             "--head",
             "--owner",
             "--user-key",
+            "--owner-copy",
             "--json",
             "Examples:",
             "Exit codes:",

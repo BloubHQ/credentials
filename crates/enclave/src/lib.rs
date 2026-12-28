@@ -22,7 +22,7 @@
 //! `CREDENTIALS_RELEASE`, [`RELEASE`]) also listens on vsock port
 //! [`continuity::wire::HANDOVER_PORT`] for the hand-over protocol, driven by
 //! `credentials host hand-over`: it hands its state to a node of a newer release named by a
-//! successor statement, or takes over from one. See `docs/design.md`, section 10.
+//! successor statement, or to one of its own image, or takes over from one. See `docs/design.md`, section 10.
 
 pub mod attestation;
 pub mod clock;
@@ -32,17 +32,14 @@ pub mod clock;
 /// neither hands over nor takes over, as no successor statement can name it.
 pub const RELEASE: Option<&str> = option_env!("CREDENTIALS_RELEASE");
 
-/// The checks of the hand-over for this image, or why it cannot take part (not a release, or
-/// no Sigstore trust root compiled in).
+/// The checks of the hand-over for this image, or why it cannot take part (not a release).
+/// Without a Sigstore trust root compiled in, it refuses every successor statement and hands
+/// over only between nodes of its own image.
 pub fn hand_over_checks() -> Result<continuity::Checks, String> {
     let release = RELEASE
         .filter(|release| !release.is_empty())
         .ok_or("this image is not a release build (no CREDENTIALS_RELEASE)")?;
-    let checks = continuity::Checks::production(release).map_err(|e| e.to_string())?;
-    if checks.trust.is_empty() {
-        return Err(continuity::Error::TrustRootEmpty.to_string());
-    }
-    Ok(checks)
+    continuity::Checks::production(release).map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "linux")]

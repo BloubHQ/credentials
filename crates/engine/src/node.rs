@@ -32,10 +32,14 @@ use crate::delegation::RecordKeys;
 use crate::egress::Stream;
 use crate::egress::{ClientIdentity, Transport, dispatch, open_stream};
 use crate::fields::Fields;
-use crate::grant::{NodeIdentity, NodeSealKey, OpenedGrant, Revocation, SealSecret, SealedGrant};
+use crate::grant::{
+    LogBucketId, NodeIdentity, NodeSealKey, OpenedGrant, Revocation, SealSecret, SealedGrant,
+};
 use crate::item::Description;
 use crate::keys::{DevicePublicKey, Endorsement, NodeKey, NodePublicKey, Retirement, UserKey};
-use crate::log::{Detail, Event, KeyRecord, Log, LogSink, SignedEntry, SignedHead};
+use crate::log::{
+    Confirmed, Detail, Event, KeyRecord, Log, LogSink, SignedEntry, SignedHead, Written,
+};
 use crate::policy::{
     Capture, Compute, Connection, Destination, Identity, Kinds, MAX_DELIMITER, MAX_DELIMITERS,
     Method, ModuleRef, Open, Operation, Policy, RunModule, Send, Step, StepRequest, Store, Test,
@@ -53,16 +57,25 @@ mod handover;
 mod live;
 mod park;
 mod proto;
+mod repeats;
+mod standby;
+mod stopped;
+mod volume;
 mod waits;
 
 pub use browser::{Filled, MAX_CDP_COMMANDS, MAX_CDP_EVENTS};
 pub use handover::{HandOver, MAX_PACKAGE, Successor, TakenOver};
 pub use live::{
     CallerFrame, Closed, FromCaller, MAX_STREAMS, MAX_STREAMS_PER_CALLER, MAX_STREAMS_PER_OWNER,
-    Part, Relay,
+    Part, Relay, Shares, Waiting,
 };
 pub use park::{MAX_PARKED, MAX_PARKED_BYTES, MAX_PARKED_PER_OWNER};
 pub use proto::{CommandResult, MAX_COMMANDS_PER_CALL, MAX_MAIL_PER_CALL, SessionOutput};
+use repeats::{Claim, Repeats};
+pub use repeats::{
+    KEPT_MS, MAX_ANSWERS, MAX_ANSWERS_PER_OWNER, MAX_REPEATS, MAX_REPEATS_PER_OWNER,
+};
+pub use standby::{MAX_STANDBYS, Seat};
 
 pub use crate::caller::{CallerExchange, DESCRIBE};
 pub use crate::response::Response;
@@ -155,7 +168,7 @@ pub struct Outcome<T> {
 
 /// What a stream operation handed back: the reads of the exchanges that ran, and the error
 /// that stopped the rest, if any.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StreamOutput {
     /// One read per exchange that completed, after redaction and the reflection check.
     pub reads: Vec<Vec<u8>>,
@@ -286,6 +299,26 @@ fn compute_vars(now: u64) -> HashMap<Var, Vec<u8>> {
     vars
 }
 
+/// That the authorization was made about `now`.
+fn check_time(auth: &Authorization, now: u64) -> Result<()> {
+    if now.saturating_sub(auth.time_ms) > MAX_SKEW_MS
+        || auth.time_ms.saturating_sub(now) > MAX_FUTURE_MS
+    {
+        return Err(Error::CallerInvalid {
+            rule: "authorization too old or from the future",
+        });
+    }
+    Ok(())
+}
+
+/// What the replay cache knows an authorization of the caller `key` by.
+fn nonce_tag(key: &crate::keys::CallerPublicKey, auth: &Authorization) -> [u8; 32] {
+    let mut tag = Sha256::new();
+    tag.update(key.to_b64().as_bytes());
+    tag.update(auth.nonce);
+    tag.finalize().into()
+}
+
 /// Redacts and checks the projected response before it is handed back.
 fn release_http(mut response: Response, secrets: &Secrets<'_>) -> Result<Response> {
     for (_, value) in &mut response.headers {
@@ -302,6 +335,10 @@ struct Grant {
     expires_ms: u64,
     /// The owner lets a hand-over move this grant to a successor release.
     allow_successor: bool,
+    /// Among how many nodes the owner divides its limits.
+    nodes: u32,
+    /// The number of its entry.
+    seq: u64,
 }
 
 /// What a node keeps about an owner after its grants end: the devices it knows and the issue
@@ -312,6 +349,10 @@ struct Owner {
     /// Devices withdrawn: they cannot come back by granting, only by a new endorsement.
     retired: Vec<DevicePublicKey>,
     issued_ms: u64,
+    /// How the node finds what the owner takes back at other nodes.
+    watch: Option<stopped::Watch>,
+    /// The calls and entries of late.
+    volume: volume::Volume,
 }
 
 type RecordKey = (String, String);
@@ -382,10 +423,13 @@ struct State<S> {
     limits: HashMap<RecordKey, crate::limits::Ledger>,
     /// Delegations of records to other owners' callers, by owner and id.
     delegations: HashMap<(String, [u8; 16]), delegate::Slot>,
+    /// The recent calls with an idempotency key.
+    repeats: Repeats,
     /// Delegations revoked before they would have ended, by owner and id.
     revoked: HashMap<(String, [u8; 16]), delegate::Tombstone>,
     /// Set once this node handed over to a successor: the node takes no act after it.
     handed_over: Option<handover::Done>,
+    standbys: standby::Standbys,
 }
 
 impl<S: LogSink> State<S> {
@@ -440,6 +484,11 @@ impl<S: LogSink> State<S> {
         }
     }
 
+    /// Among how many nodes `owner` divides its limits: never 0.
+    fn nodes(&self, owner: &str) -> u32 {
+        self.grants.get(owner).map_or(1, |g| g.nodes.max(1))
+    }
+
     fn is_retired(&self, owner: &str, device: &DevicePublicKey) -> bool {
         self.owners
             .get(owner)
@@ -451,6 +500,10 @@ impl<S: LogSink> State<S> {
     /// passes it again, so what was signed before a restart never opens the node.
     fn since(&self, _now: u64) -> u64 {
         self.started_ms
+    }
+
+    fn volume(&mut self, owner: &str) -> &mut volume::Volume {
+        &mut self.owners.entry(owner.to_string()).or_default().volume
     }
 
     fn issued(&mut self, owner: &str, issued_ms: u64) {
@@ -491,19 +544,34 @@ impl<S: LogSink> State<S> {
         *floor = (*floor).max(generation);
     }
 
+    /// Writes an entry and waits until it is stored, with the state locked: for acts that
+    /// change the state. An act that only runs an operation uses [`Node::log_act`].
     fn commit(
         &mut self,
         now: u64,
         who: (&str, &str, &str),
         event: Event,
-    ) -> Result<(u64, crate::log::Confirmed)> {
+    ) -> Result<(u64, Confirmed)> {
+        let written = self.write(now, who, event)?;
+        Ok((written.seq(), written.confirm()?))
+    }
+
+    fn write(&mut self, now: u64, who: (&str, &str, &str), event: Event) -> Result<Written> {
         // A node that handed over writes nothing more: its chain ended at the hand-over, and
         // an entry after it would fork the chain its successor continues.
         if self.handed_over.is_some() {
             return Err(Error::HandedOver);
         }
-        let (entry, confirmed) = self.log.commit(&mut self.sink, now, who, event)?;
-        Ok((entry.seq(), confirmed))
+        let (_, written) = self.log.write(&mut self.sink, now, who, event)?;
+        Ok(written)
+    }
+
+    /// Stores the owner's log key sealed to the owner, before the node uses its user key.
+    fn copy_log_key(&mut self, owner: &str, user_key: &UserKey) -> Result<()> {
+        if self.handed_over.is_some() {
+            return Err(Error::HandedOver);
+        }
+        self.log.copy_to_owner(&mut self.sink, owner, user_key)
     }
 }
 
@@ -514,6 +582,20 @@ struct Checked {
     /// The caller as the log names it: its name in the policy, or `delegate/name` for a
     /// caller of a delegated policy.
     caller: String,
+    /// The claim on the idempotency key of the call, if it has one.
+    claim: Option<Claim>,
+}
+
+/// A checked call of an operation: it runs, or it repeats one that ran, with this output.
+enum CheckedCall<'r> {
+    Runs(&'r Policy, &'r Operation, Checked),
+    Repeats(Output),
+}
+
+/// A checked call: it runs, or it repeats one that ran.
+enum Admitted<'r> {
+    Runs(&'r Policy, Option<&'r Operation>, Checked),
+    Repeats(Box<Outcome<Output>>),
 }
 
 /// A node.
@@ -526,13 +608,21 @@ pub struct Node<S: LogSink, C: Clock> {
     state: Mutex<State<S>>,
     /// The connections open now (WebSockets, streamed responses).
     live: live::Slots,
+    /// The calls that run now.
+    calls: live::Calls,
+    /// Calls and log entries of one owner per second ([`Shares::entries`]).
+    entries: u32,
     /// Set, under the lock of `state`, when `State::handed_over` is: live loops read it
     /// without taking that lock. It never goes back to false, as `handed_over` never does.
     handed_over: AtomicBool,
+    /// Set while the node starts nothing new ([`Node::close`]).
+    closed: AtomicBool,
     /// The slots held for operations that may wait, while they run.
     holds: park::Holds,
     /// Policies verified before, by their signed bytes.
     policies: crate::policy::VerifiedPolicies,
+    /// Where the nodes tell each other what owners took back.
+    stops: Option<Arc<dyn crate::stops::StopStore>>,
 }
 
 impl<S: LogSink, C: Clock> Node<S, C> {
@@ -594,40 +684,16 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     /// ```
     pub fn run<T: Transport>(&self, call: &SignedCall, transport: &mut T) -> Outcome<Output> {
         let (record, operation, auth) = (&call.record, call.operation.as_str(), &call.auth);
-        let mut updated = None;
+        let payload = call.body.payload();
         match &call.body {
             Body::Http { .. }
             | Body::Stream { .. }
             | Body::Resume { .. }
             | Body::Session { .. } => {
-                let result = self.execute(
-                    record,
-                    operation,
-                    auth,
-                    call.body.payload(),
-                    transport,
-                    &mut updated,
-                    None,
-                );
-                Outcome {
-                    result,
-                    record: updated,
-                }
+                self.perform(record, operation, auth, payload, transport, None)
             }
             Body::Derive { .. } => {
-                let result = self.execute(
-                    record,
-                    operation,
-                    auth,
-                    call.body.payload(),
-                    &mut NoTransport,
-                    &mut updated,
-                    None,
-                );
-                Outcome {
-                    result,
-                    record: updated,
-                }
+                self.perform(record, operation, auth, payload, &mut NoTransport, None)
             }
             Body::Describe {} => Outcome {
                 result: if operation == DESCRIBE {
@@ -648,6 +714,94 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         }
     }
 
+    /// Has the node start nothing new (`closed`), or start again: a new call is refused with
+    /// [`Error::Closing`]. Operations that wait for a code or an approval go on, and owners'
+    /// acts are taken. Before a stop, close the node and wait until nothing is
+    /// [unfinished](Node::unfinished): what waits is in memory only.
+    pub fn close(&self, closed: bool) {
+        self.closed.store(closed, Ordering::SeqCst);
+    }
+
+    /// Counts a call that waits until the program around the node has room to run it, with the
+    /// `bytes` it holds, or refuses it: [`Error::CallsFull`] past the share of its owner
+    /// ([`Shares::waiting`]), and the error of [`Node::run`] when no caller of the owner signed
+    /// it, not lately, or it ran. So a stranger holds nothing here, and one owner not all.
+    ///
+    /// Nothing is spent or logged: the call is checked in full when it runs.
+    pub fn wait(&self, call: &SignedCall, bytes: usize) -> Result<Waiting<'_>> {
+        let (record, auth) = (&call.record, &call.auth);
+        let payload = call.body.payload();
+        let now = self.now()?;
+        let delegated = self.delegation_of(record, auth, &call.operation, &payload)?;
+        let signed = delegated.as_ref().map_or(&record.policy, |d| &d.policy);
+        let asked = Call {
+            node: &self.public,
+            record,
+            operation: &call.operation,
+            payload: payload.sha256(),
+        };
+        let key = match signed.policy.caller(&auth.caller) {
+            Ok(caller) => caller.key,
+            Err(_) if delegated.is_some() => return Err(auth.refuse(&asked)),
+            Err(unknown) => return Err(unknown),
+        };
+        check_time(auth, now)?;
+        auth.verify(&key, &asked)?;
+        let devices = {
+            let state = self.lock()?;
+            if state.nonces.seen.contains_key(&nonce_tag(&key, auth)) {
+                return Err(Error::CallerInvalid {
+                    rule: "authorization used before",
+                });
+            }
+            state.devices(&record.owner)
+        };
+        if delegated
+            .as_ref()
+            .is_some_and(|d| !devices.contains(&d.device))
+        {
+            return Err(Error::DelegationUnknown);
+        }
+        self.policies.verify(signed, &devices)?;
+        self.calls.wait(&record.owner, bytes)
+    }
+
+    /// Runs a call and, when it has an idempotency key, keeps its outcome for a repeat of it.
+    fn perform<T: Transport>(
+        &self,
+        record: &Record,
+        operation: &str,
+        auth: &Authorization,
+        payload: Payload<'_>,
+        transport: &mut T,
+        relay: Option<&mut dyn live::Relay>,
+    ) -> Outcome<Output> {
+        let resumes = matches!(payload, Payload::Resume(_));
+        let (mut updated, mut claimed) = (None, None);
+        let result = self.execute(
+            record,
+            operation,
+            auth,
+            payload,
+            transport,
+            &mut updated,
+            &mut claimed,
+            relay,
+        );
+        let outcome = Outcome {
+            result,
+            record: updated,
+        };
+        // Without the time or the state the claim stays, and a repeat does not run.
+        if let Some(claim) = &claimed
+            && let Ok(now) = self.now()
+            && let Ok(mut state) = self.lock()
+        {
+            state.repeats.settle(claim, &outcome, resumes, now);
+        }
+        outcome
+    }
+
     /// Runs a [`SignedCall`] whose result goes to the caller as it arrives: a WebSocket
     /// operation ([`Body::Socket`]) or an HTTPS operation whose `return` streams the body.
     /// The parts go through `relay`; the result is [`Output::Closed`], or what the operation
@@ -659,24 +813,21 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         relay: &mut dyn live::Relay,
     ) -> Outcome<Output> {
         let (record, operation, auth) = (&call.record, call.operation.as_str(), &call.auth);
-        let mut updated = None;
-        let result = match &call.body {
-            Body::Http { .. } | Body::Socket { .. } | Body::Session { .. } => self.execute(
+        match &call.body {
+            Body::Http { .. } | Body::Socket { .. } | Body::Session { .. } => self.perform(
                 record,
                 operation,
                 auth,
                 call.body.payload(),
                 transport,
-                &mut updated,
                 Some(relay),
             ),
-            _ => Err(Error::RequestInvalid {
-                rule: "a streaming call runs a WebSocket or a streamed response",
-            }),
-        };
-        Outcome {
-            result,
-            record: updated,
+            _ => Outcome {
+                result: Err(Error::RequestInvalid {
+                    rule: "a streaming call runs a WebSocket or a streamed response",
+                }),
+                record: None,
+            },
         }
     }
 
@@ -685,6 +836,21 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         let seal = SealSecret::of(&key);
         let state_key = crate::limits::StateKey::of(&key);
         Self::with_log(Log::new(key), seal, state_key, sink, clock)
+    }
+
+    /// Names, in the identity of this node, the bucket its sink stores the log in. The program
+    /// that builds the sink calls it before it shows the identity to anyone.
+    pub fn with_log_bucket(mut self, bucket: LogBucketId) -> Self {
+        self.identity.log_bucket = Some(bucket);
+        self
+    }
+
+    /// Bounds what one owner may hold of this node at once, so the others find room.
+    pub fn with_shares(mut self, shares: Shares) -> Self {
+        self.live = live::Slots::new(shares);
+        self.calls = live::Calls::new(shares);
+        self.entries = shares.entries;
+        self
     }
 
     fn with_log(
@@ -703,14 +869,19 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             identity: NodeIdentity {
                 log_key: public,
                 seal_key: seal.1,
+                log_bucket: None,
             },
             seal: seal.0,
             state_key,
             clock,
-            live: live::Slots::default(),
+            live: live::Slots::new(live::Shares::default()),
+            calls: live::Calls::new(live::Shares::default()),
+            entries: live::Shares::default().entries,
             handed_over: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             holds: park::Holds::default(),
             policies: crate::policy::VerifiedPolicies::default(),
+            stops: None,
             state: Mutex::new(State {
                 log,
                 sink,
@@ -723,8 +894,10 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 parked: park::Registry::default(),
                 limits: HashMap::new(),
                 delegations: HashMap::new(),
+                repeats: Repeats::default(),
                 revoked: HashMap::new(),
                 handed_over: None,
+                standbys: standby::Standbys::default(),
             }),
         }
     }
@@ -762,119 +935,174 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                         seq: signed.public.seq,
                     });
                 };
-                let e = &opened;
-                match &e.event {
-                    Event::Use { generation, .. }
-                    | Event::Describe { generation }
-                    | Event::Stream { generation, .. }
-                    | Event::Derive { generation, .. }
-                    | Event::Update { generation, .. }
-                    | Event::Approve { generation, .. }
-                    | Event::Pin { generation } => {
-                        state.raise(&e.owner, &e.record_id, *generation);
-                    }
-                    Event::Spend {
-                        generation, sealed, ..
-                    } => {
-                        state.raise(&e.owner, &e.record_id, *generation);
-                        let spend: crate::limits::Spend =
-                            node.state_key
-                                .open(&e.owner, &e.record_id, park::SPEND, sealed)?;
-                        state
-                            .limits
-                            .entry((e.owner.clone(), e.record_id.clone()))
-                            .or_default()
-                            .record(spend, e.time_ms);
-                    }
-                    Event::Limits {
-                        issued_ms, sealed, ..
-                    } => {
-                        let rules: Vec<crate::limits::LimitRule> =
-                            node.state_key
-                                .open(&e.owner, &e.record_id, park::LIMITS, sealed)?;
-                        state
-                            .limits
-                            .entry((e.owner.clone(), e.record_id.clone()))
-                            .or_default()
-                            .set(rules, *issued_ms);
-                    }
-                    Event::Answer { .. } => {}
-                    Event::Grant {
-                        device,
-                        issued_ms,
-                        pins,
-                        ..
-                    } => {
-                        state.know_device(&e.owner, *device);
-                        state.issued(&e.owner, *issued_ms);
-                        for pin in pins {
-                            state.raise(&e.owner, &pin.record_id, pin.generation);
-                        }
-                    }
-                    Event::Device { device, issued_ms } => {
-                        state.know_device(&e.owner, *device);
-                        state.issued(&e.owner, *issued_ms);
-                    }
-                    Event::Retire { device, issued_ms } => {
-                        state.forget_device(&e.owner, device);
-                        state.issued(&e.owner, *issued_ms);
-                    }
-                    Event::Revoke { issued_ms, .. } => {
-                        state.issued(&e.owner, *issued_ms);
-                        delegate::bury_owner(&mut state, &e.owner, e.time_ms);
-                    }
-                    Event::Delegate {
-                        issued_ms, sealed, ..
-                    } => {
-                        state.issued(&e.owner, *issued_ms);
-                        delegate::restore(&mut state, &node.seal, &node.state_key, e, sealed)?;
-                    }
-                    Event::AccessRequest { id, opens_ms } => {
-                        // The entry under the delegate (no record) repeats the owner's.
-                        if !e.record_id.is_empty()
-                            && let Some(slot) = state.delegations.get_mut(&(e.owner.clone(), *id))
-                        {
-                            slot.opens_ms = Some(*opens_ms);
-                        }
-                    }
-                    Event::Undelegate {
-                        id,
-                        revoke,
-                        issued_ms,
-                        ..
-                    } => {
-                        if !e.record_id.is_empty() {
-                            state.issued(&e.owner, *issued_ms);
-                            let key = (e.owner.clone(), *id);
-                            if *revoke {
-                                delegate::bury(&mut state, key, e.time_ms);
-                            } else if let Some(slot) = state.delegations.get_mut(&key) {
-                                slot.opens_ms = None;
-                            }
-                        }
-                    }
-                    Event::Delegated { .. } | Event::Vend { .. } => {}
-                    Event::HandOver { .. } => {
-                        // The chain of this node ended there: it stays stopped.
-                        state.handed_over = Some(handover::Done::restored(signed.hash()?));
-                        node.handed_over.store(true, Ordering::Release);
-                    }
-                    Event::Continue { .. } => {}
-                    Event::Carry(carried) => {
-                        handover::restore_carry(
-                            &mut state,
-                            &node.state_key,
-                            &e.owner,
-                            (&carried.devices, &carried.retired, carried.issued_ms),
-                            &carried.pins,
-                            &carried.limits,
-                        )?;
-                    }
-                    Event::Done { .. } | Event::Closed { .. } => {}
-                }
+                node.replay(&mut state, signed, &opened)?;
             }
         }
         Ok(node)
+    }
+
+    /// Does to the state what the entry `e` (`signed`, opened) says was done.
+    fn replay(
+        &self,
+        state: &mut State<S>,
+        signed: &SignedEntry,
+        e: &crate::log::Entry,
+    ) -> Result<()> {
+        match &e.event {
+            Event::Use {
+                generation,
+                idempotency,
+                ..
+            }
+            | Event::Stream {
+                generation,
+                idempotency,
+                ..
+            }
+            | Event::Derive {
+                generation,
+                idempotency,
+                ..
+            } => {
+                state.raise(&e.owner, &e.record_id, *generation);
+                if let Some(call) = idempotency {
+                    state.repeats.restore(&e.owner, call, e.time_ms);
+                }
+            }
+            Event::Describe { generation }
+            | Event::Update { generation, .. }
+            | Event::Approve { generation, .. }
+            | Event::Pin { generation } => {
+                state.raise(&e.owner, &e.record_id, *generation);
+            }
+            Event::Spend {
+                generation, sealed, ..
+            } => {
+                state.raise(&e.owner, &e.record_id, *generation);
+                let spend: crate::limits::Spend =
+                    self.state_key
+                        .open(&e.owner, &e.record_id, park::SPEND, sealed)?;
+                state
+                    .limits
+                    .entry((e.owner.clone(), e.record_id.clone()))
+                    .or_default()
+                    .record(spend, e.time_ms);
+            }
+            Event::Limits {
+                issued_ms, sealed, ..
+            } => {
+                let rules: Vec<crate::limits::LimitRule> =
+                    self.state_key
+                        .open(&e.owner, &e.record_id, park::LIMITS, sealed)?;
+                state
+                    .limits
+                    .entry((e.owner.clone(), e.record_id.clone()))
+                    .or_default()
+                    .set(rules, *issued_ms);
+            }
+            Event::Answer { .. } => {}
+            Event::Grant {
+                device,
+                issued_ms,
+                pins,
+                stops,
+                ..
+            } => {
+                state.know_device(&e.owner, *device);
+                if let Some(sealed) = stops {
+                    let watch = self.open_watch(&e.owner, sealed)?;
+                    state.owners.entry(e.owner.clone()).or_default().watch = Some(watch);
+                }
+                state.issued(&e.owner, *issued_ms);
+                state.follow_grant(&e.owner, e.seq);
+                for pin in pins {
+                    state.raise(&e.owner, &pin.record_id, pin.generation);
+                }
+            }
+            Event::Device { device, issued_ms } => {
+                state.know_device(&e.owner, *device);
+                state.issued(&e.owner, *issued_ms);
+            }
+            Event::Retire {
+                device,
+                issued_ms,
+                by,
+                stop,
+            } => {
+                state.withdraw(&e.owner, device, *by);
+                state.issued(&e.owner, *issued_ms);
+                state.stop_seen(&e.owner, stop.unwrap_or(0));
+            }
+            Event::Revoke {
+                issued_ms, stop, ..
+            } => {
+                state.issued(&e.owner, *issued_ms);
+                state.stop_seen(&e.owner, stop.unwrap_or(0));
+                state.end_grant(&e.owner, e.time_ms);
+            }
+            Event::Delegate {
+                issued_ms, sealed, ..
+            } => {
+                state.issued(&e.owner, *issued_ms);
+                delegate::restore(state, &self.seal, &self.state_key, e, sealed)?;
+            }
+            Event::AccessRequest { id, opens_ms } => {
+                // The entry under the delegate (no record) repeats the owner's.
+                if !e.record_id.is_empty()
+                    && let Some(slot) = state.delegations.get_mut(&(e.owner.clone(), *id))
+                {
+                    slot.opens_ms = Some(*opens_ms);
+                }
+            }
+            Event::Undelegate {
+                id,
+                revoke,
+                issued_ms,
+                ..
+            } => {
+                if !e.record_id.is_empty() {
+                    state.issued(&e.owner, *issued_ms);
+                    let key = (e.owner.clone(), *id);
+                    if *revoke {
+                        delegate::bury(state, key, e.time_ms);
+                    } else if let Some(slot) = state.delegations.get_mut(&key) {
+                        slot.opens_ms = None;
+                    }
+                }
+            }
+            Event::Delegated { .. } | Event::Vend { .. } => {}
+            Event::HandOver { .. } => {
+                // The chain of this node ended there: it stays stopped.
+                state.handed_over = Some(handover::Done::restored(signed.hash()?));
+                self.handed_over.store(true, Ordering::Release);
+            }
+            Event::Continue { .. } => {}
+            Event::Carry(carried) => {
+                handover::restore_carry(
+                    state,
+                    &self.state_key,
+                    &e.owner,
+                    (&carried.devices, &carried.retired, carried.issued_ms),
+                    &carried.pins,
+                    &carried.limits,
+                )?;
+                state.repeats.take(&e.owner, &carried.calls);
+                if carried.grant_expires_ms.is_some() {
+                    state.follow_grant(&e.owner, e.seq);
+                }
+                if let Some(sealed) = &carried.stops {
+                    let watch = self.open_watch(&e.owner, sealed)?;
+                    state.owners.entry(e.owner.clone()).or_default().watch = Some(watch);
+                }
+            }
+            Event::Standby { standby } => {
+                state.standbys.admit(**standby);
+                state.log.keeps_on();
+            }
+            Event::TookPlace { standby } => state.standbys.took_place(standby),
+            Event::Done { .. } | Event::Closed { .. } => {}
+        }
+        Ok(())
     }
 
     /// [`Node::restore`], refusing `entries` that end before `anchor`, the last checkpoint
@@ -968,7 +1196,13 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     /// The head of the chain now, signed.
     pub fn checkpoint(&self) -> Result<SignedHead> {
         let now = self.now()?;
-        self.lock()?.log.checkpoint(now)
+        let (head, settled) = {
+            let state = self.lock()?;
+            (state.log.checkpoint(now)?, state.sink.settled())
+        };
+        // A head of entries that are not stored would accuse the store of losing them.
+        settled.wait()?;
+        Ok(head)
     }
 
     /// `entries` of this node's log (all of them, from the first) with their content, as the
@@ -1049,6 +1283,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 rule: "too many pins",
             });
         }
+        terms.check_nodes()?;
         for pin in &terms.pins {
             check_name(&pin.record_id)?;
         }
@@ -1058,6 +1293,9 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             return Err(Error::GrantExpired);
         }
         let owner = terms.owner.as_str();
+        // Asked before the state is locked. What the owner takes back after this has a higher
+        // number than the node remembers, and ends the grant at its first use.
+        let found = self.find_stops(&user_key)?;
         let mut state = self.lock()?;
         state.check_issued(owner, terms.issued_ms, now)?;
         // Once an owner has devices, a new one joins only through an endorsement by a known
@@ -1072,6 +1310,23 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         if state.is_retired(owner, &device) || (!known.is_empty() && !known.contains(&device)) {
             return Err(Error::GrantDenied);
         }
+        state.copy_log_key(owner, &user_key)?;
+        if let Some(found) = &found {
+            state.stops_before_grant(owner, found, (&device, terms.issued_ms), now)?;
+        }
+        let watch = found.map(|found| self.watch_from(found));
+        let stops = watch
+            .as_ref()
+            .map(|watch| self.seal_watch(owner, watch))
+            .transpose()?;
+        let grant = Grant {
+            user_key: Arc::new(user_key),
+            expires_ms,
+            allow_successor: terms.allow_successor,
+            nodes: terms.nodes,
+            seq: state.log.len(),
+        };
+        state.keep_grant(&self.state_key, owner, &grant)?;
         state.commit(
             now,
             (owner, "", ""),
@@ -1080,21 +1335,16 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 device,
                 issued_ms: terms.issued_ms,
                 pins: terms.pins.clone(),
+                stops,
             },
         )?;
         state.know_device(owner, device);
+        state.owners.entry(owner.to_string()).or_default().watch = watch;
         state.issued(owner, terms.issued_ms);
         for pin in &terms.pins {
             state.raise(owner, &pin.record_id, pin.generation);
         }
-        state.grants.insert(
-            owner.to_string(),
-            Grant {
-                user_key: Arc::new(user_key),
-                expires_ms,
-                allow_successor: terms.allow_successor,
-            },
-        );
+        state.grants.insert(owner.to_string(), grant);
         Ok(())
     }
 
@@ -1107,6 +1357,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         }
         let now = self.now()?;
         let owner = endorsement.owner.as_str();
+        self.heed_devices(owner, now)?;
         let mut state = self.lock()?;
         state.grant_of(owner, now)?;
         let known = state.devices(owner);
@@ -1132,7 +1383,8 @@ impl<S: LogSink, C: Clock> Node<S, C> {
 
     /// Withdraws a device of the owner, as another known device signed for this node. The
     /// node then takes no policy, pin, grant or revocation that device signs. The last
-    /// device of an owner cannot be withdrawn.
+    /// device of an owner cannot be withdrawn. With [`Node::with_stops`], every node that
+    /// shares the store withdraws it before it next uses a key of the owner.
     pub fn retire_device(&self, retirement: &Retirement) -> Result<()> {
         if retirement.node != self.public {
             return Err(Error::GrantInvalid {
@@ -1141,21 +1393,30 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         }
         let now = self.now()?;
         let owner = retirement.owner.as_str();
-        let mut state = self.lock()?;
+        self.heed_devices(owner, now)?;
+        let state = self.lock()?;
         let devices = state.devices(owner);
-        retirement.verify(&devices)?;
+        let by = retirement.verify(&devices)?;
         if !devices.contains(&retirement.device) {
             return Err(Error::GrantInvalid {
                 rule: "the device is not known for the owner",
             });
         }
         state.check_issued(owner, retirement.issued_ms, now)?;
+        drop(state);
+        let what = crate::stops::What::Device(retirement.device);
+        if self.tell(owner, what, by, retirement.issued_ms, now)? {
+            return Ok(());
+        }
+        let mut state = self.lock()?;
         state.commit(
             now,
             (owner, "", ""),
             Event::Retire {
                 device: retirement.device,
                 issued_ms: retirement.issued_ms,
+                by: Some(by),
+                stop: None,
             },
         )?;
         state.forget_device(owner, &retirement.device);
@@ -1165,6 +1426,10 @@ impl<S: LogSink, C: Clock> Node<S, C> {
 
     /// Erases the user key of the owner, as a known device of the owner signed, then records
     /// the revoke. An operation already running finishes with the key it took.
+    ///
+    /// With [`Node::with_stops`] it takes the key back from every node that shares the store,
+    /// though the device signed it for this one: once this returns `Ok`, none of them starts
+    /// a use of the key. An error leaves open whether the others heard of it: send it again.
     pub fn revoke(&self, revocation: &Revocation) -> Result<()> {
         if revocation.node != self.public {
             return Err(Error::GrantInvalid {
@@ -1174,11 +1439,23 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         revocation.verify()?;
         let now = self.now()?;
         let owner = revocation.owner.as_str();
-        let mut state = self.lock()?;
+        let state = self.lock()?;
         if !state.devices(owner).contains(&revocation.device) {
             return Err(Error::GrantDenied);
         }
         state.check_issued(owner, revocation.issued_ms, now)?;
+        drop(state);
+        let everything = crate::stops::What::Everything;
+        if self.tell(
+            owner,
+            everything,
+            revocation.device,
+            revocation.issued_ms,
+            now,
+        )? {
+            return Ok(());
+        }
+        let mut state = self.lock()?;
         // Logged first, like every act: a revocation the sink did not take changes nothing,
         // and the owner sends it again.
         state.commit(
@@ -1187,13 +1464,10 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             Event::Revoke {
                 issued_ms: revocation.issued_ms,
                 device: revocation.device,
+                stop: None,
             },
         )?;
-        state.grants.remove(owner);
-        // Delegations end with it: a revocation takes back every key of the owner.
-        delegate::bury_owner(&mut state, owner, now);
-        // Operations that wait hold values opened under the key just taken back.
-        state.parked.drop_owner(owner);
+        state.end_grant(owner, now);
         state.issued(owner, revocation.issued_ms);
         Ok(())
     }
@@ -1202,6 +1476,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     /// signed.
     pub fn pin(&self, pin: &Pin) -> Result<()> {
         let now = self.now()?;
+        self.heed_devices(&pin.owner, now)?;
         let mut state = self.lock()?;
         state.grant_of(&pin.owner, now)?;
         pin.verify(&state.devices(&pin.owner))?;
@@ -1217,6 +1492,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     }
 
     /// Checks the grant, the record generation, the policy and the caller of a call.
+    #[allow(clippy::too_many_arguments)]
     fn check_call<'r>(
         &self,
         record: &'r Record,
@@ -1225,13 +1501,22 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         auth: &Authorization,
         payload: &Payload<'_>,
         now: u64,
-    ) -> Result<(&'r Policy, &'r Operation, Checked)> {
-        let (policy, operation, checked) =
-            self.check_auth(record, delegated, name, auth, payload, now)?;
-        let operation = operation.ok_or_else(|| Error::OperationUnknown {
-            name: name.to_string(),
-        })?;
-        Ok((policy, operation, checked))
+        updated: &mut Option<Record>,
+        claimed: &mut Option<Claim>,
+    ) -> Result<CheckedCall<'r>> {
+        match self.check_auth(record, delegated, name, auth, payload, now)? {
+            Admitted::Runs(policy, Some(operation), checked) => {
+                claimed.clone_from(&checked.claim);
+                Ok(CheckedCall::Runs(policy, operation, checked))
+            }
+            Admitted::Runs(_, None, _) => Err(Error::OperationUnknown {
+                name: name.to_string(),
+            }),
+            Admitted::Repeats(outcome) => {
+                *updated = outcome.record;
+                outcome.result.map(CheckedCall::Repeats)
+            }
+        }
     }
 
     /// [`Node::check_call`] for an operation of the policy, or for [`DESCRIBE`] (any caller
@@ -1244,7 +1529,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         auth: &Authorization,
         payload: &Payload<'_>,
         now: u64,
-    ) -> Result<(&'r Policy, Option<&'r Operation>, Checked)> {
+    ) -> Result<Admitted<'r>> {
         // The state of the owner (devices, grant, floor) is told only to a caller whose
         // signature verifies; anyone else learns nothing about the owner's grants or records.
         // So the caller's signature is checked first, against the caller key of the policy as
@@ -1339,15 +1624,12 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 operation: name.to_string(),
             });
         }
-        if now.saturating_sub(auth.time_ms) > MAX_SKEW_MS
-            || auth.time_ms.saturating_sub(now) > MAX_FUTURE_MS
-        {
-            return Err(Error::CallerInvalid {
-                rule: "authorization too old or from the future",
-            });
-        }
+        check_time(auth, now)?;
         if !verified {
             auth.verify(&caller.key, &call)?;
+        }
+        if let Some(key) = &auth.idempotency_key {
+            crate::caller::check_idempotency_key(key)?;
         }
         if let Some(d) = delegated
             && !devices.contains(&d.device)
@@ -1370,17 +1652,24 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             }
             None => Arc::new(RecordKeys::of(grant?.as_ref(), &record.id)?),
         };
-        let need = floor.ok_or(Error::RecordUnpinned)?;
-        if record.generation < need {
-            return Err(Error::RecordStale {
+        let current = match floor {
+            None => Err(Error::RecordUnpinned),
+            Some(need) if record.generation < need => Err(Error::RecordStale {
                 have: record.generation,
                 need,
-            });
+            }),
+            Some(_) => Ok(()),
+        };
+        // A keyed call may repeat one that sealed the record again, whose answer never
+        // arrived: then the caller still holds the old record, and gets the new one.
+        let keyed = auth
+            .idempotency_key
+            .as_deref()
+            .filter(|_| operation.is_some());
+        if keyed.is_none() {
+            current.clone()?;
         }
-        let mut tag = Sha256::new();
-        tag.update(caller.key.to_b64().as_bytes());
-        tag.update(auth.nonce);
-        let tag: [u8; 32] = tag.finalize().into();
+        let tag = nonce_tag(&caller.key, auth);
         let mut who = Sha256::new();
         who.update(record.owner.as_bytes());
         who.update([0]);
@@ -1393,14 +1682,34 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 rule: "authorization made before this node started",
             });
         }
+        // Before the call takes a place among the recent calls, which all owners share.
+        if !state.volume(&record.owner).has_room(self.entries, now) {
+            return Err(Error::RateLimited);
+        }
         state
             .nonces
             .insert(tag, who, auth.time_ms.saturating_add(MAX_SKEW_MS), now)?;
+        state.volume(&record.owner).count(self.entries, now);
         if let (Some(_), Some(id)) = (delegated, auth.delegation) {
             // In force, not lapsed; with a waiting period, requested and past it.
             delegate::admit(&mut state, record, id, &label, now)?;
         }
+        let repeat = keyed.map(|key| {
+            (
+                key,
+                repeats::tag(&record.owner, &caller.key, key),
+                repeats::asked(record, name, &call.payload, auth.delegation.as_ref()),
+            )
+        });
+        if let Some((_, tag, asked)) = &repeat {
+            if let Some(outcome) = state.repeats.answer(tag, asked, now)? {
+                return Ok(Admitted::Repeats(Box::new(outcome)));
+            }
+            current?;
+            state.repeats.room(&record.owner)?;
+        }
         if let Some(limit) = caller.limit {
+            let count = limit.count / state.nodes(&record.owner);
             let key = (record.owner.clone(), record.id.clone(), label.clone());
             let calls = state.calls.entry(key).or_default();
             while calls
@@ -1409,17 +1718,28 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             {
                 calls.pop_front();
             }
-            if calls.len() >= usize::try_from(limit.count).unwrap_or(usize::MAX) {
+            if calls.len() >= usize::try_from(count).unwrap_or(usize::MAX) {
                 return Err(Error::RateLimited);
             }
             calls.push_back(now);
         }
-        Ok((
+        let claim = repeat.map(|(key, tag, asked)| {
+            state.repeats.claim(
+                tag,
+                &record.owner,
+                (caller.key, key),
+                asked,
+                auth.nonce,
+                now,
+            )
+        });
+        Ok(Admitted::Runs(
             policy,
             operation,
             Checked {
                 keys,
                 caller: label,
+                claim,
             },
         ))
     }
@@ -1441,20 +1761,24 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     pub fn describe(&self, record: &Record, auth: &Authorization) -> Result<Description> {
         let now = self.now()?;
         let delegated = self.delegation_of(record, auth, DESCRIBE, &Payload::Describe)?;
-        let (policy, _, checked) = self.check_auth(
+        let Admitted::Runs(policy, _, checked) = self.check_auth(
             record,
             delegated.as_deref(),
             DESCRIBE,
             auth,
             &Payload::Describe,
             now,
-        )?;
+        )?
+        else {
+            // A description changes nothing, so its idempotency key claims nothing.
+            return Err(Error::CallRepeated);
+        };
         if policy.item.is_none() {
             return Err(Error::NotAnItem);
         }
         let fields = self.open(record, &checked.keys)?;
         let description = crate::item::describe(policy, &fields)?;
-        self.lock()?.commit(
+        self.log_key_use(
             now,
             (&record.owner, &record.id, &checked.caller),
             Event::Describe {
@@ -1475,27 +1799,24 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         request: Option<&Request>,
         transport: &mut T,
     ) -> Outcome<Response> {
-        let mut updated = None;
-        let result = self
-            .execute(
-                record,
-                operation,
-                auth,
-                Payload::Http(request),
-                transport,
-                &mut updated,
-                None,
-            )
-            .and_then(|output| match output {
-                Output::Http(response) => Ok(response),
-                Output::Pending(_) => Err(Error::Pending),
-                _ => Err(Error::OperationUnknown {
-                    name: operation.to_string(),
-                }),
-            });
+        let outcome = self.perform(
+            record,
+            operation,
+            auth,
+            Payload::Http(request),
+            transport,
+            None,
+        );
+        let result = outcome.result.and_then(|output| match output {
+            Output::Http(response) => Ok(response),
+            Output::Pending(_) => Err(Error::Pending),
+            _ => Err(Error::OperationUnknown {
+                name: operation.to_string(),
+            }),
+        });
         Outcome {
             result,
-            record: updated,
+            record: outcome.record,
         }
     }
 
@@ -1512,31 +1833,21 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         exchanges: &[CallerExchange],
         transport: &mut T,
     ) -> Outcome<StreamOutput> {
-        let mut updated = None;
         let payload = Payload::Stream {
             destination,
             exchanges,
         };
-        let result = self
-            .execute(
-                record,
-                operation,
-                auth,
-                payload,
-                transport,
-                &mut updated,
-                None,
-            )
-            .and_then(|output| match output {
-                Output::Stream(output) => Ok(output),
-                Output::Pending(_) => Err(Error::Pending),
-                _ => Err(Error::OperationUnknown {
-                    name: operation.to_string(),
-                }),
-            });
+        let outcome = self.perform(record, operation, auth, payload, transport, None);
+        let result = outcome.result.and_then(|output| match output {
+            Output::Stream(output) => Ok(output),
+            Output::Pending(_) => Err(Error::Pending),
+            _ => Err(Error::OperationUnknown {
+                name: operation.to_string(),
+            }),
+        });
         Outcome {
             result,
-            record: updated,
+            record: outcome.record,
         }
     }
 
@@ -1550,17 +1861,9 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         auth: &Authorization,
         input: &[u8],
     ) -> Result<Vec<u8>> {
-        let mut updated = None;
-        let output = self.execute(
-            record,
-            operation,
-            auth,
-            Payload::Derive(input),
-            &mut NoTransport,
-            &mut updated,
-            None,
-        )?;
-        match output {
+        let payload = Payload::Derive(input);
+        let outcome = self.perform(record, operation, auth, payload, &mut NoTransport, None);
+        match outcome.result? {
             Output::Derive(bytes) => Ok(bytes),
             Output::Pending(_) => Err(Error::Pending),
             _ => Err(Error::OperationUnknown {
@@ -1580,10 +1883,11 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         payload: Payload<'_>,
         transport: &mut T,
         updated: &mut Option<Record>,
+        claimed: &mut Option<Claim>,
         relay: Option<&mut dyn live::Relay>,
     ) -> Result<Output> {
         if let Payload::Resume(id) = payload {
-            return self.resume(record, name, auth, id, transport, updated);
+            return self.resume(record, name, auth, id, transport, updated, claimed);
         }
         if let Payload::Derive(input) = payload
             && input.len() > MAX_INPUT
@@ -1594,8 +1898,29 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         }
         let now = self.now()?;
         let delegated = self.delegation_of(record, auth, name, &payload)?;
-        let (policy, operation, checked) =
-            self.check_call(record, delegated.as_deref(), name, auth, &payload, now)?;
+        let checked = self.check_call(
+            record,
+            delegated.as_deref(),
+            name,
+            auth,
+            &payload,
+            now,
+            updated,
+            claimed,
+        )?;
+        let (policy, operation, checked) = match checked {
+            CheckedCall::Runs(policy, operation, checked) => (policy, operation, checked),
+            CheckedCall::Repeats(output) => return Ok(output),
+        };
+        // Resumed calls went another way: what waits is finished.
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Error::Closing);
+        }
+        // A call that streams is bounded by its connection instead.
+        let _running = match relay {
+            Some(_) => None,
+            None => Some(self.calls.take(&record.owner)?),
+        };
         // What the caller sends is checked in full before the record is opened, so a refused
         // request leaves no entry and reaches no server.
         let mut input = Vec::new();
@@ -1705,6 +2030,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             last: None,
             log_seqs: Vec::new(),
             reserved: None,
+            claim: checked.claim,
         };
         // An operation that may wait needs room to wait in, held before anything is sent.
         if operation.parks() {
@@ -2147,8 +2473,9 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             operation: run.name.to_string(),
             generation: updated.as_ref().unwrap_or(run.record).generation,
             detail: detail.seal(&run.user_key, &run.record.owner, &run.record.id)?,
+            idempotency: run.claim.as_ref().map(Claim::entry),
         };
-        let (seq, confirmed) = self.lock()?.commit(now, run.who, event)?;
+        let (seq, confirmed) = self.log_use(run, event)?;
         Ok(live::Prepared {
             seq,
             confirmed,
@@ -2261,8 +2588,9 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             operation: run.name.to_string(),
             generation: run.record.generation,
             detail: detail.seal(&run.user_key, &run.record.owner, &run.record.id)?,
+            idempotency: run.claim.as_ref().map(Claim::entry),
         };
-        let (seq, confirmed) = self.lock()?.commit(now, who, event)?;
+        let (seq, confirmed) = self.log_use(run, event)?;
         let opened = match open.connection {
             Connection::Udp => crate::egress::open_datagrams(confirmed, transport, destination),
             Connection::Dtls => {
@@ -2424,8 +2752,9 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                         operation: run.name.to_string(),
                         generation: run.record.generation,
                         detail: detail.seal(&run.user_key, &run.record.owner, &run.record.id)?,
+                        idempotency: run.claim.as_ref().map(Claim::entry),
                     };
-                    self.lock()?.commit(run.now, run.who, event)?;
+                    self.log_use(run, event)?;
                     if let Some(expires_ms) = vended {
                         self.log_vend(run, expires_ms)?;
                     }
@@ -2448,15 +2777,60 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             generation: run.record.generation,
             expires_ms,
         };
-        self.lock()?.commit(run.now, run.who, event).map(|_| ())
+        self.log_act(run.now, run.who, event).map(|_| ())
+    }
+
+    /// Writes the entry of an act of a call and counts it for the owner of the record.
+    fn write_act(
+        &self,
+        mut state: MutexGuard<'_, State<S>>,
+        now: u64,
+        who: (&str, &str, &str),
+        event: Event,
+    ) -> Result<Written> {
+        let written = state.write(now, who, event)?;
+        state.volume(who.0).count(self.entries, now);
+        Ok(written)
+    }
+
+    /// Writes the entry of an act and waits, with the state unlocked, until it is stored: acts
+    /// that run side by side do not wait for each other's entries.
+    fn log_act(&self, now: u64, who: (&str, &str, &str), event: Event) -> Result<(u64, Confirmed)> {
+        let written = self.write_act(self.lock()?, now, who, event)?;
+        Ok((written.seq(), written.confirm()?))
+    }
+
+    /// [`Node::log_act`] for an act that uses a key of the owner. While the entry is being
+    /// stored, the node asks whether the owner took the key back at another node; if so, the
+    /// act does not happen and its entry stays, as after a failed write.
+    fn log_key_use(
+        &self,
+        now: u64,
+        who: (&str, &str, &str),
+        event: Event,
+    ) -> Result<(u64, Confirmed)> {
+        let written = self.write_act(self.lock()?, now, who, event)?;
+        let heeded = self.heed_stops(who.0, now);
+        let seq = written.seq();
+        let confirmed = written.confirm()?;
+        heeded?;
+        Ok((seq, confirmed))
+    }
+
+    /// [`Node::log_key_use`] for an act of a call: from here on the call counts as having run, so
+    /// a repeat with its idempotency key does not run it again.
+    fn log_use(&self, run: &Run<'_>, event: Event) -> Result<(u64, Confirmed)> {
+        let logged = self.log_key_use(run.now, run.who, event)?;
+        if let Some(claim) = &run.claim {
+            self.lock()?.repeats.acted(claim);
+        }
+        Ok(logged)
     }
 
     /// Records how an act ended. A failure halts the log, so the next act fails; the result of
     /// this one is already decided.
     fn done(&self, now: u64, who: (&str, &str, &str), of: u64, status: Option<u16>, ok: bool) {
-        if let Ok(mut state) = self.lock() {
-            let _ = state.commit(now, who, Event::Done { of, status, ok });
-        }
+        let _ = self.log_act(now, who, Event::Done { of, status, ok });
     }
 
     /// Logs the fields an operation changed and seals them into a new record.
@@ -2477,9 +2851,10 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             fields: core::mem::take(&mut run.captured.changed),
         };
         // The changed fields came back in a response: the request went out.
-        let mut state = self.lock_sent()?;
-        state.commit(run.now, run.who, event)?;
-        state.raise(&record.owner, &record.id, generation);
+        let written = self.write_act(self.lock_sent()?, run.now, run.who, event)?;
+        written.confirm()?;
+        self.lock_sent()?
+            .raise(&record.owner, &record.id, generation);
         *updated = Some(next);
         Ok(())
     }
@@ -2675,6 +3050,8 @@ struct Run<'a> {
     log_seqs: Vec<u64>,
     /// The slot held for the operation to wait in, taken before anything is sent.
     reserved: Option<park::Reservation<'a>>,
+    /// The claim on the idempotency key of the call, if it has one.
+    claim: Option<Claim>,
 }
 
 /// How the steps of an operation ended: done, or waiting at the `await` of this index.

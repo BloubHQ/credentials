@@ -33,6 +33,7 @@ use crate::{Error, Result};
 const GRANT_DOMAIN: &[u8] = b"grant/v1\0";
 const REVOKE_DOMAIN: &[u8] = b"revoke/v1\0";
 const REPORT_DOMAIN: &[u8] = b"node-identity/v1\0";
+const LOG_BUCKET_DOMAIN: &[u8] = b"log-bucket/v1\0";
 const SEAL_INFO: &[u8] = b"credentials grant/v1";
 const SEAL_KEY_INFO: &[u8] = b"node-seal-key/v1\0";
 const USER_KEY_ID: &[u8] = b"user-key-id/v1\0";
@@ -63,6 +64,86 @@ impl NodeSealKey {
     }
 }
 
+/// The Amazon S3 bucket a node stores its log in under Object Lock before it acts. The node
+/// writes only there, whatever the operator tells it later, and its attestation names the
+/// bucket ([`NodeIdentity::log_bucket`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogBucket {
+    /// The AWS region, such as `ap-northeast-2`.
+    pub region: String,
+    /// The name of the bucket.
+    pub bucket: String,
+    /// The AWS account that must own the bucket, 12 digits.
+    pub account: String,
+}
+
+impl LogBucket {
+    /// Checks the form of the three values: they go into a host name, a path and a header.
+    pub fn validate(&self) -> Result<()> {
+        let plain = |text: &str, extra: &[u8]| {
+            text.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || extra.contains(&b))
+        };
+        let valid = (1..=32).contains(&self.region.len())
+            && plain(&self.region, b"-")
+            && (3..=63).contains(&self.bucket.len())
+            && plain(&self.bucket, b"-.")
+            && !self.bucket.starts_with(['.', '-'])
+            && !self.bucket.contains("..")
+            && self.account.len() == 12
+            && self.account.bytes().all(|b| b.is_ascii_digit());
+        if valid {
+            Ok(())
+        } else {
+            Err(invalid(
+                "the log bucket is not a region, bucket and account",
+            ))
+        }
+    }
+
+    /// What the identity of a node that writes to this bucket carries.
+    pub fn id(&self) -> LogBucketId {
+        let mut hash = Sha256::new();
+        hash.update(LOG_BUCKET_DOMAIN);
+        for part in [&self.region, &self.bucket, &self.account] {
+            hash.update(part.as_bytes());
+            hash.update(b"\0");
+        }
+        LogBucketId(hash.finalize().into())
+    }
+}
+
+impl core::str::FromStr for LogBucket {
+    type Err = Error;
+
+    /// Reads `region/account/bucket`, such as `ap-northeast-2/123456789012/credentials-log`.
+    fn from_str(text: &str) -> Result<Self> {
+        let mut parts = text.split('/').map(str::to_string);
+        let bucket = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(region), Some(account), Some(bucket), None) => Self {
+                region,
+                bucket,
+                account,
+            },
+            _ => return Err(invalid("the log bucket is not region/account/bucket")),
+        };
+        bucket.validate()?;
+        Ok(bucket)
+    }
+}
+
+/// Names a [`LogBucket`]: SHA-256 of its region, name and account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LogBucketId(#[serde(with = "b64_array")] [u8; 32]);
+
+impl LogBucketId {
+    /// The id as unpadded URL-safe base64.
+    pub fn to_b64(&self) -> String {
+        encoding::to_b64(&self.0)
+    }
+}
+
 /// What an owner needs to know about a node: the key that verifies its log and the key grants
 /// are sealed to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -72,12 +153,16 @@ pub struct NodeIdentity {
     pub log_key: NodePublicKey,
     /// Grants are sealed to it.
     pub seal_key: NodeSealKey,
+    /// The bucket the node stores its log in under Object Lock. `None`: the log is only with
+    /// the operator, who can delete it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_bucket: Option<LogBucketId>,
 }
 
 impl NodeIdentity {
     /// The 64 bytes a hardware attestation of the node (the report data of an SGX, TDX or
     /// SEV-SNP quote, the `user_data` of a Nitro attestation document) must carry: SHA-512
-    /// over both keys. An owner checks the quote, then
+    /// over both keys and the log bucket, if the node has one. An owner checks the quote, then
     /// that its report data equals this, before it seals a grant to `seal_key`.
     pub fn report_data(&self) -> [u8; 64] {
         let mut hash = Sha512::new();
@@ -85,6 +170,10 @@ impl NodeIdentity {
         hash.update(self.log_key.to_b64().as_bytes());
         hash.update(b".");
         hash.update(self.seal_key.to_b64().as_bytes());
+        if let Some(bucket) = &self.log_bucket {
+            hash.update(b".log-bucket.");
+            hash.update(bucket.to_b64().as_bytes());
+        }
         hash.finalize().into()
     }
 }
@@ -175,12 +264,32 @@ pub struct GrantTerms {
     pub issued_ms: u64,
     /// The lowest generation of each record of the owner the node may accept.
     pub pins: Vec<RecordPin>,
-    /// Whether the node may hand this grant over to a successor release whose successor
-    /// statement the release workflow signed (`docs/design.md`, section 10). On by default;
+    /// Whether the node may hand this grant over to a node of its own image, or of a successor
+    /// release whose successor statement the release workflow signed (`docs/design.md`, section
+    /// 10). On by default;
     /// absent from the signed terms when on, so grants made before the field existed read as
     /// on and keep their signature.
     #[serde(default = "allow", skip_serializing_if = "is_allowed")]
     pub allow_successor: bool,
+    /// Among how many nodes the owner divides its limits: this node lets each caller make, and
+    /// each item pay in a day or 30 days without approval, one part in `nodes` of what the
+    /// policy and the spending limits say (rounded down). Nodes do not know of each other, so
+    /// an owner that grants to several says so here, and no limit is passed over all of them.
+    /// 1 to [`MAX_NODES`]; absent from the signed terms when 1, as `allow_successor` when on.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub nodes: u32,
+}
+
+/// Most nodes a grant may divide limits among.
+pub const MAX_NODES: u32 = 64;
+
+fn one() -> u32 {
+    1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde calls it with a reference
+fn is_one(nodes: &u32) -> bool {
+    *nodes == 1
 }
 
 fn allow() -> bool {
@@ -208,15 +317,33 @@ impl GrantTerms {
             issued_ms,
             pins: Vec::new(),
             allow_successor: true,
+            nodes: 1,
         }
     }
 
-    /// Keeps the grant on this node only: a hand-over to a successor release drops it, and
-    /// the owner grants to the successor again.
+    /// Keeps the grant on this node only: a hand-over drops it, and the owner grants to the
+    /// successor again.
     #[must_use]
     pub fn without_successor(mut self) -> Self {
         self.allow_successor = false;
         self
+    }
+
+    /// The owner grants to `nodes` nodes, this one included: each enforces its part of the
+    /// limits ([`GrantTerms::nodes`]). When the number changes, grant to all of them again.
+    #[must_use]
+    pub fn one_of(mut self, nodes: u32) -> Self {
+        self.nodes = nodes;
+        self
+    }
+
+    /// Checks the number of nodes.
+    pub(crate) fn check_nodes(&self) -> Result<()> {
+        if (1..=MAX_NODES).contains(&self.nodes) {
+            Ok(())
+        } else {
+            Err(invalid("a grant is one of 1 to 64 nodes"))
+        }
     }
 
     /// Pins `record` at its generation: the node will refuse any older copy of it.
@@ -304,6 +431,7 @@ impl DeviceKey {
         if terms.pins.len() > MAX_PINS {
             return Err(invalid("too many pins"));
         }
+        terms.check_nodes()?;
         let device = self.public();
         let signature = self.sign(&grant_message(&terms, &node.log_key, &device, user_key)?);
         let body = serde_json::to_vec(&GrantBody {

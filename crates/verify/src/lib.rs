@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! credentials verify <log.jsonl> <node-public-key> [--head <file>] [--owner <name>]
-//!                    [--user-key <file>] [--next <log.jsonl>]... [--json]
+//!                    [--user-key <file>] [--owner-copy <file>] [--next <log.jsonl>]... [--json]
 //! ```
 //!
 //! Every line of the file is one signed entry. The verifier reads the file as a stream and
@@ -27,8 +27,8 @@ use std::io::{BufRead, BufReader};
 use engine::encoding::to_b64;
 use engine::keys::{NodePublicKey, UserKey};
 use engine::log::{
-    ChainVerifier, Entry, Event, OwnerEntry, SignedEntry, SignedHead, open_detail,
-    verify_owner_chain,
+    ChainVerifier, Entry, Event, OwnerCopy, OwnerEntry, SignedEntry, SignedHead, is_continue,
+    open_detail, verify_owner_chain,
 };
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -40,7 +40,7 @@ pub const EXIT_INVALID: u8 = 1;
 /// Exit code of a usage error, or of a file or key that cannot be read.
 pub const EXIT_USAGE: u8 = 2;
 
-const USAGE: &str = "usage: credentials verify <log.jsonl> <node-public-key> [--head <file>] [--owner <name>] [--user-key <file>] [--next <log.jsonl>]... [--json]";
+const USAGE: &str = "usage: credentials verify <log.jsonl> <node-public-key> [--head <file>] [--owner <name>] [--user-key <file>] [--owner-copy <file>] [--next <log.jsonl>]... [--json]";
 
 /// The help text of `credentials verify`.
 pub const HELP: &str = "\
@@ -68,6 +68,12 @@ Options (in any order, before or after the arguments):
   --user-key <file>    With --owner: a file with the user key of the owner (unpadded
                        URL-safe base64). Every entry is printed with its detail (where
                        a value went, what was sent), one JSON object per line.
+  --owner-copy <file>  With --user-key and without --owner: the owner's log key as the
+                       node stored it for the owner in the log bucket
+                       (nodes/<node>/owners/<name>.json). The file is the whole log of
+                       that node; the chain is checked, and every entry of the owner is
+                       opened and printed, without the node. Leave the option out to be
+                       told the <name> to ask the operator for.
   --next <log.jsonl>   The log of the node this one handed over to (repeat it for each
                        later hand-over, in order). The chain goes on across the nodes:
                        the first log must end with a hand-over entry, the next must
@@ -88,6 +94,7 @@ Examples:
   credentials verify --owner alice alice.jsonl <node-public-key>
   credentials verify alice.jsonl <node-public-key> --owner alice --user-key key.txt --json
   credentials verify alice.jsonl <node-public-key> --head head.json --owner alice
+  credentials verify log.jsonl <node-public-key> --user-key key.txt --owner-copy copy.json
   credentials verify old.jsonl <old-node-public-key> --next new.jsonl --head new-head.json
 
 Exit codes:
@@ -108,6 +115,7 @@ struct Options {
     head: Option<String>,
     owner: Option<String>,
     user_key: Option<String>,
+    owner_copy: Option<String>,
     next: Vec<String>,
     json: bool,
 }
@@ -180,6 +188,7 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
             "--head" => &mut options.head,
             "--owner" => &mut options.owner,
             "--user-key" => &mut options.user_key,
+            "--owner-copy" => &mut options.owner_copy,
             _ => return Err(format!("unknown option {name}")),
         };
         let value = match inline {
@@ -206,8 +215,15 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
         (_, _, Some(extra)) => return Err(format!("unexpected argument {extra}")),
         _ => return Err("expected <log.jsonl> and <node-public-key>".into()),
     }
-    if options.user_key.is_some() && options.owner.is_none() {
-        return Err("--user-key needs --owner".into());
+    if options.owner_copy.is_some() {
+        if options.user_key.is_none() {
+            return Err("--owner-copy needs --user-key".into());
+        }
+        if options.owner.is_some() || !options.next.is_empty() {
+            return Err(
+                "--owner-copy opens the whole log of one node: not with --owner or --next".into(),
+            );
+        }
     }
     if !options.next.is_empty() && options.owner.is_some() {
         return Err("--next checks the whole chain across nodes: not with --owner".into());
@@ -409,6 +425,68 @@ fn read_user_key(path: &str) -> Result<UserKey, Failure> {
     UserKey::from_b64(&text).map_err(|_| Failure::Usage(format!("{path}: not a user key")))
 }
 
+/// Checks the whole log of one node and returns the entries of the owner of `user_key`, opened
+/// with the copy of the log key the node stored for that owner.
+fn check_with_copy(
+    options: &Options,
+    copy: &str,
+    user_key: &UserKey,
+    key: NodePublicKey,
+    summary: &mut Summary,
+) -> Result<Vec<Value>, Failure> {
+    let text =
+        std::fs::read_to_string(copy).map_err(|e| Failure::Usage(format!("read {copy}: {e}")))?;
+    let reader = serde_json::from_str::<OwnerCopy>(&text)
+        .map_err(|e| Failure::Usage(format!("{copy}: not an owner copy: {e}")))?
+        .open(user_key, &key)
+        .map_err(|_| {
+            Failure::Usage(format!(
+                "{copy}: this user key does not open it, or it is of another node"
+            ))
+        })?;
+    let mut verifier: Option<ChainVerifier> = None;
+    let mut all = Vec::new();
+    for item in entries(&options.log, |line| {
+        serde_json::from_str::<SignedEntry>(line)
+    })? {
+        let (line, signed) = item?;
+        let verifier = verifier.get_or_insert_with(|| {
+            if is_continue(&signed) {
+                ChainVerifier::continued(key, &signed)
+            } else {
+                ChainVerifier::new(key)
+            }
+        });
+        let first = signed.seq();
+        verifier.push(&signed).map_err(|e| {
+            let first = if all.is_empty() { first } else { 0 };
+            Failure::Invalid(format!("line {line}: {}", entry_error(&e, first)))
+        })?;
+        all.push(signed);
+        summary.entries = count(all.len());
+    }
+    let verifier = verifier.unwrap_or_else(|| ChainVerifier::new(key));
+    summary.head = Some(verifier.head());
+    if let Some(path) = &options.head {
+        let head = read_head(path)?;
+        verifier
+            .matches(&head)
+            .map_err(|e| Failure::Invalid(format!("signed head: {e}")))?;
+        summary.checkpoint = Some(head);
+    }
+    let opened = reader
+        .owner_entries(&all)
+        .map_err(|e| Failure::Invalid(e.to_string()))?
+        .iter()
+        .map(|owned| {
+            owned.open().map_err(|e| {
+                Failure::Invalid(format!("entry {} does not open: {e}", owned.entry.seq()))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    details(user_key, &opened)
+}
+
 /// The entries with their details, for the owner.
 fn details(user_key: &UserKey, entries: &[Entry]) -> Result<Vec<Value>, Failure> {
     entries
@@ -429,7 +507,21 @@ fn check(options: &Options, summary: &mut Summary) -> Result<Vec<Value>, Failure
     let key = NodePublicKey::from_b64(&options.node_key)
         .map_err(|e| Failure::Usage(format!("node public key: {e}")))?;
     match (&options.owner, &options.user_key) {
-        (None, _) => check_chain(options, key, summary).map(|()| Vec::new()),
+        (None, None) => check_chain(options, key, summary).map(|()| Vec::new()),
+        (None, Some(user_key)) => {
+            let user_key = read_user_key(user_key)?;
+            let Some(copy) = &options.owner_copy else {
+                let name = OwnerCopy::name_for(&user_key, &key)
+                    .map_err(|e| Failure::Usage(e.to_string()))?;
+                return Err(Failure::Usage(format!(
+                    "--user-key needs --owner, or --owner-copy with the file \
+                     nodes/{}/owners/{}.json of the log bucket",
+                    options.node_key,
+                    to_b64(&name)
+                )));
+            };
+            check_with_copy(options, copy, &user_key, key, summary)
+        }
         (Some(owner), user_key) => {
             // The user key is read before the log, so a missing or bad key file is a usage
             // error (2) whatever the log holds.
@@ -641,7 +733,27 @@ mod tests {
             &["log", "key", "extra"],
             &["log", "key", "--owner"],
             &["log", "key", "--owner", "--json"],
-            &["log", "key", "--user-key", "k"],
+            &["log", "key", "--owner-copy", "c"],
+            &[
+                "log",
+                "key",
+                "--owner-copy",
+                "c",
+                "--user-key",
+                "k",
+                "--owner",
+                "a",
+            ],
+            &[
+                "log",
+                "key",
+                "--owner-copy",
+                "c",
+                "--user-key",
+                "k",
+                "--next",
+                "n",
+            ],
             &["log", "key", "--owner", "a", "--owner", "b"],
             &["log", "key", "--wat"],
             &["log", "key", "--json=1"],

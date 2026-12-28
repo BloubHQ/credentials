@@ -11,6 +11,7 @@ members = [
     "crates/enclave",
     "crates/engine",
     "crates/host",
+    "crates/lockedlog",
     "crates/relay",
     "crates/sandbox",
     "crates/server",
@@ -27,6 +28,8 @@ publish = false
 repository = "https://github.com/BloubHQ/credentials"
 
 [workspace.dependencies]
+# The signals that stop `credentials serve` and `credentials host` (`sigwait`, without unsafe code).
+nix = { version = "0.31", default-features = false, features = ["signal"] }
 attest = { path = "crates/attest" }
 continuity = { path = "crates/continuity" }
 engine = { path = "crates/engine" }
@@ -34,6 +37,7 @@ transport = { path = "crates/transport" }
 server = { path = "crates/server" }
 relay = { path = "crates/relay" }
 host = { path = "crates/host" }
+lockedlog = { path = "crates/lockedlog" }
 sandbox = { path = "crates/sandbox" }
 # flock for the exclusive lock of a log file (already in the tree through tempfile).
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }

@@ -19,13 +19,16 @@ use std::collections::VecDeque;
 
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{LONGEST_ESCAPE, Search, Secrets};
+use super::view::{self, View};
+use super::{Search, Secrets};
 use crate::egress::{Arrived, Stream};
 use crate::error::TransportKind;
 use crate::{Error, Result};
 
 /// The most bytes asked of the connection at a time.
 const CHUNK: usize = 16 * 1024;
+/// How many bytes without a match are read before the next decoding starts after them.
+const STEP: usize = 2 * CHUNK;
 /// The wait of one read of the connection; the transport bounds it by its own read timeout
 /// and the deadline of the connection.
 const WAIT: Duration = Duration::from_secs(3600);
@@ -45,13 +48,13 @@ enum Decision {
 /// of the next one.
 pub(crate) struct Delimited {
     search: Search,
-    /// How far an occurrence of a secret reaches at most, less one byte.
-    hold: usize,
     /// The end of the reads before (as far back as a secret that overlaps the next match
     /// could start), then the bytes of the current read and the ones read ahead.
     seen: Zeroizing<Vec<u8>>,
     /// Where the current read starts in `seen`.
     base: usize,
+    /// Where in `seen` the decoding of a window starts: not inside an escape of any view.
+    aligned: usize,
 }
 
 impl Delimited {
@@ -61,12 +64,11 @@ impl Delimited {
     }
 
     pub(crate) fn with_search(search: Search) -> Self {
-        let hold = search.hold();
         Self {
             search,
-            hold,
             seen: Zeroizing::new(Vec::new()),
             base: 0,
+            aligned: 0,
         }
     }
 
@@ -87,9 +89,10 @@ impl Delimited {
         let mut scanned = self.base;
         loop {
             self.enumerate(delimiters, &mut scanned, &mut queue);
+            let views = self.views(&queue);
             while let Some(&(start, end)) = queue.front() {
-                match self.decide(start, end, false) {
-                    Decision::Take => return Ok(self.take(end)),
+                match self.decide(&views, start, end, false) {
+                    Decision::Take => return Ok(self.take(&views, end)),
                     Decision::Skip => {
                         queue.pop_front();
                     }
@@ -113,9 +116,10 @@ impl Delimited {
                 Arrived::End => TransportKind::Closed,
             };
             // Nothing more comes: what was read is all a secret could be made of.
+            let views = self.views(&queue);
             while let Some(&(start, end)) = queue.front() {
-                if self.decide(start, end, true) == Decision::Take {
-                    return Ok(self.take(end));
+                if self.decide(&views, start, end, true) == Decision::Take {
+                    return Ok(self.take(&views, end));
                 }
                 queue.pop_front();
             }
@@ -155,26 +159,36 @@ impl Delimited {
         *scanned = self.seen.len();
     }
 
+    /// What the bytes from `aligned` on read as, when a match waits to be decided.
+    fn views(&mut self, queue: &VecDeque<(usize, usize)>) -> Vec<View> {
+        if self.search.is_empty() {
+            return Vec::new();
+        }
+        if queue.is_empty() {
+            // Bytes no later match needs are not decoded again with it.
+            if self.seen.len().saturating_sub(self.aligned) >= STEP {
+                let views = View::all(self.seen.get(self.aligned..).unwrap_or_default());
+                // A delimiter may still begin in the bytes it is longer than.
+                let end = self.seen.len().saturating_sub(self.aligned + CHUNK);
+                self.aligned += view::cut_before(&views, Some(end), self.search.longest());
+            }
+            return Vec::new();
+        }
+        View::all(self.seen.get(self.aligned..).unwrap_or_default())
+    }
+
     /// Whether the match `start..end` of `seen` ends the read. `last`: no more bytes come.
-    fn decide(&self, start: usize, end: usize, last: bool) -> Decision {
+    fn decide(&self, views: &[View], start: usize, end: usize, last: bool) -> Decision {
         if self.search.is_empty() {
             return Decision::Take;
         }
-        let reach = end.saturating_add(self.hold);
-        let hi = self.seen.len().min(reach);
-        let complete = last || hi >= reach;
-        // From where an occurrence that overlaps the match could start, and one escape
-        // earlier, so the decoding of the window is in step by then; never inside a run of
-        // backslashes, whose pairs it would read the other way.
-        let mut lo = start.saturating_sub(self.hold.saturating_add(LONGEST_ESCAPE));
-        while lo > 0 && self.seen.get(lo - 1) == Some(&b'\\') {
-            lo -= 1;
-        }
-        let window = self.seen.get(lo..hi).unwrap_or_default();
-        let (start, end) = (start - lo, end - lo);
-        if self.search.overlaps(window, start, end) {
+        let (start, end) = (
+            start.saturating_sub(self.aligned),
+            end.saturating_sub(self.aligned),
+        );
+        if self.search.overlaps(views, start, end) {
             Decision::Skip
-        } else if !complete && self.search.open(window, end) {
+        } else if !last && self.search.open(views, end) {
             Decision::More
         } else {
             Decision::Take
@@ -183,21 +197,28 @@ impl Delimited {
 
     /// Ends the current read at `end` of `seen`; keeps what comes after it and, before it,
     /// as much as a secret that overlaps the next match could start back.
-    fn take(&mut self, end: usize) -> Zeroizing<Vec<u8>> {
+    fn take(&mut self, views: &[View], end: usize) -> Zeroizing<Vec<u8>> {
         let read = Zeroizing::new(self.seen.get(self.base..end).unwrap_or_default().to_vec());
-        let keep = end.saturating_sub(self.hold.saturating_add(LONGEST_ESCAPE));
+        let keep = if views.is_empty() {
+            end
+        } else {
+            let end = end.saturating_sub(self.aligned);
+            self.aligned + view::cut_before(views, Some(end), self.search.longest())
+        };
         let rest = Zeroizing::new(self.seen.get(keep..).unwrap_or_default().to_vec());
         self.seen = rest;
         self.base = end - keep;
+        self.aligned = 0;
         read
     }
 
     /// The error of a read that failed: [`Error::Reflection`] when the bytes it read hold a
     /// secret, else `error`.
     fn fail(&mut self, error: Error) -> Error {
-        let found = self.search.found_stream(&self.seen);
+        let found = self.search.found(&self.seen);
         self.seen.zeroize();
         self.base = 0;
+        self.aligned = 0;
         if found { Error::Reflection } else { error }
     }
 }
@@ -269,7 +290,12 @@ mod tests {
     #[test]
     fn a_match_over_a_secret_in_an_encoded_form_is_skipped() {
         let secret = b"p@ss w0rd/secret";
-        let forms = super::super::forms(secret).unwrap();
+        let mut forms = super::super::forms(secret).unwrap();
+        for layer in 0..forms.len() {
+            // Under one more encoder: more than one of them, or base64 and hex in a URL.
+            forms.push(crate::primitives::pct(&forms[layer]));
+            forms.push(crate::primitives::json_escape(&forms[layer]));
+        }
         for (f, form) in forms.iter().enumerate() {
             let mut text = b"x=".to_vec();
             text.extend_from_slice(form);
@@ -277,7 +303,11 @@ mod tests {
             // Every match that starts or ends inside the form, cut anywhere.
             for at in 0..form.len() {
                 let delimiter = &text[2 + at..(3 + at).min(text.len())];
-                let mut stream = Chunks(VecDeque::from([text.clone()]));
+                let split = text.len() * (at % 3) / 3;
+                let mut stream = Chunks(VecDeque::from([
+                    text[..split].to_vec(),
+                    text[split..].to_vec(),
+                ]));
                 let mut r = reader(secret);
                 let read = r.read(&mut stream, &[delimiter], 1024);
                 match read {

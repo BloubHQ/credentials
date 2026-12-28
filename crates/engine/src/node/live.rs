@@ -131,9 +131,131 @@ pub struct Closed {
     pub log_seqs: Vec<u64>,
 }
 
+/// What one owner may hold of a node at once ([`Node::with_shares`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shares {
+    /// Calls that run ([`Node::run`]).
+    pub calls: usize,
+    /// Connections that stay open, at most [`MAX_STREAMS_PER_OWNER`].
+    pub connections: usize,
+    /// Bytes of calls that wait to run ([`Node::wait`]).
+    pub waiting: usize,
+    /// Calls and log entries per second in the long run; five minutes of it at once. A call
+    /// counts one, and each entry it writes one. Past it a new call is refused with
+    /// [`Error::RateLimited`]; what an owner's device signs never is.
+    pub entries: u32,
+}
+
+impl Default for Shares {
+    /// No bound on calls: the program around the node bounds what it runs.
+    fn default() -> Self {
+        Self {
+            calls: usize::MAX,
+            connections: MAX_STREAMS_PER_OWNER,
+            waiting: usize::MAX,
+            entries: u32::MAX,
+        }
+    }
+}
+
 /// The connections open now, counted.
-#[derive(Default)]
-pub(crate) struct Slots(Mutex<Counts>);
+pub(crate) struct Slots {
+    counts: Mutex<Counts>,
+    per_owner: usize,
+}
+
+/// The calls that run now, by owner, and the bytes of those that wait.
+pub(crate) struct Calls {
+    counts: Mutex<HashMap<String, usize>>,
+    per_owner: usize,
+    waiting: Mutex<HashMap<String, usize>>,
+    waiting_per_owner: usize,
+}
+
+/// A call that waits to run ([`Node::wait`]), counted until it is dropped.
+#[must_use]
+pub struct Waiting<'n> {
+    calls: &'n Calls,
+    owner: String,
+    bytes: usize,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut waiting) = self.calls.waiting.lock()
+            && let Some(bytes) = waiting.get_mut(&self.owner)
+        {
+            *bytes = bytes.saturating_sub(self.bytes);
+            if *bytes == 0 {
+                waiting.remove(&self.owner);
+            }
+        }
+    }
+}
+
+/// One running call, counted until it is dropped.
+#[must_use]
+pub(crate) struct Running<'n> {
+    calls: &'n Calls,
+    owner: String,
+}
+
+impl Calls {
+    pub(crate) fn new(shares: Shares) -> Self {
+        Self {
+            counts: Mutex::default(),
+            per_owner: shares.calls,
+            waiting: Mutex::default(),
+            waiting_per_owner: shares.waiting,
+        }
+    }
+
+    /// Counts `bytes` of a call on `owner`'s record that waits, or fails with
+    /// [`Error::CallsFull`]. Only for a call whose signature verified, as [`Calls::take`].
+    pub(crate) fn wait(&self, owner: &str, bytes: usize) -> Result<Waiting<'_>> {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .map_err(|_| Error::StateLost { sent: false })?;
+        let held = waiting.get(owner).copied().unwrap_or(0);
+        let total = held.saturating_add(bytes);
+        if total > self.waiting_per_owner {
+            return Err(Error::CallsFull);
+        }
+        waiting.insert(owner.to_string(), total);
+        Ok(Waiting {
+            calls: self,
+            owner: owner.to_string(),
+            bytes,
+        })
+    }
+
+    /// Counts a call on `owner`'s record, or fails with [`Error::CallsFull`]. Only for a call
+    /// whose signature verified: a stranger must not use up the share of an owner.
+    pub(crate) fn take(&self, owner: &str) -> Result<Running<'_>> {
+        let mut counts = self
+            .counts
+            .lock()
+            .map_err(|_| Error::StateLost { sent: false })?;
+        let running = counts.get(owner).copied().unwrap_or(0);
+        if running >= self.per_owner {
+            return Err(Error::CallsFull);
+        }
+        counts.insert(owner.to_string(), running.saturating_add(1));
+        Ok(Running {
+            calls: self,
+            owner: owner.to_string(),
+        })
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut counts) = self.calls.counts.lock() {
+            release(&mut counts, &self.owner);
+        }
+    }
+}
 
 #[derive(Default)]
 struct Counts {
@@ -151,11 +273,20 @@ pub(crate) struct Slot<'n> {
 }
 
 impl Slots {
+    pub(crate) fn new(shares: Shares) -> Self {
+        Self {
+            counts: Mutex::default(),
+            per_owner: shares.connections.min(MAX_STREAMS_PER_OWNER),
+        }
+    }
+
     /// The counts, or [`Error::StateLost`] once a panic poisoned their lock: counts a panic
     /// left half updated could let more connections open than the bounds allow, so no new
     /// one opens then. The rest of the node goes on: the counts only bound connections.
     fn counts(&self) -> Result<std::sync::MutexGuard<'_, Counts>> {
-        self.0.lock().map_err(|_| Error::StateLost { sent: false })
+        self.counts
+            .lock()
+            .map_err(|_| Error::StateLost { sent: false })
     }
 
     /// Takes a slot for a connection of `caller` (its name in `policy`) on `owner`'s record,
@@ -168,7 +299,7 @@ impl Slots {
         if counts.total >= MAX_STREAMS {
             return Err(Error::StreamsFull { who: "node" });
         }
-        if owned >= MAX_STREAMS_PER_OWNER {
+        if owned >= self.per_owner {
             return Err(Error::StreamsFull { who: "owner" });
         }
         if called >= MAX_STREAMS_PER_CALLER {
@@ -441,13 +572,11 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             to_caller: meter.to_caller,
             duration_ms: meter.elapsed_ms(),
         };
-        let logged = self.lock().and_then(|mut state| {
-            state.commit(
-                self.clock.checked_now_ms().unwrap_or(run.now),
-                run.who,
-                event,
-            )
-        });
+        let logged = self.log_act(
+            self.clock.checked_now_ms().unwrap_or(run.now),
+            run.who,
+            event,
+        );
         let end = end.map_err(|(_, error)| error)?;
         logged?;
         Ok(Closed {
@@ -1109,7 +1238,7 @@ mod tests {
 
     #[test]
     fn poisoned_counts_open_no_connection() {
-        let slots = Slots::default();
+        let slots = Slots::new(Shares::default());
         let open = Slot {
             slots: &slots,
             owner: "owner".into(),

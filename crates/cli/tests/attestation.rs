@@ -285,3 +285,30 @@ fn a_grant_is_sealed_only_to_an_attested_node() {
     assert!(grant.exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn measurements_with_a_bundle_count_only_when_the_release_signed_them() {
+    let dir = temp_dir("signed");
+    let nonce = nonce();
+    let (document, measurements) = (document(), measurements());
+    let bundle = dir.join("bundle.json");
+    std::fs::write(&bundle, "{}").unwrap();
+    let base = [
+        "attest",
+        "--document",
+        s(&document),
+        "--nonce",
+        &nonce,
+        "--measurements",
+        s(&measurements),
+        "--measurements-bundle",
+        s(&bundle),
+    ];
+    // The owner always says which releases are too old.
+    assert_eq!(run(&base).status.code(), Some(2));
+    let mut args = base.to_vec();
+    args.extend(["--minimum-release", "v0.1.0"]);
+    let out = run(&args);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("release refused"));
+}

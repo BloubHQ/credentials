@@ -20,6 +20,7 @@ continuity.workspace = true
 transport.workspace = true
 server.workspace = true
 host.workspace = true
+lockedlog.workspace = true
 relay.workspace = true
 verify = { path = "../verify" }
 base64.workspace = true
@@ -29,6 +30,9 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 zeroize.workspace = true
 zeroizing-alloc = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
 
 [dev-dependencies]
 hmac.workspace = true

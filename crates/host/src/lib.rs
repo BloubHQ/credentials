@@ -15,11 +15,17 @@
 // The log writer and the checks are used by the Linux program (and the tests) only.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+pub mod clients;
+pub mod credentials;
+pub mod standby;
+
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
+use engine::grant::LogBucket;
 use engine::keys::NodePublicKey;
 use engine::log::{KeyRecord, LogSink, SignedEntry, SignedHead};
 use relay::LogStore;
@@ -59,11 +65,22 @@ pub struct Config {
     pub log_port: u32,
     /// Where the logs go.
     pub log_dir: PathBuf,
+    /// The bucket the node must store its log in under Object Lock, with the source of the
+    /// credentials that may write there.
+    pub log_bucket: Option<(LogBucket, credentials::Source)>,
     /// The only `host:port` the relay connects to over TCP, and `udp/host:port` it relays
     /// datagrams to; empty: whatever the node asks.
     pub allow: Vec<String>,
     /// Most client connections open at once.
     pub max_connections: usize,
+    /// Most of them from one client address; `None`: no bound of its own.
+    pub max_per_client: Option<usize>,
+    /// Every connection starts with a PROXY protocol header (version 1 or 2) of the load
+    /// balancer in front of this host, which states the client address.
+    pub proxy_protocol: bool,
+    /// The enclave starts as a standby and takes the place of the node behind this address
+    /// (host:port) once that was silent for this long.
+    pub standby_of: Option<(String, Duration)>,
 }
 
 /// Whether the relay may connect to `host:port` over TCP: any destination with an empty
@@ -111,6 +128,8 @@ pub fn parse_allow(entry: &str) -> Result<String, String> {
 pub struct LogDir {
     dir: PathBuf,
     open: Mutex<HashMap<NodePublicKey, FileSink>>,
+    bucket: Option<(LogBucket, credentials::Source)>,
+    standby: bool,
 }
 
 impl LogDir {
@@ -123,7 +142,21 @@ impl LogDir {
         Ok(Self {
             dir: dir.to_path_buf(),
             open: Mutex::new(HashMap::new()),
+            bucket: None,
+            standby: false,
         })
+    }
+
+    /// Has the nodes store their log in this bucket first; the files here are a copy then.
+    pub fn with_bucket(mut self, bucket: Option<(LogBucket, credentials::Source)>) -> Self {
+        self.bucket = bucket;
+        self
+    }
+
+    /// Has an enclave that starts now wait as a standby.
+    pub fn with_standby(mut self, standby: bool) -> Self {
+        self.standby = standby;
+        self
     }
 
     /// The log file of `node`.
@@ -172,6 +205,21 @@ impl LogStore for LogDir {
     fn checkpoint(&self, node: &NodePublicKey, head: &SignedHead) -> Result<(), String> {
         logfile::write_json_atomic(&head_path(&self.path(node)), head).map_err(|e| e.to_string())
     }
+
+    fn bucket(&self) -> Option<LogBucket> {
+        self.bucket.as_ref().map(|(bucket, _)| bucket.clone())
+    }
+
+    fn standby(&self) -> bool {
+        self.standby
+    }
+
+    fn credentials(&self) -> Result<lockedlog::Credentials, String> {
+        let (_, source) = self.bucket.as_ref().ok_or("this host has no log bucket")?;
+        source
+            .fetch()
+            .inspect_err(|e| eprintln!("error: no credentials for the log bucket: {e}"))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -179,41 +227,133 @@ pub use linux::run;
 
 /// Runs the host program: only on the Linux parent instance of an enclave.
 #[cfg(not(target_os = "linux"))]
-pub fn run(_: &Config) -> Result<(), Error> {
+pub fn run(_: &Config, _: impl FnOnce(clients::Drain) + Send + 'static) -> Result<(), Error> {
     Err(Error::Unsupported)
 }
 
-/// Carries the hand-over protocol from the enclave `from_cid` (the running node) to the
-/// enclave `to_cid` (a node of the release `statement` names), over vsock port
-/// [`continuity::wire::HANDOVER_PORT`] of each. The enclaves check everything: the host
-/// only relays (see [`continuity::wire::drive`]).
+/// Where the successor of a hand-over runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum To {
+    /// An enclave of this parent instance, by its vsock CID.
+    Cid(u32),
+    /// Another instance, as host:port: [`receive_hand_over`] listens there.
+    Address(String),
+}
+
+/// How long a hand-over to another instance waits for an answer of it.
+#[cfg(target_os = "linux")]
+const PEER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Carries the hand-over protocol between two enclaves: `from_cid` on this parent instance
+/// hands its state to `to`, on vsock port [`continuity::wire::HANDOVER_PORT`] of each. With a
+/// successor `statement`, to a newer release; without one, to a node of the same image. The
+/// enclaves check everything: the host only relays (see [`continuity::wire::drive`]).
 #[cfg(target_os = "linux")]
 pub fn hand_over(
     from_cid: u32,
-    to_cid: u32,
-    statement: &continuity::SignedStatement,
+    to: &To,
+    statement: Option<&continuity::SignedStatement>,
 ) -> Result<engine::node::TakenOver, HandOverError> {
-    use continuity::wire::HANDOVER_PORT;
-    use relay::vsock::Vsock;
-    let connect = |cid: u32| {
-        Vsock::connect(cid, HANDOVER_PORT).map_err(|source| Error::Io {
-            context: format!("cannot reach the enclave (cid {cid}, port {HANDOVER_PORT})"),
+    use continuity::wire::drive;
+    let mut old = to_enclave(from_cid)?;
+    Ok(match to {
+        To::Cid(cid) => drive(&mut old, &mut to_enclave(*cid)?, statement)?,
+        To::Address(address) => drive(&mut old, &mut to_instance(address)?, statement)?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn to_enclave(cid: u32) -> Result<relay::vsock::Vsock, Error> {
+    let port = continuity::wire::HANDOVER_PORT;
+    relay::vsock::Vsock::connect(cid, port).map_err(|source| Error::Io {
+        context: format!("cannot reach the enclave (cid {cid}, port {port})"),
+        source,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn to_instance(address: &str) -> Result<std::net::TcpStream, Error> {
+    std::net::TcpStream::connect(address)
+        .and_then(|stream| {
+            stream.set_read_timeout(Some(PEER_TIMEOUT))?;
+            stream.set_write_timeout(Some(PEER_TIMEOUT))?;
+            Ok(stream)
+        })
+        .map_err(|source| Error::Io {
+            context: format!("cannot reach {address}"),
             source,
         })
-    };
-    let mut old = connect(from_cid)?;
-    let mut new = connect(to_cid)?;
-    Ok(continuity::wire::drive(&mut old, &mut new, statement)?)
+}
+
+/// Has the node in the enclave `cid` admit the enclave `to`, started as a standby
+/// ([`Config::standby_of`]), which then follows it (see [`continuity::wire::admit`]).
+#[cfg(target_os = "linux")]
+pub fn admit_standby(cid: u32, to: &To) -> Result<(), HandOverError> {
+    use continuity::wire::admit;
+    let mut node = to_enclave(cid)?;
+    match to {
+        To::Cid(cid) => admit(&mut node, &mut to_enclave(*cid)?)?,
+        To::Address(address) => admit(&mut node, &mut to_instance(address)?)?,
+    }
+    Ok(())
+}
+
+/// Only on the Linux parent instance of the enclave.
+#[cfg(not(target_os = "linux"))]
+pub fn admit_standby(_: u32, _: &To) -> Result<(), HandOverError> {
+    Err(HandOverError::Host(Error::Unsupported))
+}
+
+/// Has the node in the enclave `cid` start nothing new, or start again. Gives how many
+/// operations wait there for a code or an approval.
+#[cfg(target_os = "linux")]
+pub fn close(cid: u32, closed: bool) -> Result<usize, HandOverError> {
+    Ok(continuity::wire::close(&mut to_enclave(cid)?, closed)?)
+}
+
+/// Only on the Linux parent instance of the enclave.
+#[cfg(not(target_os = "linux"))]
+pub fn close(_: u32, _: bool) -> Result<usize, HandOverError> {
+    Err(HandOverError::Host(Error::Unsupported))
+}
+
+/// Tells the standby in the enclave `cid` to take the place of the node it follows. The node
+/// takes no act from then on, also if it still runs.
+#[cfg(target_os = "linux")]
+pub fn take_place(cid: u32) -> Result<(), HandOverError> {
+    Ok(continuity::wire::take_place(&mut to_enclave(cid)?)?)
+}
+
+/// Only on the Linux parent instance of the enclave.
+#[cfg(not(target_os = "linux"))]
+pub fn take_place(_: u32) -> Result<(), HandOverError> {
+    Err(HandOverError::Host(Error::Unsupported))
 }
 
 /// Carries the hand-over protocol: only on the Linux parent instance of the enclaves.
 #[cfg(not(target_os = "linux"))]
 pub fn hand_over(
     _: u32,
-    _: u32,
-    _: &continuity::SignedStatement,
+    _: &To,
+    _: Option<&continuity::SignedStatement>,
 ) -> Result<engine::node::TakenOver, HandOverError> {
     Err(HandOverError::Host(Error::Unsupported))
+}
+
+/// On the instance of the successor: takes one TCP connection on `listen`, from
+/// [`hand_over`] with [`To::Address`], and carries it to the enclave `to_cid`.
+///
+/// Whoever reaches `listen` first can hand the new node a state of its own, if it runs an
+/// enclave of an allowed image: let only the other instance reach it.
+#[cfg(target_os = "linux")]
+pub fn receive_hand_over(listen: &str, to_cid: u32) -> Result<(), Error> {
+    linux::receive(listen, to_cid, continuity::wire::HANDOVER_PORT)
+}
+
+/// Only on the Linux parent instance of the enclave.
+#[cfg(not(target_os = "linux"))]
+pub fn receive_hand_over(_: &str, _: u32) -> Result<(), Error> {
+    Err(Error::Unsupported)
 }
 
 /// Why a hand-over did not complete.
@@ -230,21 +370,24 @@ pub enum HandOverError {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io;
-    use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+    use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use relay::datagram::{self, Egress};
     use relay::vsock::{self, Vsock};
     use relay::{answer_tunnel, serve_log, splice};
     use transport::Socket;
 
+    use super::clients::{Clients, Drain, Refused, read_proxy_header};
+    use super::standby::{self, Watch};
     use super::{Config, Error, LogDir, allowed, allowed_datagrams};
 
     /// How long the relay waits to connect to a destination.
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+    /// How long a load balancer has to send its PROXY protocol header.
+    const PROXY_TIMEOUT: Duration = Duration::from_secs(2);
     /// How long a relayed connection may stay silent (the node gives up after 120 s).
     const IDLE_TIMEOUT: Duration = Duration::from_secs(130);
 
@@ -361,9 +504,94 @@ mod linux {
         }
     }
 
-    /// Runs the host program until the TCP listener fails.
-    pub fn run(config: &Config) -> Result<(), Error> {
-        let store = Arc::new(LogDir::new(&config.log_dir)?);
+    /// Forwards the first connection on `listen` to `port` of the enclave `cid`, until it ends.
+    pub(super) fn receive(listen: &str, cid: u32, port: u32) -> Result<(), Error> {
+        let failed = |source| Error::Io {
+            context: format!("cannot listen on {listen}"),
+            source,
+        };
+        let listener = TcpListener::bind(listen).map_err(failed)?;
+        eprintln!("waiting for the hand-over on {listen}, for the enclave cid {cid}");
+        let (client, from) = listener.accept().map_err(failed)?;
+        // Nobody else gets in.
+        drop(listener);
+        eprintln!("hand-over connection from {from}");
+        forward(client, cid, port);
+        Ok(())
+    }
+
+    /// Waits until the node behind `address` was silent for `after`, and has the standby in the
+    /// enclave `cid` take its place, until that serves as the node on `port`.
+    fn stand_by(address: &str, after: Duration, cid: u32, port: u32) {
+        let serves = || Vsock::connect(cid, port).is_ok();
+        let mut watch = Watch::new(after);
+        eprintln!("standby: watching the node at {address}");
+        loop {
+            thread::sleep(standby::INTERVAL);
+            if serves() {
+                eprintln!("standby: the enclave is a node; nothing is watched");
+                return;
+            }
+            if !watch.is_gone(standby::answers(address), Instant::now()) {
+                continue;
+            }
+            eprintln!("standby: the node at {address} is gone; its place is taken");
+            match super::take_place(cid) {
+                Ok(()) => {
+                    let until = Instant::now() + standby::TAKES;
+                    while Instant::now() < until {
+                        thread::sleep(standby::INTERVAL);
+                        if serves() {
+                            eprintln!("standby: the enclave is the node now");
+                            return;
+                        }
+                    }
+                }
+                Err(e) => eprintln!("standby: the enclave did not take the place: {e}"),
+            }
+        }
+    }
+
+    fn refuse(client: &mut TcpStream, refused: Refused) {
+        let (status, body): (u16, &[u8]) = match refused {
+            Refused::Full => (
+                503,
+                br#"{"error":"too many connections; try again later","code":"unavailable"}"#,
+            ),
+            Refused::Draining => (
+                503,
+                br#"{"error":"the host is stopping; it takes no new connection","code":"draining"}"#,
+            ),
+            Refused::Client => (
+                429,
+                br#"{"error":"too many connections from this address","code":"rate_limited"}"#,
+            ),
+        };
+        server::http::respond(client, status, body);
+    }
+
+    /// The address of the client: of the connection, or as the load balancer states it.
+    fn client_address(client: &mut TcpStream, proxied: bool) -> io::Result<Option<IpAddr>> {
+        if !proxied {
+            return client.peer_addr().map(|address| Some(address.ip()));
+        }
+        client.set_read_timeout(Some(PROXY_TIMEOUT))?;
+        read_proxy_header(client)
+    }
+
+    /// Runs the host program until the TCP listener fails. `stop` runs on a thread of its own:
+    /// it waits until the program is to end, drains it and ends it.
+    pub fn run(config: &Config, stop: impl FnOnce(Drain) + Send + 'static) -> Result<(), Error> {
+        let clients = Clients::new(config.max_connections, config.max_per_client);
+        let links = Clients::new(usize::MAX, None);
+        let drain = Drain {
+            clients: Arc::clone(&clients),
+            egress: Arc::clone(&links),
+        };
+        let logs = LogDir::new(&config.log_dir)?
+            .with_bucket(config.log_bucket.clone())
+            .with_standby(config.standby_of.is_some());
+        let store = Arc::new(logs);
         let bind = |port: u32| {
             vsock::listen(port).map_err(|source| Error::Io {
                 context: format!("cannot listen on vsock port {port}"),
@@ -389,12 +617,22 @@ mod linux {
                 });
             }
         });
-        let allow = Arc::new(config.allow.clone());
+        let mut allow = config.allow.clone();
+        if let (false, Some((bucket, _))) = (allow.is_empty(), &config.log_bucket) {
+            allow.push(format!("{}:443", lockedlog::s3::host(bucket)));
+        }
+        let allow = Arc::new(allow);
         spawn("egress", move || {
             for link in egress_listener.incoming() {
                 let Ok(link) = link else { continue };
+                let Ok(counted) = links.accept() else {
+                    continue;
+                };
                 let allow = Arc::clone(&allow);
-                spawn("egress link", move || egress(Vsock(link), &allow));
+                spawn("egress link", move || {
+                    egress(Vsock(link), &allow);
+                    drop(counted);
+                });
             }
         });
 
@@ -408,21 +646,38 @@ mod linux {
             config.log_port,
             config.log_dir.display()
         );
-        let open = Arc::new(AtomicUsize::new(0));
-        let max = config.max_connections.max(1);
+        spawn("stop", move || stop(drain));
+        if let Some((node, after)) = config.standby_of.clone() {
+            let (cid, port) = (config.enclave_cid, config.http_port);
+            spawn("standby", move || stand_by(&node, after, cid, port));
+        }
+        let proxied = config.proxy_protocol;
         let (cid, port) = (config.enclave_cid, config.http_port);
         for client in listener.incoming() {
             let Ok(mut client) = client else { continue };
-            if open.fetch_add(1, Ordering::SeqCst) >= max {
-                open.fetch_sub(1, Ordering::SeqCst);
-                let body = br#"{"error":"too many connections; try again later"}"#;
-                server::http::respond(&mut client, 503, body);
-                continue;
-            }
-            let open = Arc::clone(&open);
+            let mut counted = match clients.accept() {
+                Ok(counted) => counted,
+                Err(refused) => {
+                    refuse(&mut client, refused);
+                    continue;
+                }
+            };
             spawn("forward", move || {
+                let address = match client_address(&mut client, proxied) {
+                    Ok(address) => address,
+                    Err(e) => {
+                        eprintln!("refused a connection: {e}");
+                        return;
+                    }
+                };
+                if let Some(address) = address
+                    && let Err(refused) = counted.of(address)
+                {
+                    refuse(&mut client, refused);
+                    return;
+                }
                 forward(client, cid, port);
-                open.fetch_sub(1, Ordering::SeqCst);
+                drop(counted);
             });
         }
         Ok(())

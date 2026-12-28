@@ -28,6 +28,7 @@ use rcgen::{
 use rustls_pki_types::CertificateDer;
 use sha2::{Digest, Sha256};
 
+use crate::approval::{ReleaseKeys, put_string};
 use crate::protocol::{Attester, Checks};
 use crate::sigstore::{
     Bundle, Checkpoint, KindVersion, LogId, Material, MessageDigest, MessageSignature, Promise,
@@ -310,6 +311,7 @@ impl TestSigstore {
     /// The trust root that trusts this authority and log only.
     pub fn trust_root(&self) -> TrustRoot {
         TrustRoot {
+            keys: ReleaseKeys::default(),
             authorities: vec![Authority {
                 root: self.root.clone(),
                 intermediates: vec![self.intermediate.clone()],
@@ -494,6 +496,7 @@ impl TestSigstore {
         SignedStatement {
             statement: bytes,
             bundle,
+            approval: None,
         }
     }
 }
@@ -508,6 +511,53 @@ pub fn statement_bytes(from: &Measurement, to: &Measurement) -> Vec<u8> {
     .expect("JSON");
     bytes.push(b'\n');
     bytes
+}
+
+/// TEST ONLY: a person with a release key.
+pub struct TestApprover(ed25519_dalek::SigningKey);
+
+impl TestApprover {
+    /// The approver whose key is made of `seed`.
+    pub fn new(seed: u8) -> Self {
+        Self(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
+    }
+
+    fn blob(&self) -> Vec<u8> {
+        let mut blob = Vec::new();
+        put_string(&mut blob, b"ssh-ed25519");
+        put_string(&mut blob, self.0.verifying_key().as_bytes());
+        blob
+    }
+
+    /// The release keys of a build that knows this approver only.
+    pub fn keys(&self) -> ReleaseKeys {
+        let line = format!("ssh-ed25519 {} test", STANDARD.encode(self.blob()));
+        ReleaseKeys::from_lines(&line).expect("a key")
+    }
+
+    /// The approval of the release of `measurement`, as `ssh-keygen -Y sign` writes it.
+    pub fn approve(&self, measurement: &Measurement) -> String {
+        use ed25519_dalek::Signer as _;
+        let message = crate::approval::message(measurement).expect("a release");
+        let name = crate::approval::NAMESPACE.as_bytes();
+        let mut signed = b"SSHSIG".to_vec();
+        let digest = sha2::Sha512::digest(message);
+        let parts: [&[u8]; 4] = [name, b"", b"sha512", &digest];
+        for part in parts {
+            put_string(&mut signed, part);
+        }
+        let mut signature = Vec::new();
+        put_string(&mut signature, b"ssh-ed25519");
+        put_string(&mut signature, &self.0.sign(&signed).to_bytes());
+        let mut out = b"SSHSIG\0\0\0\x01".to_vec();
+        let blob = self.blob();
+        let parts: [&[u8]; 5] = [&blob, name, b"", b"sha512", &signature];
+        for part in parts {
+            put_string(&mut out, part);
+        }
+        let body = STANDARD.encode(out);
+        format!("-----BEGIN SSH SIGNATURE-----\n{body}\n-----END SSH SIGNATURE-----\n")
+    }
 }
 
 /// TEST ONLY measurements of `release`: every PCR byte is `seed` (never all zero).

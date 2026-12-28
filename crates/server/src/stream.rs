@@ -24,6 +24,7 @@
 //! the server a few milliseconds at a time, then on the caller.
 
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use engine::Error;
@@ -144,15 +145,18 @@ pub(crate) struct ConnectionRelay<'c, C: Connection> {
     pub started: bool,
     input: ReadBuf,
     closed: bool,
+    /// Set when the server stops: the connection ends as if the caller closed it.
+    draining: &'c AtomicBool,
 }
 
 impl<'c, C: Connection> ConnectionRelay<'c, C> {
-    pub(crate) fn new(conn: &'c mut C) -> Self {
+    pub(crate) fn new(conn: &'c mut C, draining: &'c AtomicBool) -> Self {
         Self {
             conn,
             started: false,
             input: ReadBuf::new(),
             closed: false,
+            draining,
         }
     }
 
@@ -221,7 +225,7 @@ impl<C: Connection> Relay for ConnectionRelay<'_, C> {
     }
 
     fn next(&mut self, wait: Duration) -> Result<Option<FromCaller>, Error> {
-        if self.closed {
+        if self.closed || self.draining.load(Ordering::SeqCst) {
             return Ok(Some(FromCaller::Close));
         }
         if let Some(frame) = self.take()? {

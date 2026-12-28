@@ -105,6 +105,7 @@ fn setup_with(operations: Vec<Operation>, password: &[u8]) -> Setup {
             generation: 1,
         }],
         allow_successor: true,
+        nodes: 1,
     };
     let sealed = device
         .grant(

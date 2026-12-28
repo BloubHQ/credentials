@@ -423,6 +423,15 @@ flowchart LR
   `sync_data` してから確定を返します。ノードはその確定を受けて初めてエントリが保存されたとみなし、そう
   でなければ停止し、ホストが報告する内容と整合を取ります。チェックポイントは
   `<node log key>.jsonl.head.json` に書かれます。ログはいつもどおり `credentials verify` で検証してください。
+- **運用者が削除できないログ。** `--log-bucket <region>/<account>/<bucket>` を指定すると、ノードはエントリをまず
+  その Amazon S3 バケットに Object Lock（compliance モード、365 日、AWS の root ユーザーでも削除不可）で書き込み、
+  S3 が 200 を返した後にだけ動作します。TLS はエンクレーブ内で終端し、バケットは証明された ID
+  （`NodeIdentity::log_bucket`）に含まれるため、所有者は grant の前に確認できます。このときホストのファイルは
+  コピーです。設定方法は[英語版 README](../../README.md#the-log-bucket)を参照してください。
+- **停止したノードを引き継ぐ待機ノード。** 同じバケットを使う別インスタンス上の同一イメージのエンクレーブが
+  ノードのログを追い続け、ノードが失われると同じ鍵でその役割を引き継ぎます。所有者と呼び出し側の作業は不要で、
+  上限、取り消し、冪等キーはそのまま続きます。動作できるのは常に一方だけです。設定方法は
+  [運用ドキュメント（英語）](../operations.md#a-standby)を参照してください。
 - **時計。** ノードはグラント、呼び出し、サーバー証明書の判定に NSM の時刻 (アテステーション文書に
   記された時刻) を使い、1 分ごとに補正します。エンクレーブのシステム時計は読みません
   ([脅威モデル](../threat-model.md) を参照)。
@@ -439,8 +448,16 @@ AWS Nitro Enclave 内のノードは、アテステーションドキュメン�
 credentials attest --document doc.cbor --nonce <base64url> --measurements measurements.json \
     --identity identity.json
 credentials grant ... --node identity.json \
-    --attestation doc.cbor --nonce <base64url> --measurements measurements.json
+    --attestation doc.cbor --nonce <base64url> --measurements measurements.json \
+    --measurements-bundle measurements.sigstore.json --minimum-release v1.2.0
 ```
+
+最後の 2 つのオプション (アプリでは `client::verify_release`) を使えば、所有者は信頼するリストを自分で管理
+する必要がありません。このリポジトリのリリースワークフローがそのタグで署名し、その署名が Rekor に記録された
+測定値だけを認めます。ファイルは運用者が渡しても構わず、受け入れる最も古いリリースは所有者が決めます。リリースには、
+GitHub の外に保管する鍵による 2 つ目の署名 (`--approval measurements.approval`) を付けられます。リリース鍵が組み込まれた
+ビルドは、権限の付与とノードの引き継ぎでこの署名を要求します。登録済みの鍵はまだありません。
+[リリースの承認](../operations.md#approving-a-release)を参照してください。
 
 `attest::verify` (と両方のコマンド) は、次をすべて満たさない限りドキュメントを拒否します。
 
@@ -499,7 +516,8 @@ curl -s "http://127.0.0.1:8700/attestation?nonce=$(head -c 32 /dev/urandom | bas
 
 再起動したエンクレーブは新しいノードですが、新しいリリースが出たからといってノードが所有者を
 失う必要はありません。ノードは状態を新しいリリースのノードへ引き継ぎます（`docs/design.md`
-10 節）。
+10 節）。ノードの停止・交換・復旧の手順は [docs/operations.md](../operations.md)（英語）にあります。
+同じリリースのノードへは、別のインスタンスであっても statement なしで引き継げます。
 
 ```sh
 nitro-cli run-enclave --eif-path enclave-v1.1.0.eif --cpu-count 2 --memory 1024 --enclave-cid 17
@@ -594,10 +612,11 @@ PKCS#1 v1.5 署名ができないので、`rsa_sign_pkcs1("sha1", …)` だけ�
   いる者はそのメモリを読めます。Nitro のノードには封印ストレージがないため、再起動すると新しいノードに
   なり、所有者はグラントを与え直します。
 - **反射 (reflection) の検索は既知のエンコーディングしか見つけません**: 生データ、base64 (両方の
-  アルファベット、より長い base64 値の中にあっても)、パーセントエンコーディング (大文字小文字を問わず、
-  空白の `+` も)、JSON と hex (大文字小文字を問わず)、エスケープされた JSON 文字列です。
+  アルファベット、より長い base64 値の中にあっても)、hex (大文字小文字を問わず)、そしてこれらに
+  パーセントエンコーディング、JSON 文字列のエスケープ、HTML・XML の文字参照を任意の順で 3 層まで
+  重ねたものです。
   エコーするシークレットを分割したり、独自に圧縮したり、暗号化したりするサーバーは検出できません。
-  4〜7 バイトのシークレットフィールドは生データでのみ検索され、そのバイト列が偶然現れるとレスポンスは
+  4〜7 バイトのシークレットフィールドは base64 と hex では検索されず、そのバイト列が偶然現れるとレスポンスは
   破棄されます。
 - **TLS の読み取りは判定に時間がかかります。** 呼び出し側の区切り文字がエコーされたシークレットの中で
   読み取りを終えることはありませんが、その隣では判定が長くかかり、呼び出し側は呼び出しの時間を見ます
@@ -642,6 +661,7 @@ PKCS#1 v1.5 署名ができないので、`rsa_sign_pkcs1("sha1", …)` だけ�
 | [`engine`](../../crates/engine) | シークレット、ポリシー、テンプレート、レコード、グラント、呼び出し元、ログ、レスポンス、ノード |
 | [`transport`](../../crates/transport) | TCP または任意の `Connector` 上の TLS トランスポート (rustls) とエンドツーエンドの例 |
 | [`server`](../../crates/server) | ノードの HTTP サーバーと、JSONL ファイルに置くそのログ |
+| [`lockedlog`](../../crates/lockedlog) | Object Lock 付きの Amazon S3 に保存するエンクレーブノードのログ: 署名付き書き込み、エントリの一括保存 |
 | [`relay`](../../crates/relay) | エンクレーブとそのホストの間の vsock 接続: ポート、送信用 `CONNECT` トンネル、ログプロトコル |
 | [`enclave`](../../crates/enclave) | AWS Nitro Enclave 内で動くノードプログラム (NSM アテステーション) |
 | [`host`](../../crates/host) | エンクレーブの親インスタンスで動くプログラム。`credentials host` として実行 |

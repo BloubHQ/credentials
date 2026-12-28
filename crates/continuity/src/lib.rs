@@ -10,7 +10,9 @@
 //!   workflow identity compiled into the node, and a pinned Rekor key (signed entry timestamp
 //!   and inclusion proof);
 //! - [`release`]: the order of releases, so no hand-over goes to an older one;
-//! - [`protocol`]: the four messages between the two nodes, each attesting the other.
+//! - [`protocol`]: the four messages between the two nodes, each attesting the other; the
+//!   same messages admit a standby of the same image, which takes the place of a node that
+//!   died ([`wire::Standby`]).
 //!
 //! The `client` crate uses the same checks when an owner re-grants to a successor after the
 //! old node is gone, and `credentials verify` when it checks a chain across a hand-over.
@@ -18,8 +20,9 @@
 //! With the `testing` feature, the `testing` module makes test roots (Nitro and Sigstore) at run time,
 //! for tests only.
 
-mod der;
 #[doc(hidden)]
+pub mod approval;
+mod der;
 pub mod fuzzing;
 pub mod protocol;
 pub mod release;
@@ -32,8 +35,12 @@ mod x509;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use protocol::{Attester, Challenge, Checks, Offer, Package, Predecessor, SuccessorSide};
-pub use statement::{SignedStatement, Statement, VerifiedStatement, verify_statement};
+pub use protocol::{
+    Admission, Attester, Challenge, Checks, Offer, Package, Predecessor, SuccessorSide,
+};
+pub use statement::{
+    SignedStatement, Statement, VerifiedStatement, verify_measurements, verify_statement,
+};
 
 /// Why a statement or a hand-over was refused.
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +52,20 @@ pub enum Error {
     /// A release name is not a version.
     #[error("release name {0:?} is not a version (vMAJOR.MINOR.PATCH)")]
     ReleaseInvalid(String),
+    /// The signed measurements are not those of one release.
+    #[error("signed measurements invalid: {0}")]
+    MeasurementsInvalid(&'static str),
+    /// The release is older than the owner accepts.
+    #[error("release {release} is older than {minimum}, the oldest the owner accepts")]
+    ReleaseTooOld {
+        /// The release of the measurements.
+        release: String,
+        /// The oldest release accepted.
+        minimum: String,
+    },
+    /// No release key approved the release ([`approval`]).
+    #[error("release not approved: {0}")]
+    NotApproved(&'static str),
     /// The statement hands over to a release that is not newer.
     #[error("downgrade refused: {from} to {to}")]
     Downgrade {

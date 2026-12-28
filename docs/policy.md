@@ -74,6 +74,35 @@ it within ±5 minutes of its clock, once. `limit` (optional) allows `count` call
 1,000,000) per `window_ms` for this caller on this record. The caller name is written to each
 log entry.
 
+### Idempotency keys
+
+A caller whose answer got lost cannot tell whether its call ran. It may sign an
+`idempotency_key` (1 to 128 visible ASCII characters) with a call and, when no answer comes,
+sign the same call again under the same key. The node then answers the repeat and does not run
+the operation again:
+
+| The first call | A repeat gets |
+| --- | --- |
+| ran, its answer is held | the same answer, and the same new record if there was one, even when it was signed with the old record |
+| still runs | `call_in_progress` (HTTP 409): ask again |
+| ran, its answer is no longer held (a restart, a hand-over, no room) | `call_repeated` (HTTP 409) |
+| failed before its first log entry | nothing was sent, so it runs |
+| asked for something else (operation, record, body or delegation) | `idempotency_mismatch` (HTTP 400) |
+
+A failure after the first log entry counts as having run: the repeat gets the same error. To
+try such an act again on purpose, use a new key.
+
+A key belongs to the caller's public key and the owner. It is remembered for one hour after the
+call ended, at most 10,000 keys per owner and 100,000 per node (`repeats_full`, HTTP 429,
+before the call runs), and answers are held in memory only, up to 4 MiB per owner and 64 MiB
+per node. What a stream already delivered is not held. The log entry of each act names the key,
+so a node restored from its log and a successor both refuse a repeat rather than run it; a
+new node that has neither the log nor the state does not know the key. Going on with a waiting
+operation (`resume`) is a call of its own and takes a key of its own. A repeat of a call
+that waits gets the same `pending` reply, also once that wait lapsed: start over with a new
+key. A repeat does not count
+against `limit`.
+
 ## Operations
 
 An operation is a name, an optional input schema and 1 to 64 steps over at most one
@@ -1304,10 +1333,10 @@ not matter), and the body only as `body` says:
 redacted and searched for secrets.
 
 A streamed body is searched as it passes: the node holds back the last bytes of what it
-has read (one less than the longest form of a secret it searches for, times six for JSON
-escapes), so a secret split across chunks, in any form the search knows (raw, Base64 in both
-alphabets, JSON-escaped, percent-encoded, hex in both cases, and `\u00XX` escapes), is found
-before any byte of it leaves. A secret found mid-stream ends the stream; what was already
+has read (one less than the longest form of a secret it searches for, and more where the body
+is full of escapes), so a secret split across chunks, in any form the search knows (raw, Base64
+in both alphabets, hex in both cases, each under up to three layers of percent, JSON and HTML
+escapes), is found before any byte of it leaves. A secret found mid-stream ends the stream; what was already
 handed on held none of it. A captured secret in a streamed body ends it too, since it cannot be
 redacted in place. The status and the listed headers go first, the body in parts, then the
 listed trailers.

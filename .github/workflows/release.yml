@@ -206,8 +206,24 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         if: github.repository == 'BloubHQ/credentials'
         with:
-          # Pinned: cosign signs the successor statement.
+          # Pinned: cosign signs the measurements and the successor statement.
           tool: cosign@3.1.4
+      # Owners check it before a first grant (client::verify_release), as they check the
+      # successor statement below.
+      - name: Sign the measurements
+        if: github.repository == 'BloubHQ/credentials'
+        run: |
+          cosign sign-blob --yes --new-bundle-format --use-signing-config=false \
+            --fulcio-url https://fulcio.sigstore.dev --rekor-url https://rekor.sigstore.dev \
+            --bundle dist/measurements.sigstore.json dist/measurements.json
+          jq -e '.verificationMaterial.tlogEntries | length == 1
+            and (.[0].inclusionPromise.signedEntryTimestamp | length > 0)
+            and (.[0].inclusionProof.checkpoint.envelope | length > 0)' \
+            dist/measurements.sigstore.json
+          cosign verify-blob --new-bundle-format --bundle dist/measurements.sigstore.json \
+            --certificate-identity "https://github.com/BloubHQ/credentials/.github/workflows/release.yml@$GITHUB_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            dist/measurements.json
       - name: The successor statement
         if: github.repository == 'BloubHQ/credentials'
         env:
@@ -300,6 +316,12 @@ jobs:
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             flags=(--prerelease --latest=false)
+          fi
+          # With a release key in the source, a person approves the release before anyone sees
+          # it (docs/operations.md, "Approving a release"): it stays a draft until then.
+          if grep -q '^ssh-' crates/continuity/trust/release_keys; then
+            flags+=(--draft)
+            echo "::notice::the release is a draft: approve it with credentials release approve, attach measurements.approval and publish it"
           fi
           # The notes start with the measurements of the enclave image file; the generated
           # notes follow them.

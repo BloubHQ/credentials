@@ -120,6 +120,68 @@ fn entries_are_confirmed_by_the_host() {
     assert_eq!(store.entries.lock().unwrap().get(&public).unwrap().len(), 2);
 }
 
+struct WithBucket(MemoryStore);
+
+impl LogStore for WithBucket {
+    fn open(&self, node: &NodePublicKey) -> Result<Option<SignedEntry>, String> {
+        self.0.open(node)
+    }
+
+    fn append(&self, node: &NodePublicKey, entry: &SignedEntry) -> Result<(), String> {
+        self.0.append(node, entry)
+    }
+
+    fn put_key(&self, node: &NodePublicKey, key: &engine::log::KeyRecord) -> Result<(), String> {
+        self.0.put_key(node, key)
+    }
+
+    fn checkpoint(&self, node: &NodePublicKey, head: &SignedHead) -> Result<(), String> {
+        self.0.checkpoint(node, head)
+    }
+
+    fn bucket(&self) -> Option<engine::grant::LogBucket> {
+        "us-east-1/123456789012/log".parse().ok()
+    }
+
+    fn credentials(&self) -> Result<lockedlog::Credentials, String> {
+        if self.0.refuse.load(Ordering::SeqCst) {
+            return Err("no role".into());
+        }
+        Ok(lockedlog::Credentials {
+            access_key_id: "AKIA1".into(),
+            secret_access_key: "s".into(),
+            session_token: String::new(),
+            expires_ms: Some(1),
+        })
+    }
+}
+
+#[test]
+fn a_host_with_a_bucket_names_it_and_hands_out_credentials() {
+    let (address, _) = host();
+    let public = NodeKey::generate().public();
+    let (mut link, _) = LogLink::connect(dial(address), public).unwrap();
+    assert_eq!(link.bucket(), None);
+    assert!(link.credentials().is_err());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let store = Arc::new(WithBucket(MemoryStore::default()));
+    let served = Arc::clone(&store);
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = serve_log(&mut stream, served.as_ref());
+    });
+    let (mut link, _) = LogLink::connect(dial(address), public).unwrap();
+    assert_eq!(link.bucket(), store.bucket().as_ref());
+    assert_eq!(link.credentials().unwrap().access_key_id, "AKIA1");
+    // A refusal leaves the link usable.
+    store.0.refuse.store(true, Ordering::SeqCst);
+    assert!(link.credentials().is_err());
+    store.0.refuse.store(false, Ordering::SeqCst);
+    assert!(link.credentials().is_ok());
+}
+
 #[test]
 fn the_first_message_is_hello() {
     use relay::{LineReader, LogMessage, LogReply, write_json};

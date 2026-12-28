@@ -159,7 +159,13 @@ credentials grant --device device.key --user-key user.key --node identity.json \
     --send http://127.0.0.1:8700
 ```
 
-The three options go together. The grant is made only if the document passes every check of
+Add `--measurements-bundle measurements.sigstore.json --minimum-release v1.2.0` (to `attest`
+too) to take the measurements from the release itself: they count only if the release workflow
+signed them and Rekor logged it, and the release is not older. Once a release key is compiled
+in, add `--approval measurements.approval` of the release as well. Without the bundle the file is what
+you trust, and `grant` says so.
+
+The first three options go together. The grant is made only if the document passes every check of
 `credentials attest` and vouches for `identity.json`; otherwise nothing is written or sent and
 `grant` exits 3. Without `--attestation`, `grant` warns that nothing shows what code holds the
 seal key.
@@ -219,6 +225,10 @@ seals the record again (an operation captured a new token), the reply carries th
 and `--send` writes it over the `--record` file: keep it, or the next call fails as stale.
 Without `--send`, `--out call.json` writes the signed call for any other transport; a node
 accepts it within five minutes, once.
+
+With `--idempotency-key order-1042` the call runs at most once: when no answer came, run the
+same command again and the node answers it as it answered the first
+([Idempotency keys](../../docs/policy.md#idempotency-keys)).
 
 ### 7. Devices and revocation
 
@@ -317,9 +327,11 @@ for `env:VAR` is set with `$env:HMAC_KEY = "..."`.
 | `call resume --caller-key F --caller N --node ID --record R --operation OP --pending P [--out\|--send]` | Goes on with an operation that waited, once the owner answered or approved. |
 | `answer --device F --owner O --node ID --pending P --code @path\|env:V [--out\|--send]` | Answers the challenge of a waiting operation (`POST /answer`), signed by the device and sealed to the node. |
 | `approve --device F --node ID --pending P [--hash H] [--out\|--send]` | Without `--hash`: prints the lines of the summary of a waiting operation (stderr) and its hash (stdout), signs nothing, exits 6. With the hash printed: approves it (`POST /approve`), or refuses if the summary is another. A pending reply whose id is not its summary's, or a malformed summary, is refused. |
-| `serve --key F --log L [--listen A] [--anchor H] [--threads N] [--max-connections N] [--max-body BYTES]` | The node server. |
-| `host --enclave-cid CID --log-dir D [--listen A] [--allow HOST:PORT...] [--http-port P] [--egress-port P] [--log-port P] [--max-connections N]` | The parent-instance side of a node in a Nitro Enclave (Linux only). |
-| `hand-over --from-cid CID --to-cid CID --statement S --bundle B` | Hands the state of a running enclave over to an enclave of a newer release (Linux parent instance only). Both enclaves check the signed successor statement (`successor.json` and its Sigstore bundle `successor.sigstore.json`) and each other's attestation; this command only carries the messages. |
+| `serve --key F --log L [--listen A] [--anchor H] [--threads N] [--owner-threads N] [--streams N] [--owner-streams N] [--max-connections N] [--max-body BYTES]` | The node server. |
+| `host --enclave-cid CID --log-dir D [--listen A] [--allow HOST:PORT...] [--log-bucket REGION/ACCOUNT/BUCKET [--log-credentials CMD]] [--http-port P] [--egress-port P] [--log-port P] [--max-connections N] [--max-per-client N] [--proxy-protocol]` | The parent-instance side of a node in a Nitro Enclave (Linux only). |
+| `hand-over --from-cid CID (--to-cid CID \| --to HOST:PORT) [--statement S --bundle B [--approval A]]` | Hands the state of a running enclave over to another enclave, on this instance or another (Linux parent instance only). With the signed successor statement (`successor.json` and its Sigstore bundle `successor.sigstore.json`), to a newer release; without it, to the same image only. Both enclaves check each other's attestation; this command only carries the messages. |
+| `release approve --measurements M --bundle B --commit SHA --key K [--out A]` | The second signature of a release, for whoever keeps a release key: checks that the release workflow signed the measurements at that commit, and has `ssh-keygen` sign them. See [Approving a release](../../docs/operations.md#approving-a-release). |
+| `hand-over --to-cid CID --listen HOST:PORT` | On the other instance: takes the one connection of `--to` and carries it to the enclave that takes over. Let only the first instance reach the address. |
 | `node identity --key F \| --url U [--out ID]` | The node identity JSON. |
 | `verify LOG NODE_KEY [--head H] [--owner O] [--user-key F] [--json]` | Checks a node log offline (own exit codes 0, 1, 2). |
 
@@ -330,7 +342,7 @@ for `env:VAR` is set with `$env:HMAC_KEY = "..."`.
 | 0 | Success. |
 | 1 | Any other failure: an invalid document, a value the engine refuses. |
 | 2 | Usage error (a wrong option, a missing argument, a literal secret). |
-| 3 | Refused by the node (HTTP 400, 403 or 404), or the node's attestation document refused (`attest`, `grant --attestation`). |
+| 3 | Refused by the node (HTTP 400, 403, 404 or 409), or the node's attestation document refused (`attest`, `grant --attestation`). |
 | 4 | Rate limited by the node (HTTP 429). |
 | 5 | Connection, transport, log or file I/O failure (including HTTP 502 or 503 from the node, and `serve` failing to start). |
 | 6 | The operation waits for the owner (a challenge or an approval); the reply is printed. Answer or approve it, then `call resume`. |
@@ -361,7 +373,7 @@ The output of a call is `{"kind": "http", "response": <Response>}`,
 `{"kind": "stream", "reads": [<base64url>...], "error": <string or null>}` or
 `{"kind": "derive", "output": <base64url>, "utf8": <string or null>}`. Bytes are base64url
 throughout. Errors map to 400 (the caller's request), 403 (refused by grant, record or
-policy), 429 (rate limit), 502 (transport) and 503 (log). Failures before the caller is
+policy), 409 (a repeat of a call that still runs, or whose answer is gone), 429 (rate limit), 502 (transport) and 503 (log). Failures before the caller is
 authenticated (no grant, expired grant, unpinned or stale record, bad policy signature) all
 answer 403, so the status tells a stranger nothing more.
 
@@ -380,12 +392,19 @@ Every error reply carries, besides `error` (a message for people, which may chan
   no_grant (request ...)`).
 
 - **Limits.** One request per connection (`Connection: close`). At most `--max-connections`
-  (64) connections are open at once; beyond that the server answers 503. A client has 10
-  seconds to send its whole request; the head is limited to 16 KiB, and a body larger than
+  (64) connections are open at once; beyond that the server answers 503. A client has 2
+  seconds to send the head of its request and 10 for all of it; the head is limited to 16 KiB, and a body larger than
   `--max-body` (4 MiB: a call with a 1 MiB input and a record of about 2 MiB) is refused with
   413 before it is read. A POST needs `Content-Length`; chunked bodies are refused. At most
-  `--threads` (4) calls (`POST /call`) run at once; one that finds no free place within 5
-  seconds is answered 503 and was not run. What an owner's device signs (`/revoke`,
+  `--threads` (4) calls (`POST /call`) run at once, browser fills in 4 places
+  of their own; one that finds no free place within 5 seconds, or whose client closed the
+  connection (or its sending side) while it waited, is answered 503 and was not run. One owner
+  runs at most half of `--threads` (`--owner-threads`) and keeps at most half of `--streams`
+  (16) open (`--owner-streams`); past that its call is answered 429 (`calls_full`,
+  `streams_full`). A call waits for a place only when a caller of its owner signed it, and the
+  waiting calls of one owner hold at most half of `--max-buffered`. An owner makes at most
+  `--owner-entries` (200) calls and log entries per second in the long run, five minutes of it
+  at once; past that, 429 (`rate_limited`). What an owner's device signs (`/revoke`,
   `/approve`, `/limits`, ...), `GET /identity` and `GET /checkpoint` never wait behind them
   or behind slow clients.
 
@@ -410,6 +429,16 @@ Every error reply carries, besides `error` (a message for people, which may chan
   authorized only by what it carries (a sealed grant, a device signature, a signed call). It
   binds to `127.0.0.1:8700` by default and warns when it listens on anything else. TLS
   termination and limits on who may connect are the deployer's job.
+- **A log nobody can roll back.** `--log-bucket <region>/<account>/<bucket>` stores each entry
+  in S3 under Object Lock before its act; `--log` is a copy then. At start the node adds the
+  entries the copy lacks, and does not start while the bucket cannot be read. See
+  [the log bucket](../../README.md#the-log-bucket).
+- **Stopping.** On SIGTERM or SIGINT the server answers new calls 503 (`draining`), waits for
+  the operations that wait for a code or an approval (at most three quarters of
+  `--drain-timeout`), then takes no request, closes the streaming calls, waits for the requests that run, writes a checkpoint and exits: 0 when
+  nothing was cut, 5 when `--drain-timeout` (130 seconds) passed first. A second signal ends
+  it at once. Operations that still wait then are lost. On Windows a stop is
+  not drained. See [docs/operations.md](../../docs/operations.md).
 - **Memory.** The binary installs a zeroizing global allocator, so freed buffers (TLS
   records, parsed keys) are erased.
 

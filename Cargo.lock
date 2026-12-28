@@ -486,6 +486,8 @@ dependencies = [
  "engine",
  "hmac",
  "host",
+ "lockedlog",
+ "nix",
  "relay",
  "serde",
  "serde_json",
@@ -554,6 +556,7 @@ dependencies = [
  "base64",
  "ciborium",
  "continuity",
+ "ed25519-dalek",
  "engine",
  "getrandom 0.4.3",
  "p256",
@@ -900,6 +903,7 @@ dependencies = [
  "base64",
  "continuity",
  "engine",
+ "lockedlog",
  "relay",
  "serde_json",
  "server",
@@ -1186,7 +1190,10 @@ version = "0.1.0"
 dependencies = [
  "continuity",
  "engine",
+ "lockedlog",
  "relay",
+ "serde",
+ "serde_json",
  "server",
  "thiserror",
  "transport",
@@ -1334,6 +1341,24 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "lockedlog"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "engine",
+ "hmac",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "server",
+ "sha2",
+ "thiserror",
+ "transport",
+ "zeroize",
+]
 
 [[package]]
 name = "log"
@@ -1748,6 +1773,7 @@ name = "relay"
 version = "0.1.0"
 dependencies = [
  "engine",
+ "lockedlog",
  "serde",
  "serde_json",
  "server",

@@ -172,6 +172,28 @@ pub enum Error {
     /// Too many operations wait for the owner, or for all owners of the node.
     #[error("too many operations wait for an answer or an approval")]
     ParkedFull,
+    /// The owner has as many calls running as it may at once. This one was not run.
+    #[error("too many calls of this owner are running")]
+    CallsFull,
+    /// The node is about to stop and starts nothing new: only operations that wait for a code
+    /// or an approval go on. This call was not run; send it again later or elsewhere.
+    #[error("the node is about to stop and starts nothing new")]
+    Closing,
+    /// The first call with this idempotency key still runs. This one was not run: ask again
+    /// with the same key.
+    #[error("the first call with this idempotency key is still running")]
+    CallInProgress,
+    /// A call with this idempotency key ran, or may have run, and the node no longer holds its
+    /// answer. This one was not run.
+    #[error("a call with this idempotency key ran before and its answer is no longer held")]
+    CallRepeated,
+    /// This idempotency key was used for another call (another operation, record or body).
+    /// This one was not run.
+    #[error("the idempotency key was used for another call")]
+    IdempotencyMismatch,
+    /// No room to remember one more call with an idempotency key. This one was not run.
+    #[error("too many recent calls with an idempotency key")]
+    RepeatsFull,
     /// A challenge ended without an answer the operation can go on with.
     #[error("challenge failed: {rule}")]
     ChallengeFailed {
@@ -343,6 +365,10 @@ pub enum Error {
         /// Which rule.
         rule: &'static str,
     },
+    /// The owner withdrew a device at another node while the call ran. Nothing was sent; the
+    /// same call, signed again, is checked against the devices that are left.
+    #[error("the owner withdrew a device while the call ran; send it again")]
+    OwnerChanged,
     /// The log sink did not confirm the entry. The act did not happen.
     #[error("log sink did not confirm the entry")]
     LogUnconfirmed,
@@ -400,9 +426,10 @@ pub enum Error {
         /// The request may already have gone to its destination.
         sent: bool,
     },
-    /// The node's clock reads before the Unix epoch: the node takes no act until it reads a
-    /// real time (and refuses what was granted before its start until it restarts).
-    #[error("the node's clock reads before 1970 and the node takes no act")]
+    /// The node's clock has no time to trust: it reads before the Unix epoch, or the clock of an
+    /// enclave was not corrected for too long. The node takes no act until it reads a real time
+    /// (and, when that was so at its start, refuses what was granted before until it restarts).
+    #[error("the node's clock has no time to trust and the node takes no act")]
     ClockBeforeEpoch,
     /// A hand-over was refused: the package, its entry or the state of the node.
     #[error("hand-over refused: {rule}")]
@@ -489,7 +516,12 @@ impl Error {
             Error::Transport(fault) => !fault.sent,
             Error::RateLimited
             | Error::LogUnconfirmed
+            | Error::OwnerChanged
             | Error::ParkedFull
+            | Error::CallInProgress
+            | Error::RepeatsFull
+            | Error::CallsFull
+            | Error::Closing
             | Error::StreamsFull { .. } => true,
             _ => false,
         }
@@ -513,6 +545,12 @@ impl Error {
             Error::Pending => "pending",
             Error::ParkedUnknown => "parked_unknown",
             Error::ParkedFull => "parked_full",
+            Error::CallInProgress => "call_in_progress",
+            Error::CallRepeated => "call_repeated",
+            Error::IdempotencyMismatch => "idempotency_mismatch",
+            Error::RepeatsFull => "repeats_full",
+            Error::CallsFull => "calls_full",
+            Error::Closing => "draining",
             Error::ChallengeFailed { .. } => "challenge_failed",
             Error::AnswerInvalid { .. } => "answer_invalid",
             Error::SessionExpired { .. } => "session_expired",
@@ -544,6 +582,7 @@ impl Error {
             Error::OperationUnknown { .. } => "operation_unknown",
             Error::CaptureMissing => "capture_missing",
             Error::ResponseInvalid { .. } => "response_invalid",
+            Error::OwnerChanged => "owner_changed",
             Error::LogUnconfirmed => "log_unconfirmed",
             Error::LogHalted => "log_halted",
             Error::LogMismatch => "log_mismatch",
@@ -584,6 +623,7 @@ impl Error {
                 | Error::ParkedUnknown
                 | Error::DelegationUnknown
                 | Error::FrameRefused { .. }
+                | Error::IdempotencyMismatch
         )
     }
 }

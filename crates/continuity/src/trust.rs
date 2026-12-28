@@ -10,6 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::approval::ReleaseKeys;
 use crate::{Error, Result};
 
 /// The trusted root compiled into this build (`crates/continuity/trust/trusted_root.json`).
@@ -48,6 +49,9 @@ pub struct TrustRoot {
     pub authorities: Vec<Authority>,
     /// Rekor logs.
     pub logs: Vec<Log>,
+    /// The keys that approve releases besides: when there is one, a release without an
+    /// approval is refused.
+    pub keys: ReleaseKeys,
 }
 
 #[derive(Deserialize)]
@@ -119,7 +123,8 @@ fn window(valid: Option<&ValidFor>) -> Result<(u64, Option<u64>)> {
 }
 
 impl TrustRoot {
-    /// Reads a `trusted_root.json`.
+    /// Reads a `trusted_root.json`. It names no release keys: [`TrustRoot::updated`] adds those
+    /// compiled in.
     pub fn from_json(json: &[u8]) -> Result<Self> {
         let file: File = serde_json::from_slice(json)
             .map_err(|_| Error::TrustRootInvalid("not a trusted root"))?;
@@ -164,9 +169,18 @@ impl TrustRoot {
         Ok(root)
     }
 
-    /// The trusted root compiled into this build.
+    /// The trusted root and the release keys compiled into this build.
     pub fn production() -> Result<Self> {
-        Self::from_json(PRODUCTION_TRUSTED_ROOT)
+        Self::updated(PRODUCTION_TRUSTED_ROOT)
+    }
+
+    /// A newer `trusted_root.json` of Sigstore, with the release keys compiled into this build:
+    /// those do not come from Sigstore, so its file does not take them away.
+    pub fn updated(json: &[u8]) -> Result<Self> {
+        Ok(Self {
+            keys: ReleaseKeys::production()?,
+            ..Self::from_json(json)?
+        })
     }
 
     /// True when it trusts no authority or no log: every statement is refused.

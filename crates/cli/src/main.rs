@@ -16,18 +16,21 @@
 mod attestation;
 mod client;
 mod files;
+mod release;
 mod serve;
+mod stop;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use engine::call::Body;
+use engine::caller::CallTerms;
 use engine::fields::Fields;
-use engine::grant::{GrantTerms, NodeIdentity};
+use engine::grant::{GrantTerms, LogBucket, NodeIdentity};
 use engine::keys::{CallerKey, DeviceKey, DevicePublicKey, NodeKey, UserKey};
-use engine::node::{Node, SystemClock, now_ms};
+use engine::node::{Node, Shares, SystemClock, now_ms};
 use engine::policy::ChallengeKind;
 use engine::policy::{Destination, Method, Policy, SignedPolicy};
 use engine::record::Record;
@@ -36,6 +39,7 @@ use engine::session::Pending;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::attestation::Accepted;
 use crate::files::{Failure, Res};
 
 /// Every freed heap block is erased, including the buffers of dependencies (TLS records,
@@ -49,7 +53,7 @@ Exit codes:
   0  success
   1  any other failure (an invalid document, a value the engine refuses)
   2  usage error
-  3  refused by the node (HTTP 400, 403, 404), or its attestation document refused
+  3  refused by the node (HTTP 400, 403, 404, 409), or its attestation document refused
   4  rate limited by the node (HTTP 429)
   5  connection, transport, log or file I/O failure (HTTP 502, 503 from the node)
   6  the operation waits for the owner (a challenge or an approval); the reply is printed:
@@ -121,10 +125,21 @@ enum Command {
     Serve(ServeArgs),
     /// Runs the host side of a node in an AWS Nitro Enclave (Linux parent instance only).
     Host(HostArgs),
-    /// Hands the state of a running enclave over to an enclave of a newer release (Linux
-    /// parent instance only): both enclaves check the signed successor statement and each
-    /// other's attestation; this program only carries the messages.
+    /// Hands the state of a running enclave over to another enclave, on this instance or
+    /// another (Linux parent instance only): of a newer release with its signed successor
+    /// statement, of the same image without one. Both enclaves check each other's attestation;
+    /// this program only carries the messages.
     HandOver(HandOverArgs),
+    /// Approves a release of this repository, for whoever keeps a release key.
+    #[command(subcommand)]
+    Release(ReleaseCommand),
+    /// Has the node in an enclave start nothing new, and waits until no operation waits there
+    /// for a code or an approval: before its enclave ends or it hands over.
+    Drain(DrainArgs),
+    /// A second enclave of the same image, on another instance, that follows a node and takes
+    /// its place when it dies (docs/operations.md, "A standby").
+    #[command(subcommand)]
+    Standby(StandbyCommand),
     /// Node information.
     #[command(subcommand)]
     Node(NodeCommand),
@@ -283,10 +298,30 @@ struct GrantArgs {
     /// The measurements.json of the releases to accept (one object or an array).
     #[arg(long, value_name = "FILE", requires = "attestation")]
     measurements: Option<PathBuf>,
+    /// The Sigstore bundle of the measurements (`measurements.sigstore.json` of the release):
+    /// they count only if the release workflow signed them. Needs --minimum-release.
+    #[arg(long, value_name = "FILE", requires_all = ["measurements", "minimum_release"])]
+    measurements_bundle: Option<PathBuf>,
+    /// The oldest release to accept, such as v1.2.0.
+    #[arg(long, value_name = "RELEASE", requires = "measurements_bundle")]
+    minimum_release: Option<String>,
+    /// The approval of the release (`measurements.approval`), a second signature by a key kept
+    /// away from GitHub: asked for once a release key is compiled in.
+    #[arg(long, value_name = "FILE", requires = "measurements_bundle")]
+    approval: Option<PathBuf>,
+    /// Grant only if the attested node stores its log in this Amazon S3 bucket under Object
+    /// Lock, given as region/account/bucket.
+    #[arg(long, value_name = "REGION/ACCOUNT/BUCKET", requires = "attestation")]
+    log_bucket: Option<LogBucket>,
     /// Keep this grant from moving to a successor node: by default a node hands it over to a
     /// node of a newer release signed by the release workflow (docs/design.md, section 10).
     #[arg(long)]
     no_successor: bool,
+    /// The number of nodes the owner grants to, this one included (1 to 64). Each enforces its
+    /// part of the limits of callers and of the spending per day and 30 days, rounded down.
+    #[arg(long, value_name = "N", default_value_t = 1,
+          value_parser = clap::value_parser!(u32).range(1..=i64::from(engine::grant::MAX_NODES)))]
+    nodes: u32,
     #[command(flatten)]
     deliver: Deliver,
 }
@@ -294,17 +329,75 @@ struct GrantArgs {
 #[derive(Args)]
 struct HandOverArgs {
     /// The vsock CID of the running enclave, which hands over.
-    #[arg(long)]
-    from_cid: u32,
-    /// The vsock CID of the enclave of the newer release, which takes over.
-    #[arg(long)]
-    to_cid: u32,
+    #[arg(long, required_unless_present = "listen", conflicts_with = "listen")]
+    from_cid: Option<u32>,
+    /// The vsock CID of the enclave that takes over, on this instance.
+    #[arg(long, required_unless_present = "to", conflicts_with = "to")]
+    to_cid: Option<u32>,
+    /// The other instance, where `credentials hand-over --listen` runs, as host:port.
+    #[arg(long, value_name = "HOST:PORT")]
+    to: Option<String>,
+    /// On the instance that takes over: wait on this address for the one connection of the
+    /// instance that hands over (its --to), and carry it to --to-cid. Let only that instance
+    /// reach it, for example through an SSH tunnel to 127.0.0.1.
+    #[arg(long, value_name = "HOST:PORT", requires = "to_cid", conflicts_with_all = ["statement", "to"])]
+    listen: Option<String>,
     /// The successor statement of the newer release (`successor.json` of its release).
-    #[arg(long, value_name = "FILE")]
-    statement: PathBuf,
+    /// Without it, the enclave that takes over must run the same image.
+    #[arg(long, value_name = "FILE", requires = "bundle")]
+    statement: Option<PathBuf>,
     /// Its Sigstore bundle (`successor.sigstore.json`).
-    #[arg(long, value_name = "FILE")]
-    bundle: PathBuf,
+    #[arg(long, value_name = "FILE", requires = "statement")]
+    bundle: Option<PathBuf>,
+    /// The approval of the newer release (`measurements.approval` of its release).
+    #[arg(long, value_name = "FILE", requires = "statement")]
+    approval: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct DrainArgs {
+    /// The vsock CID of the enclave.
+    #[arg(long)]
+    cid: u32,
+    /// How long to wait at most.
+    #[arg(long, value_name = "SECONDS", default_value_t = 660)]
+    timeout: u64,
+    /// Has the node start new calls again, and does not wait.
+    #[arg(long, conflicts_with = "timeout")]
+    undo: bool,
+}
+
+#[derive(Subcommand)]
+enum ReleaseCommand {
+    /// Checks that the release workflow signed the measurements at the commit you name, shows
+    /// them, and signs them with `ssh-keygen`, which asks for the passphrase of the key. Attach
+    /// the file to the release as `measurements.approval`.
+    Approve(release::ApproveArgs),
+}
+
+#[derive(Subcommand)]
+enum StandbyCommand {
+    /// On the instance of the node: has it admit an enclave that `credentials host
+    /// --standby-of` started. Both check that the other runs their own image. The node goes on.
+    Admit {
+        /// The vsock CID of the enclave of the node.
+        #[arg(long)]
+        cid: u32,
+        /// The instance of the standby, where `credentials hand-over --listen` runs, as
+        /// host:port.
+        #[arg(long, value_name = "HOST:PORT", required_unless_present = "to_cid")]
+        to: Option<String>,
+        /// The vsock CID of a standby on this instance.
+        #[arg(long, conflicts_with = "to")]
+        to_cid: Option<u32>,
+    },
+    /// On the instance of the standby: has it take the place of its node now, without waiting
+    /// for `credentials host` to find the node gone. The node takes no act from then on.
+    TakePlace {
+        /// The vsock CID of the enclave of the standby.
+        #[arg(long)]
+        cid: u32,
+    },
 }
 
 #[derive(Args)]
@@ -319,10 +412,25 @@ struct AttestArgs {
     /// The measurements.json of the releases to accept (one object or an array).
     #[arg(long, value_name = "FILE")]
     measurements: PathBuf,
+    /// The Sigstore bundle of the measurements (`measurements.sigstore.json` of the release):
+    /// they count only if the release workflow signed them. Needs --minimum-release.
+    #[arg(long, value_name = "FILE", requires_all = ["measurements", "minimum_release"])]
+    measurements_bundle: Option<PathBuf>,
+    /// The oldest release to accept, such as v1.2.0.
+    #[arg(long, value_name = "RELEASE", requires = "measurements_bundle")]
+    minimum_release: Option<String>,
+    /// The approval of the release (`measurements.approval`), a second signature by a key kept
+    /// away from GitHub: asked for once a release key is compiled in.
+    #[arg(long, value_name = "FILE", requires = "measurements_bundle")]
+    approval: Option<PathBuf>,
     /// The node identity JSON: also checks that the user data of the document is its report
     /// data, so the keys in it belong to the attested enclave.
     #[arg(long, value_name = "FILE")]
     identity: Option<PathBuf>,
+    /// Also checks that the node stores its log in this Amazon S3 bucket under Object Lock,
+    /// given as region/account/bucket.
+    #[arg(long, value_name = "REGION/ACCOUNT/BUCKET", requires = "identity")]
+    log_bucket: Option<LogBucket>,
 }
 
 #[derive(Args)]
@@ -380,6 +488,10 @@ struct CallCommon {
     /// The record to use. With --send, a new record the node hands back replaces this file.
     #[arg(long)]
     record: PathBuf,
+    /// Names this call (1 to 128 visible characters): sent again under the same key, it is
+    /// answered as the first time and does not run again.
+    #[arg(long)]
+    idempotency_key: Option<String>,
     #[command(flatten)]
     deliver: Deliver,
 }
@@ -505,12 +617,38 @@ struct ServeArgs {
     /// operator cannot roll it back.
     #[arg(long)]
     anchor: Option<PathBuf>,
-    /// Requests that run acts (grant, pin, call...) at once; reads of the identity and the
-    /// checkpoint do not wait for them.
-    #[arg(long, default_value_t = 4)]
+    /// Store the log in this Amazon S3 bucket before each act, as region/account/bucket; LOG
+    /// is a copy then. At start the node adds the entries LOG lacks, so an older copy of LOG
+    /// does not bring back what was revoked, and does not start while the bucket cannot be
+    /// read. The bucket needs versioning and Object Lock: every entry is kept for 365 days and
+    /// nobody can delete it.
+    #[arg(long, value_name = "REGION/ACCOUNT/BUCKET")]
+    log_bucket: Option<LogBucket>,
+    /// A shell command that prints the AWS credentials for --log-bucket in the form of
+    /// `credential_process`. Without it, the role of the EC2 instance is used.
+    #[arg(long, value_name = "COMMAND", requires = "log_bucket")]
+    log_credentials: Option<String>,
+    /// Calls that run at once, besides browser fills and streaming calls; what owners' devices
+    /// sign (grant, revoke, pin...) does not wait for them.
+    #[arg(long, default_value_t = server::DEFAULT_THREADS)]
     threads: usize,
+    /// Calls one owner may run at once; half of --threads by default. A further one is
+    /// answered 429.
+    #[arg(long, value_name = "N")]
+    owner_threads: Option<usize>,
+    /// Streaming calls at once; beyond it the server answers 503.
+    #[arg(long, default_value_t = server::DEFAULT_STREAMS)]
+    streams: usize,
+    /// Connections one owner may keep open at once (at most 16); half of --streams by default.
+    #[arg(long, value_name = "N")]
+    owner_streams: Option<usize>,
+    /// Calls and log entries of one owner per second in the long run, five minutes of it at
+    /// once. A call of one request writes two entries, so it counts three.
+    #[arg(long, value_name = "N", default_value_t = server::DEFAULT_OWNER_ENTRIES,
+          value_parser = clap::value_parser!(u32).range(1..))]
+    owner_entries: u32,
     /// Most connections open at once; beyond it the server answers 503. Each client has
-    /// 10 seconds to send its whole request.
+    /// 2 seconds to send the head of its request and 10 for all of it.
     #[arg(long, default_value_t = serve::DEFAULT_MAX_CONNECTIONS)]
     max_connections: usize,
     /// Largest request body, in bytes; a larger one is refused (413) before it is read.
@@ -521,6 +659,10 @@ struct ServeArgs {
     /// (the bytes, the JSON read from them, the values decoded from that).
     #[arg(long, value_name = "BYTES", default_value_t = serve::DEFAULT_MAX_BUFFERED)]
     max_buffered: usize,
+    /// On SIGTERM or SIGINT the server takes no new request, answers those that run and
+    /// exits; it cuts what still runs after this many seconds. The default lets a call end.
+    #[arg(long, value_name = "SECONDS", default_value_t = serve::DEFAULT_DRAIN_SECS)]
+    drain_timeout: u64,
 }
 
 #[derive(Args)]
@@ -532,6 +674,16 @@ struct HostArgs {
     /// node), each with its latest checkpoint next to it.
     #[arg(long)]
     log_dir: PathBuf,
+    /// The Amazon S3 bucket the node stores its log in before it acts, as
+    /// region/account/bucket; the files in --log-dir are a copy then. The bucket needs
+    /// versioning and Object Lock: every entry is kept for 365 days and nobody can delete it.
+    #[arg(long, value_name = "REGION/ACCOUNT/BUCKET")]
+    log_bucket: Option<LogBucket>,
+    /// A shell command that prints the AWS credentials for --log-bucket in the form of
+    /// `credential_process` (such as `aws configure export-credentials --format process`).
+    /// Without it, the role of the EC2 instance is used.
+    #[arg(long, value_name = "COMMAND", requires = "log_bucket")]
+    log_credentials: Option<String>,
     /// The TCP address clients connect to; each connection is forwarded to the enclave.
     #[arg(long, default_value = "127.0.0.1:8700")]
     listen: String,
@@ -552,6 +704,29 @@ struct HostArgs {
     /// Most client connections open at once; beyond it the host answers 503.
     #[arg(long, default_value_t = serve::DEFAULT_MAX_CONNECTIONS)]
     max_connections: usize,
+    /// Most of them from one client address (an IPv6 /64 counts as one); beyond it the host
+    /// answers 429. Without it one client may take them all. Behind a load balancer, use it
+    /// with --proxy-protocol, or every client has the address of the balancer.
+    #[arg(long, value_name = "N")]
+    max_per_client: Option<usize>,
+    /// Expect a PROXY protocol header (version 1 or 2) at the start of each connection, as a
+    /// load balancer sends it, and refuse a connection without one. Only when nothing but the
+    /// balancer can reach --listen: the header is believed.
+    #[arg(long)]
+    proxy_protocol: bool,
+    /// Start the enclave as a standby of the node behind this address (host:port of its
+    /// `credentials host`, not of a load balancer). Once the node admitted it (`credentials
+    /// standby admit`) it follows its log, and takes its place when the node is silent.
+    #[arg(long, value_name = "HOST:PORT", requires = "log_bucket")]
+    standby_of: Option<String>,
+    /// How long the node must be silent.
+    #[arg(long, value_name = "SECONDS", default_value_t = 15, requires = "standby_of",
+          value_parser = clap::value_parser!(u64).range(5..=3600))]
+    standby_after: u64,
+    /// On SIGTERM or SIGINT the host takes no new connection, waits for those the node still
+    /// serves and exits; it cuts what is still open after this many seconds.
+    #[arg(long, value_name = "SECONDS", default_value_t = serve::DEFAULT_DRAIN_SECS)]
+    drain_timeout: u64,
 }
 
 #[derive(Subcommand)]
@@ -918,7 +1093,22 @@ fn grant(args: &GrantArgs) -> Res<()> {
     let node: NodeIdentity = files::read_json(&args.node)?;
     match (&args.attestation, &args.nonce, &args.measurements) {
         (Some(document), Some(nonce), Some(measurements)) => {
-            let verified = attestation::check(document, nonce, measurements, Some(&node))?;
+            let accepted = Accepted {
+                measurements,
+                signed: args
+                    .measurements_bundle
+                    .as_deref()
+                    .zip(args.minimum_release.as_deref()),
+                approval: args.approval.as_deref(),
+            };
+            if accepted.signed.is_none() {
+                eprintln!(
+                    "warning: no --measurements-bundle given: only {} says that these are the \
+                     measurements of a release",
+                    measurements.display()
+                );
+            }
+            let verified = attestation::check(document, nonce, &accepted, Some(&node))?;
             eprintln!(
                 "attestation verified: release {}, module {}, at {}; it vouches for the node identity",
                 verified.release,
@@ -936,7 +1126,10 @@ fn grant(args: &GrantArgs) -> Res<()> {
             ));
         }
     }
-    let mut terms = GrantTerms::new(&args.owner, args.valid);
+    if let Some(bucket) = &args.log_bucket {
+        attestation::check_log_bucket(&node, bucket)?;
+    }
+    let mut terms = GrantTerms::new(&args.owner, args.valid).one_of(args.nodes);
     if args.no_successor {
         terms = terms.without_successor();
     }
@@ -965,19 +1158,106 @@ fn grant(args: &GrantArgs) -> Res<()> {
     deliver(&sealed, &args.deliver, "/grant")
 }
 
+fn log_bucket(
+    bucket: Option<LogBucket>,
+    command: Option<String>,
+) -> Option<(LogBucket, host::credentials::Source)> {
+    use host::credentials::Source;
+    let source = command.map_or(Source::InstanceRole, Source::Command);
+    bucket.map(|bucket| (bucket, source))
+}
+
 fn hand_over(args: &HandOverArgs) -> Res<()> {
+    if let (Some(listen), Some(to_cid)) = (&args.listen, args.to_cid) {
+        return host::receive_hand_over(listen, to_cid).map_err(|e| match e {
+            host::Error::Unsupported => Failure::usage(e.to_string()),
+            host::Error::Io { .. } => Failure::io(e.to_string()),
+        });
+    }
+    let to = match (&args.to, args.to_cid) {
+        (Some(address), _) => host::To::Address(address.clone()),
+        (None, Some(cid)) => host::To::Cid(cid),
+        (None, None) => return Err(Failure::usage("give --to-cid or --to".to_string())),
+    };
+    let Some(from_cid) = args.from_cid else {
+        return Err(Failure::usage("give --from-cid".to_string()));
+    };
     let read = |path: &Path| {
         std::fs::read(path).map_err(|e| Failure::io(format!("{}: {e}", path.display())))
     };
-    let statement =
-        continuity::SignedStatement::from_files(&read(&args.statement)?, &read(&args.bundle)?)
-            .map_err(|e| Failure::usage(format!("{}: {e}", args.bundle.display())))?;
-    match host::hand_over(args.from_cid, args.to_cid, &statement) {
+    let statement = match (&args.statement, &args.bundle) {
+        (Some(statement), Some(bundle)) => {
+            let approval = args.approval.as_deref().map(release::read_approval);
+            let (statement, signed) = (read(statement)?, read(bundle)?);
+            Some(
+                continuity::SignedStatement::from_files(&statement, &signed, approval.transpose()?)
+                    .map_err(|e| Failure::usage(format!("{}: {e}", bundle.display())))?,
+            )
+        }
+        _ => None,
+    };
+    match host::hand_over(from_cid, &to, statement.as_ref()) {
         Ok(taken) => {
             eprintln!(
                 "handed over: {} owners, {} grants; the old node refuses every act from now on",
                 taken.owners, taken.grants
             );
+            Ok(())
+        }
+        Err(host::HandOverError::Host(e @ host::Error::Unsupported)) => {
+            Err(Failure::usage(e.to_string()))
+        }
+        Err(e) => Err(Failure::new(1, e.to_string())),
+    }
+}
+
+fn drain(args: &DrainArgs) -> Res<()> {
+    let start = Instant::now();
+    loop {
+        let waiting = host::close(args.cid, !args.undo).map_err(|e| match e {
+            host::HandOverError::Host(e @ host::Error::Unsupported) => {
+                Failure::usage(e.to_string())
+            }
+            e => Failure::new(1, e.to_string()),
+        })?;
+        if args.undo {
+            eprintln!("the node starts new calls again");
+            return Ok(());
+        }
+        if waiting == 0 {
+            eprintln!("nothing waits: the node can hand over, or its host and enclave can stop");
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_secs(args.timeout) {
+            return Err(Failure::io(format!(
+                "{waiting} operations still wait for a code or an approval"
+            )));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn standby(command: &StandbyCommand) -> Res<()> {
+    let (result, done) = match command {
+        StandbyCommand::Admit { cid, to, to_cid } => {
+            let to = match (to, to_cid) {
+                (Some(address), _) => host::To::Address(address.clone()),
+                (None, Some(cid)) => host::To::Cid(*cid),
+                (None, None) => return Err(Failure::usage("give --to or --to-cid")),
+            };
+            (
+                host::admit_standby(*cid, &to),
+                "admitted: the standby reads the log of the node now",
+            )
+        }
+        StandbyCommand::TakePlace { cid } => (
+            host::take_place(*cid),
+            "the standby takes the place of its node: it answers in about 20 seconds",
+        ),
+    };
+    match result {
+        Ok(()) => {
+            eprintln!("{done}");
             Ok(())
         }
         Err(host::HandOverError::Host(e @ host::Error::Unsupported)) => {
@@ -1090,7 +1370,18 @@ fn call(common: &CallCommon, operation: &str, body: Body) -> Res<()> {
     let node: NodeIdentity = files::read_json(&common.node)?;
     let record: Record = files::read_json(&common.record)?;
     let call = key
-        .sign_call(&common.caller, &node.log_key, record, operation, body)
+        .sign_call_with(
+            &common.caller,
+            &node.log_key,
+            record,
+            operation,
+            body,
+            now_ms(),
+            CallTerms {
+                idempotency_key: common.idempotency_key.as_deref(),
+                ..CallTerms::default()
+            },
+        )
         .map_err(engine("cannot sign the call"))?;
     if let Some(out) = &common.deliver.out {
         files::write_json(out, &call)?;
@@ -1283,8 +1574,16 @@ fn run(command: Command) -> Res<()> {
         Command::Attest(args) => attestation::attest(
             &args.document,
             &args.nonce,
-            &args.measurements,
+            &Accepted {
+                measurements: &args.measurements,
+                signed: args
+                    .measurements_bundle
+                    .as_deref()
+                    .zip(args.minimum_release.as_deref()),
+                approval: args.approval.as_deref(),
+            },
             args.identity.as_deref(),
+            args.log_bucket.as_ref(),
         ),
         Command::Revoke(args) => revoke(&args),
         Command::Device(command) => device_change(&command),
@@ -1305,34 +1604,63 @@ fn run(command: Command) -> Res<()> {
         }
         Command::Answer(args) => answer(&args),
         Command::Approve(args) => approve(&args),
-        Command::Serve(args) => serve::serve(&serve::Config {
-            key: args.key,
-            log: args.log,
-            listen: args.listen,
-            anchor: args.anchor,
-            threads: args.threads,
-            max_connections: args.max_connections,
-            max_body: args.max_body,
-            max_buffered: args.max_buffered,
-        })
+        Command::Serve(args) => {
+            let half = server::half(args.threads, args.streams, args.max_buffered);
+            serve::serve(&serve::Config {
+                key: args.key,
+                log: args.log,
+                listen: args.listen,
+                anchor: args.anchor,
+                log_bucket: log_bucket(args.log_bucket, args.log_credentials),
+                drain_timeout: Duration::from_secs(args.drain_timeout),
+                threads: args.threads,
+                streams: args.streams,
+                shares: Shares {
+                    calls: args.owner_threads.unwrap_or(half.calls),
+                    connections: args.owner_streams.unwrap_or(half.connections),
+                    // At least one call of the largest size.
+                    waiting: half.waiting.max(args.max_body),
+                    entries: args.owner_entries,
+                },
+                max_connections: args.max_connections,
+                max_body: args.max_body,
+                max_buffered: args.max_buffered,
+            })
+        }
         // Whatever stops the server from starting or running is a key, log or socket
         // failure.
         .map_err(|e| Failure::io(e.message)),
-        Command::Host(args) => host::run(&host::Config {
-            listen: args.listen,
-            enclave_cid: args.enclave_cid,
-            http_port: args.http_port,
-            egress_port: args.egress_port,
-            log_port: args.log_port,
-            log_dir: args.log_dir,
-            allow: args.allow,
-            max_connections: args.max_connections,
-        })
-        .map_err(|e| match e {
-            host::Error::Unsupported => Failure::usage(e.to_string()),
-            host::Error::Io { .. } => Failure::io(e.to_string()),
-        }),
+        Command::Host(args) => {
+            let stop = stop::Stop::hold()?;
+            let limit = Duration::from_secs(args.drain_timeout);
+            let config = host::Config {
+                listen: args.listen,
+                enclave_cid: args.enclave_cid,
+                http_port: args.http_port,
+                egress_port: args.egress_port,
+                log_port: args.log_port,
+                log_dir: args.log_dir,
+                log_bucket: log_bucket(args.log_bucket, args.log_credentials),
+                allow: args.allow,
+                max_connections: args.max_connections,
+                max_per_client: args.max_per_client,
+                proxy_protocol: args.proxy_protocol,
+                standby_of: args
+                    .standby_of
+                    .map(|node| (node, Duration::from_secs(args.standby_after))),
+            };
+            host::run(&config, move |drain| {
+                stop.drain_and_exit(limit, |limit| drain.drain(limit))
+            })
+            .map_err(|e| match e {
+                host::Error::Unsupported => Failure::usage(e.to_string()),
+                host::Error::Io { .. } => Failure::io(e.to_string()),
+            })
+        }
         Command::HandOver(args) => hand_over(&args),
+        Command::Standby(command) => standby(&command),
+        Command::Drain(args) => drain(&args),
+        Command::Release(ReleaseCommand::Approve(args)) => release::approve(&args),
         Command::Node(NodeCommand::Identity { key, url, out }) => {
             node_identity(key.as_deref(), url.as_deref(), out.as_deref())
         }

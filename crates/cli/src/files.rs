@@ -17,7 +17,7 @@ pub mod exit {
     pub const OTHER: u8 = 1;
     /// The command line is wrong (clap uses the same code).
     pub const USAGE: u8 = 2;
-    /// The node refused the request (HTTP 400, 403 or 404).
+    /// The node refused the request (HTTP 400, 403, 404 or 409).
     pub const REFUSED: u8 = 3;
     /// The node rate limited the request (HTTP 429).
     pub const RATE_LIMITED: u8 = 4;

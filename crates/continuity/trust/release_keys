@@ -1,0 +1,4 @@
+# The keys that approve releases, one public key a line as OpenSSH writes it (ssh-ed25519).
+# Whoever verifies a release takes the approval of any one of them. While there is none, no
+# approval is asked for. How to make, use and replace them: docs/operations.md, "Approving a
+# release".

@@ -509,3 +509,91 @@ fn both_nodes_restore_from_their_logs() {
     assert!(old.is_handed_over());
     assert_eq!(old.hand_over(&successor(&w)), Err(Error::HandedOver));
 }
+
+#[test]
+fn an_owner_of_several_nodes_keeps_one_limit_over_all_of_them() {
+    let clock = Arc::new(AtomicU64::new(NOW));
+    let caller = CallerKey::generate();
+    let mut alice = owner("alice", &caller, 1);
+    // Five calls a minute, over two nodes: two on each, never six in all.
+    let mut limited = policy(&caller);
+    limited.callers[0].limit = Some(engine::policy::Limit {
+        count: 5,
+        window_ms: 60_000,
+    });
+    let mut values = Fields::new();
+    values
+        .insert("key", b"0123456789abcdef0123456789abcdef".to_vec())
+        .unwrap();
+    alice.record = Record::seal(
+        &UserKey::from_bytes(&mut alice.user.clone()),
+        "mac",
+        "alice",
+        alice.device.sign_policy(limited).unwrap(),
+        &values,
+    )
+    .unwrap();
+    let grant = |node: &TestNode, nodes: u32| {
+        let at = clock.fetch_add(1, Ordering::SeqCst) + 1;
+        let terms = GrantTerms::at("alice", at, Duration::from_secs(3600))
+            .pin(&alice.record)
+            .one_of(nodes);
+        let user = UserKey::from_bytes(&mut alice.user.clone());
+        alice
+            .device
+            .grant(&user, &node.identity(), terms)
+            .and_then(|sealed| node.grant(&sealed))
+    };
+    let (first, second, third) = (node(&clock), node(&clock), node(&clock));
+    clock.fetch_add(10, Ordering::SeqCst);
+    for wrong in [0, engine::grant::MAX_NODES + 1] {
+        assert!(matches!(
+            grant(&first, wrong),
+            Err(Error::GrantInvalid { .. })
+        ));
+    }
+    grant(&first, 2).unwrap();
+    grant(&second, 2).unwrap();
+    let calls = |node: &TestNode| {
+        (0..6)
+            .take_while(|_| {
+                let at = clock.fetch_add(1, Ordering::SeqCst) + 1;
+                let call = caller
+                    .sign_call_at(
+                        "app",
+                        &node.public_key(),
+                        alice.record.clone(),
+                        "mac",
+                        Body::derive(b"hello"),
+                        at,
+                    )
+                    .unwrap();
+                match node.run(&call, &mut NoNetwork).result {
+                    Ok(_) => true,
+                    Err(Error::RateLimited) => false,
+                    Err(e) => panic!("{e}"),
+                }
+            })
+            .count()
+    };
+    assert_eq!((calls(&first), calls(&second)), (2, 2));
+
+    // The part moves with the grant.
+    let hand_over = second
+        .hand_over(&Successor {
+            identity: third.identity(),
+            release: "v1.1.0".into(),
+            statement_sha256: [7; 32],
+        })
+        .unwrap();
+    third.take_over(&second.public_key(), &hand_over).unwrap();
+    assert_eq!(calls(&third), 2);
+
+    // More nodes than calls: none may, rather than one too many.
+    clock.fetch_add(60_000, Ordering::SeqCst);
+    grant(&first, 6).unwrap();
+    assert_eq!(calls(&first), 0);
+    // One node again: all five.
+    grant(&first, 1).unwrap();
+    assert_eq!(calls(&first), 5);
+}

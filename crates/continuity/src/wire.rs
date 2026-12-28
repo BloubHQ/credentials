@@ -8,13 +8,18 @@
 //! read.
 
 use std::io::{Read, Write};
+use std::sync::{Mutex, PoisonError};
 
+use engine::grant::NodeIdentity;
+use engine::keys::NodeKey;
 use engine::log::LogSink;
 use engine::node::{Clock, Node, TakenOver};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{Attester, Challenge, Checks, Offer, Package, Predecessor, SuccessorSide};
+use crate::protocol::{
+    Admission, Attester, Challenge, Checks, Offer, Package, Predecessor, SuccessorSide,
+};
 use crate::statement::SignedStatement;
 use crate::{Error, Result};
 
@@ -35,22 +40,43 @@ pub enum Request {
     Offer {
         /// The predecessor's challenge.
         challenge: Challenge,
-        /// The successor statement.
-        statement: SignedStatement,
+        /// The successor statement; none between two nodes of one image.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        statement: Option<SignedStatement>,
     },
     /// To the predecessor: message 3, handing over to the successor of `offer`.
     HandOver {
         /// The successor's offer.
         offer: Offer,
-        /// The successor statement.
-        statement: SignedStatement,
+        /// The successor statement; none between two nodes of one image.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        statement: Option<SignedStatement>,
     },
     /// To the successor: message 4.
     TakeOver {
         /// The predecessor's package.
         package: Box<Package>,
-        /// The successor statement.
-        statement: SignedStatement,
+        /// The successor statement; none between two nodes of one image.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        statement: Option<SignedStatement>,
+    },
+    /// To a node that goes on: message 3, admitting the standby of `offer`.
+    Admit {
+        /// The standby's offer.
+        offer: Offer,
+    },
+    /// To the standby: message 4.
+    TakeSeat {
+        /// The node's admission.
+        admission: Box<Admission>,
+    },
+    /// To the standby: the node is gone, take its place.
+    TakePlace {},
+    /// To a node that is to stop: start nothing new, or start again
+    /// ([`Node::close`](engine::node::Node::close)).
+    Close {
+        /// Whether to start nothing new.
+        closed: bool,
     },
 }
 
@@ -70,6 +96,17 @@ pub enum Response {
         owners: u64,
         /// Grants that moved.
         grants: u64,
+    },
+    /// Message 3 of a node that admitted a standby.
+    Admission(Box<Admission>),
+    /// The standby holds its seat and follows the node, or takes its place: both go on after
+    /// this answer.
+    Accepted {},
+    /// The node starts nothing new, or starts again.
+    Closed {
+        /// How many operations wait for a code or an approval, or run and may come to
+        /// ([`Node::unfinished`](engine::node::Node::unfinished)).
+        waiting: usize,
     },
     /// The enclave refused; nothing moved on this side.
     Refused {
@@ -155,19 +192,38 @@ impl<'a, S: LogSink, C: Clock, A: Attester> Service<'a, S, C, A> {
                 statement,
             } => self
                 .successor
-                .offer(self.node, &self.attester, &challenge, &statement, now)
+                .offer(
+                    self.node,
+                    &self.attester,
+                    &challenge,
+                    statement.as_ref(),
+                    now,
+                )
                 .map_or_else(refused, Response::Offer),
             Request::HandOver { offer, statement } => self
                 .predecessor
-                .hand_over(self.node, &self.attester, &offer, &statement, now)
+                .hand_over(self.node, &self.attester, &offer, statement.as_ref(), now)
                 .map_or_else(refused, |p| Response::Package(Box::new(p))),
             Request::TakeOver { package, statement } => self
                 .successor
-                .take_over(self.node, &package, &statement, now)
+                .take_over(self.node, &package, statement.as_ref(), now)
                 .map_or_else(refused, |t| Response::TakenOver {
                     owners: t.owners,
                     grants: t.grants,
                 }),
+            Request::Admit { offer } => self
+                .predecessor
+                .admit(self.node, &self.attester, &offer, now)
+                .map_or_else(refused, |a| Response::Admission(Box::new(a))),
+            Request::Close { closed } => {
+                self.node.close(closed);
+                Response::Closed {
+                    waiting: self.node.unfinished(),
+                }
+            }
+            Request::TakeSeat { .. } | Request::TakePlace {} => {
+                refused(Error::Protocol("this enclave is a node, not a standby"))
+            }
         }
     }
 
@@ -181,6 +237,152 @@ impl<'a, S: LogSink, C: Clock, A: Attester> Service<'a, S, C, A> {
     }
 }
 
+/// The service of an enclave that starts as a standby: it waits for a seat, then for the word
+/// to take the place.
+pub struct Standby<'a, S: LogSink, C: Clock, A: Attester> {
+    /// The node whose identity the standby is admitted under. It takes no act.
+    lends: &'a Node<S, C>,
+    attester: A,
+    side: SuccessorSide,
+    seat: Mutex<SeatState>,
+}
+
+/// How far a standby is.
+enum SeatState {
+    /// No node admitted it.
+    Empty,
+    /// The key of the node that admitted it waits to be [taken](Standby::seat).
+    Taken(Box<(NodeKey, NodeIdentity)>),
+    /// The enclave follows the node.
+    Follows,
+    /// The host said that the node is gone.
+    Called,
+}
+
+impl<'a, S: LogSink, C: Clock, A: Attester> Standby<'a, S, C, A> {
+    /// The service of a standby that attests the identity of `lends` with `attester`.
+    pub fn new(lends: &'a Node<S, C>, attester: A, checks: Checks) -> Self {
+        Self {
+            lends,
+            attester,
+            side: SuccessorSide::new(checks),
+            seat: Mutex::new(SeatState::Empty),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, SeatState> {
+        self.seat.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The key and the identity of the node to follow, once, when a node admitted the standby.
+    pub fn seat(&self) -> Option<(NodeKey, NodeIdentity)> {
+        let mut state = self.state();
+        match std::mem::replace(&mut *state, SeatState::Empty) {
+            SeatState::Taken(seat) => {
+                *state = SeatState::Follows;
+                Some(*seat)
+            }
+            other => {
+                *state = other;
+                None
+            }
+        }
+    }
+
+    /// Whether the host asked the standby to take the place of the node.
+    pub fn is_called(&self) -> bool {
+        matches!(*self.state(), SeatState::Called)
+    }
+
+    /// Taking the place failed: the host may ask again.
+    pub fn follow_on(&self) {
+        *self.state() = SeatState::Follows;
+    }
+
+    /// Answers one request at `now` (Unix milliseconds).
+    pub fn answer(&self, request: Request, now: u64) -> Response {
+        let result = match request {
+            Request::Offer {
+                challenge,
+                statement: None,
+            } => self
+                .side
+                .offer(self.lends, &self.attester, &challenge, None, now)
+                .map(Response::Offer),
+            Request::TakeSeat { admission } => self.take_seat(&admission, now),
+            Request::TakePlace {} => match &mut *self.state() {
+                state @ (SeatState::Follows | SeatState::Called) => {
+                    *state = SeatState::Called;
+                    Ok(Response::Accepted {})
+                }
+                _ => Err(Error::Protocol("this standby follows no node")),
+            },
+            _ => Err(Error::Protocol("this enclave is a standby, not a node")),
+        };
+        result.unwrap_or_else(|e| Response::Refused {
+            reason: e.to_string(),
+        })
+    }
+
+    fn take_seat(&self, admission: &Admission, now: u64) -> Result<Response> {
+        let key = self.side.take_seat(self.lends, admission, now)?;
+        let mut state = self.state();
+        if !matches!(*state, SeatState::Empty | SeatState::Taken(..)) {
+            return Err(Error::Protocol("this standby follows a node already"));
+        }
+        *state = SeatState::Taken(Box::new((key, admission.node)));
+        Ok(Response::Accepted {})
+    }
+
+    /// Answers the requests of one connection until it ends.
+    pub fn serve<T: Read + Write>(&self, stream: &mut T) -> Result<()> {
+        while let Some(request) = read_frame::<_, Request>(stream)? {
+            let response = self.answer(request, engine::node::now_ms());
+            write_frame(stream, &response)?;
+        }
+        Ok(())
+    }
+}
+
+/// The host's side of an admission: carries the four messages between a running `node` and an
+/// enclave of the same image that waits as a `standby`.
+pub fn admit<O: Read + Write, N: Read + Write>(node: &mut O, standby: &mut N) -> Result<()> {
+    let unexpected = || Error::Protocol("an enclave answered out of turn");
+    let Response::Challenge(challenge) = ask(node, &Request::Challenge {})? else {
+        return Err(unexpected());
+    };
+    let offer = Request::Offer {
+        challenge,
+        statement: None,
+    };
+    let Response::Offer(offer) = ask(standby, &offer)? else {
+        return Err(unexpected());
+    };
+    let Response::Admission(admission) = ask(node, &Request::Admit { offer })? else {
+        return Err(unexpected());
+    };
+    match ask(standby, &Request::TakeSeat { admission })? {
+        Response::Accepted {} => Ok(()),
+        _ => Err(unexpected()),
+    }
+}
+
+/// Has a node start nothing new, or start again. Gives how many operations wait there.
+pub fn close<T: Read + Write>(node: &mut T, closed: bool) -> Result<usize> {
+    match ask(node, &Request::Close { closed })? {
+        Response::Closed { waiting } => Ok(waiting),
+        _ => Err(Error::Protocol("an enclave answered out of turn")),
+    }
+}
+
+/// Tells a standby that its node is gone.
+pub fn take_place<T: Read + Write>(standby: &mut T) -> Result<()> {
+    match ask(standby, &Request::TakePlace {})? {
+        Response::Accepted {} => Ok(()),
+        _ => Err(Error::Protocol("an enclave answered out of turn")),
+    }
+}
+
 fn ask<T: Read + Write>(stream: &mut T, request: &Request) -> Result<Response> {
     write_frame(stream, request)?;
     match read_frame::<_, Response>(stream)? {
@@ -190,13 +392,13 @@ fn ask<T: Read + Write>(stream: &mut T, request: &Request) -> Result<Response> {
     }
 }
 
-/// The host's side: carries the four messages between the predecessor (`old`) and the
+/// The host's side (without a statement: between two nodes of one image): carries the four messages between the predecessor (`old`) and the
 /// successor (`new`). The host learns nothing it could use: it sees the identities, the
 /// attestation documents and the sealed package.
 pub fn drive<O: Read + Write, N: Read + Write>(
     old: &mut O,
     new: &mut N,
-    statement: &SignedStatement,
+    statement: Option<&SignedStatement>,
 ) -> Result<TakenOver> {
     let unexpected = || Error::Protocol("an enclave answered out of turn");
     let Response::Challenge(challenge) = ask(old, &Request::Challenge {})? else {
@@ -206,7 +408,7 @@ pub fn drive<O: Read + Write, N: Read + Write>(
         new,
         &Request::Offer {
             challenge,
-            statement: statement.clone(),
+            statement: statement.cloned(),
         },
     )?
     else {
@@ -216,7 +418,7 @@ pub fn drive<O: Read + Write, N: Read + Write>(
         old,
         &Request::HandOver {
             offer,
-            statement: statement.clone(),
+            statement: statement.cloned(),
         },
     )?
     else {
@@ -226,7 +428,7 @@ pub fn drive<O: Read + Write, N: Read + Write>(
         new,
         &Request::TakeOver {
             package,
-            statement: statement.clone(),
+            statement: statement.cloned(),
         },
     )?
     else {

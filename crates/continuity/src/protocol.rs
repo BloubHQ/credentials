@@ -20,6 +20,12 @@
 //!    hand-over entry names the statement it checked, then takes over
 //!    ([`engine::node::Node::take_over`]).
 //!
+//! **Without a statement** a node hands over to a node of its own image only, such as one on
+//! another instance: each side reads its own PCR0, PCR1 and PCR2 from its module and takes a
+//! peer whose attestation shows the same three. The code that gets the grants is then the code
+//! that already had them, so no signature of a release is needed. The hand-over entry names
+//! the SHA-256 of a [`same_image_statement`] instead of a signed statement.
+//!
 //! The package is a sealed message: HPKE to a key the successor's attestation vouches for,
 //! inside a hand-over entry signed by a key the predecessor's attestation vouches for. No TLS
 //! session is needed between the enclaves, and the host sees only ciphertext.
@@ -28,10 +34,12 @@ use std::sync::{Mutex, PoisonError};
 
 use attest::Measurement;
 use engine::grant::NodeIdentity;
+use engine::keys::NodeKey;
 use engine::log::{Event, LogSink};
-use engine::node::{Clock, HandOver, Node, Successor, TakenOver};
+use engine::node::{Clock, HandOver, Node, Seat, Successor, TakenOver};
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::sigstore::WorkflowIdentity;
 use crate::statement::{SignedStatement, VerifiedStatement, verify_statement};
@@ -100,6 +108,65 @@ impl Checks {
     }
 }
 
+/// The `type` of a [`same_image_statement`].
+pub const SAME_IMAGE_TYPE: &str = "https://github.com/BloubHQ/credentials/same-image/v1";
+
+/// What the hand-over entry names (by SHA-256) when a node handed over to a node of its own
+/// image: `{"type": ..., "release": ..., "pcr0": ..., "pcr1": ..., "pcr2": ...}`. Anyone can
+/// compute it from the published measurements of the release.
+pub fn same_image_statement(image: &Measurement) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct SameImage<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        #[serde(flatten)]
+        image: &'a Measurement,
+    }
+    serde_json::to_vec(&SameImage {
+        kind: SAME_IMAGE_TYPE,
+        image: &Measurement {
+            git_commit: None,
+            ..image.clone()
+        },
+    })
+    .map_err(|_| Error::Protocol("cannot encode a statement"))
+}
+
+/// What allows a hand-over: the images of both sides, and the hash the log names it by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Allowed {
+    from: Measurement,
+    to: Measurement,
+    sha256: [u8; 32],
+}
+
+impl Allowed {
+    /// By the signed statement, or without one by the image `attester` runs in.
+    fn by<A: Attester + ?Sized>(
+        checks: &Checks,
+        signed: Option<&SignedStatement>,
+        attester: &A,
+    ) -> Result<Self> {
+        if let Some(signed) = signed {
+            let verified = checks.statement(signed)?;
+            return Ok(Self {
+                from: verified.statement.from,
+                to: verified.statement.to,
+                sha256: verified.sha256,
+            });
+        }
+        let own = attester
+            .attest(&[], &fresh_nonce()?)
+            .map_err(Error::Attester)?;
+        let own = attest::stated_measurement(&own, &checks.release)?;
+        Ok(Self {
+            sha256: Sha256::digest(same_image_statement(&own)?).into(),
+            from: own.clone(),
+            to: own,
+        })
+    }
+}
+
 mod b64 {
     use serde::{Deserialize, Deserializer, Serializer, de};
 
@@ -156,6 +223,19 @@ pub struct Package {
     pub document: Vec<u8>,
     /// The hand-over entry and the sealed state.
     pub hand_over: HandOver,
+}
+
+/// Message 3 when the node goes on and admits the other as its standby.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admission {
+    /// The node.
+    pub node: NodeIdentity,
+    /// Its attestation document over the offer's nonce.
+    #[serde(with = "b64")]
+    pub document: Vec<u8>,
+    /// The key of the node, sealed to the standby.
+    pub seat: Seat,
 }
 
 fn fresh_nonce() -> Result<[u8; NONCE_LEN]> {
@@ -242,16 +322,15 @@ impl Predecessor {
         node: &Node<S, C>,
         attester: &A,
         offer: &Offer,
-        signed: &SignedStatement,
+        signed: Option<&SignedStatement>,
         now: u64,
     ) -> Result<Package> {
         let issued = take(&self.issued, now)?;
-        let verified = self.checks.statement(signed)?;
-        let statement = &verified.statement;
-        if statement.from.release != self.checks.release {
+        let allowed = Allowed::by(&self.checks, signed, attester)?;
+        if allowed.from.release != self.checks.release {
             return Err(Error::StatementNotForThisRelease);
         }
-        if offer.release != statement.to.release {
+        if offer.release != allowed.to.release {
             return Err(Error::Protocol(
                 "the offer is for another release than the statement",
             ));
@@ -259,13 +338,13 @@ impl Predecessor {
         self.checks.peer(
             &offer.document,
             &issued.nonce,
-            &statement.to,
+            &allowed.to,
             &offer.successor,
         )?;
         let hand_over = node.hand_over(&Successor {
             identity: offer.successor,
-            release: statement.to.release.clone(),
-            statement_sha256: verified.sha256,
+            release: allowed.to.release.clone(),
+            statement_sha256: allowed.sha256,
         })?;
         let document = attest_self(attester, &node.identity(), &offer.nonce)?;
         Ok(Package {
@@ -276,10 +355,41 @@ impl Predecessor {
     }
 }
 
+impl Predecessor {
+    /// Message 3 of a node that goes on: checks that the offer comes from an enclave of its own
+    /// image, and admits it as a standby ([`Node::admit_standby`]). The challenge is spent,
+    /// also on failure.
+    pub fn admit<S: LogSink, C: Clock, A: Attester + ?Sized>(
+        &self,
+        node: &Node<S, C>,
+        attester: &A,
+        offer: &Offer,
+        now: u64,
+    ) -> Result<Admission> {
+        let issued = take(&self.issued, now)?;
+        let allowed = Allowed::by(&self.checks, None, attester)?;
+        self.checks.peer(
+            &offer.document,
+            &issued.nonce,
+            &allowed.to,
+            &offer.successor,
+        )?;
+        let seat = node.admit_standby(&offer.successor)?;
+        let document = attest_self(attester, &node.identity(), &offer.nonce)?;
+        Ok(Admission {
+            node: node.identity(),
+            document,
+            seat,
+        })
+    }
+}
+
 /// What the successor remembers between its offer and the package.
 struct Offered {
     predecessor: NodeIdentity,
-    statement_sha256: [u8; 32],
+    allowed: Allowed,
+    /// Whether a signed statement allowed it.
+    signed: bool,
 }
 
 /// The successor's side.
@@ -303,15 +413,14 @@ impl SuccessorSide {
         node: &Node<S, C>,
         attester: &A,
         challenge: &Challenge,
-        signed: &SignedStatement,
+        signed: Option<&SignedStatement>,
         now: u64,
     ) -> Result<Offer> {
-        let verified = self.checks.statement(signed)?;
-        let statement = &verified.statement;
-        if statement.to.release != self.checks.release {
+        let allowed = Allowed::by(&self.checks, signed, attester)?;
+        if allowed.to.release != self.checks.release {
             return Err(Error::StatementNotForThisRelease);
         }
-        if statement.from.release != challenge.release {
+        if allowed.from.release != challenge.release {
             return Err(Error::Protocol(
                 "the challenge comes from another release than the statement",
             ));
@@ -319,6 +428,8 @@ impl SuccessorSide {
         if challenge.predecessor == node.identity() {
             return Err(Error::Protocol("a node does not take over from itself"));
         }
+        // Said now, while the predecessor still acts.
+        node.may_take_over()?;
         let document = attest_self(attester, &node.identity(), &challenge.nonce)?;
         let nonce = fresh_nonce()?;
         *self.issued.lock().unwrap_or_else(PoisonError::into_inner) = Some(Issued {
@@ -326,7 +437,8 @@ impl SuccessorSide {
             issued_ms: now,
             context: Offered {
                 predecessor: challenge.predecessor,
-                statement_sha256: verified.sha256,
+                allowed,
+                signed: signed.is_some(),
             },
         });
         Ok(Offer {
@@ -337,12 +449,36 @@ impl SuccessorSide {
         })
     }
 
+    /// Message 4 of a standby: checks that the node runs its own image, and returns the key of
+    /// the node ([`Node::take_seat`]). `lends` is the node whose identity the offer named. The
+    /// offer is spent, also on failure.
+    pub fn take_seat<S: LogSink, C: Clock>(
+        &self,
+        lends: &Node<S, C>,
+        admission: &Admission,
+        now: u64,
+    ) -> Result<NodeKey> {
+        let issued = take(&self.issued, now)?;
+        if issued.context.signed || admission.node != issued.context.predecessor {
+            return Err(Error::Protocol(
+                "the admission comes from another node than the challenge",
+            ));
+        }
+        self.checks.peer(
+            &admission.document,
+            &issued.nonce,
+            &issued.context.allowed.from,
+            &admission.node,
+        )?;
+        Ok(lends.take_seat(&admission.node, &admission.seat)?)
+    }
+
     /// Message 4: checks the package and takes over. The offer is spent, also on failure.
     pub fn take_over<S: LogSink, C: Clock>(
         &self,
         node: &Node<S, C>,
         package: &Package,
-        signed: &SignedStatement,
+        signed: Option<&SignedStatement>,
         now: u64,
     ) -> Result<TakenOver> {
         let issued = take(&self.issued, now)?;
@@ -351,14 +487,25 @@ impl SuccessorSide {
                 "the package comes from another node than the challenge",
             ));
         }
-        let verified = self.checks.statement(signed)?;
-        if verified.sha256 != issued.context.statement_sha256 {
+        // Checked when the offer was made; the statement must be the same one.
+        let Offered {
+            allowed,
+            signed: by_statement,
+            ..
+        } = &issued.context;
+        let same = match signed {
+            Some(signed) => {
+                *by_statement && self.checks.statement(signed)?.sha256 == allowed.sha256
+            }
+            None => !by_statement,
+        };
+        if !same {
             return Err(Error::Protocol("another statement than the one offered on"));
         }
         self.checks.peer(
             &package.document,
             &issued.nonce,
-            &verified.statement.from,
+            &allowed.from,
             &package.predecessor,
         )?;
         match package.hand_over.entry.open_content().map(|c| &c.event) {
@@ -366,7 +513,7 @@ impl SuccessorSide {
                 statement_sha256,
                 release,
                 ..
-            }) if **statement_sha256 == verified.sha256 && *release == self.checks.release => {}
+            }) if **statement_sha256 == allowed.sha256 && *release == self.checks.release => {}
             _ => {
                 return Err(Error::Protocol(
                     "the hand-over entry names another statement or release",

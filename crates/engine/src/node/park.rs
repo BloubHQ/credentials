@@ -230,6 +230,11 @@ impl Holds {
     fn counts(&self) -> MutexGuard<'_, Counts> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// How many slots are held.
+    pub(super) fn held(&self) -> usize {
+        self.counts().total
+    }
 }
 
 /// One slot held for an operation that may wait, released when dropped.

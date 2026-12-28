@@ -1046,7 +1046,7 @@ fn connections_beyond_the_cap_are_refused() {
         None,
         &["--max-connections", "2"],
     );
-    let slow: Vec<TcpStream> = (0..2).map(|_| slow_client(port)).collect();
+    let mut slow: Vec<TcpStream> = (0..2).map(|_| slow_client(port)).collect();
     // The server counts a connection once it has accepted it; on a loaded host that can take
     // longer than a fixed pause, so the check is repeated until the cap is reached.
     // A probe waits up to 3 s for its answer (a loaded host answers late) but never past the
@@ -1062,6 +1062,9 @@ fn connections_beyond_the_cap_are_refused() {
         if probe(deadline) == Some(503) {
             break;
         }
+        // The connection that found the server up may still have been open when these came, so
+        // that one of them was refused: another takes its place.
+        slow.push(slow_client(port));
         std::thread::sleep(Duration::from_millis(100));
     }
     drop(slow);
@@ -1120,4 +1123,55 @@ fn help_lists_the_exit_codes() {
     }
     assert!(ok(&["keygen", "--help"]).contains("icacls"));
     assert_eq!(run(&["no-such-command"]).status.code(), Some(2));
+}
+
+#[test]
+fn a_hand_over_names_both_sides_or_waits_for_one() {
+    for wrong in [
+        &["--from-cid", "16"][..],
+        &["--to-cid", "17"],
+        &["--from-cid", "16", "--to-cid", "17", "--to", "a:1"],
+        &["--from-cid", "16", "--to-cid", "17", "--statement", "s"],
+        &["--from-cid", "16", "--to-cid", "17", "--listen", "a:1"],
+        &["--to", "b:1", "--listen", "a:1"],
+    ] {
+        let args = [&["hand-over"], wrong].concat();
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Usage"),
+            "{args:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_stops_the_server_once_its_requests_are_answered() {
+    let dir = temp_dir("stop");
+    let key = dir.join("node.key");
+    ok(&["keygen", "node", "--out", s(&key)]);
+    let port = free_port();
+    let log = dir.join("log.jsonl");
+    let mut server = start(&key, &log, port, None);
+    let pid = server.0.id().to_string();
+    // One request is on its way.
+    let running = slow_client(port);
+    std::thread::sleep(Duration::from_millis(300));
+    let sent = Command::new("kill").args(["-TERM", &pid]).status();
+    assert!(sent.unwrap().success());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(server.0.try_wait().unwrap().is_none(), "it did not wait");
+    // The client leaves: nothing runs any more.
+    drop(running);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = server.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the server did not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
 }

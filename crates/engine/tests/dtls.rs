@@ -191,6 +191,7 @@ fn setup<'c>(clock: &'c TestClock, operations: Vec<Operation>) -> Setup<'c> {
             record_id: "rec-1".into(),
             generation: 1,
         }],
+        nodes: 1,
     };
     let sealed = device
         .grant(

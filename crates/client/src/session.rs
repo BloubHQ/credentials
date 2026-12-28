@@ -84,6 +84,7 @@ pub fn sign_resume_call(
         &record_json,
         &operation,
         Body::resume(id),
+        engine::caller::CallTerms::default(),
     )
 }
 

@@ -419,6 +419,15 @@ flowchart LR
   뒤에 확정합니다. 노드는 그 확정을 받은 뒤에만 항목이 저장된 것으로 보고, 그렇지 않으면 멈추며, host가
   알려 주는 상태와 조정(reconcile)합니다. 체크포인트는 `<node log key>.jsonl.head.json`에 저장됩니다.
   로그는 평소처럼 `credentials verify`로 검증하세요.
+- **운영자가 지울 수 없는 로그.** `--log-bucket <region>/<account>/<bucket>`을 주면 노드는 항목을 먼저
+  그 Amazon S3 버킷에 Object Lock(compliance 모드, 365일, AWS root 사용자도 삭제 불가)으로 쓰고, S3가 200으로
+  답한 뒤에만 행위를 합니다. TLS는 enclave 안에서 끝나며, 버킷은 증명된 신원(`NodeIdentity::log_bucket`)에
+  들어 있어 소유자가 grant 전에 확인할 수 있습니다. 이때 host의 파일은 사본입니다. 설정 방법은
+  [영문 README](../../README.md#the-log-bucket)를 보세요.
+- **죽은 노드를 잇는 대기 노드.** 같은 버킷을 쓰는 다른 인스턴스의 같은 이미지 enclave가 노드의 로그를 따라
+  읽다가, 노드가 사라지면 같은 키로 그 자리를 잇습니다. 소유자와 호출자는 할 일이 없고 한도, 철회, 멱등키가
+  그대로 이어집니다. 둘 중 하나만 행위할 수 있습니다. 설정 방법은
+  [운영 문서(영문)](../operations.md#a-standby)를 보세요.
 - **시계.** 노드는 grant, 호출, 서버 인증서를 판단할 때 NSM의 시간(attestation 문서에 적힌 시간)을
   쓰고 1분마다 보정합니다. enclave의 시스템 시계는 읽지 않습니다
   ([위협 모델](../threat-model.md) 참고).
@@ -434,8 +443,15 @@ grant를 봉인하기 전에 노드에 새 무작위 nonce(32바이트)를 보�
 credentials attest --document doc.cbor --nonce <base64url> --measurements measurements.json \
     --identity identity.json
 credentials grant ... --node identity.json \
-    --attestation doc.cbor --nonce <base64url> --measurements measurements.json
+    --attestation doc.cbor --nonce <base64url> --measurements measurements.json \
+    --measurements-bundle measurements.sigstore.json --minimum-release v1.2.0
 ```
+
+마지막 두 옵션(앱에서는 `client::verify_release`)을 쓰면 소유자가 믿을 목록을 따로 관리하지 않아도 됩니다.
+이 저장소의 릴리스 워크플로가 해당 태그에서 서명했고 그 서명이 Rekor에 기록된 측정값만 인정합니다. 파일은
+운영자가 건네도 되며, 받아들일 가장 오래된 릴리스는 소유자가 정합니다. 릴리스에는 GitHub 밖에 보관하는 키로 만든
+두 번째 서명(`--approval measurements.approval`)을 붙일 수 있고, 릴리스 키가 들어 있는 빌드는 권한을 줄 때와 노드를
+넘겨줄 때 이 서명을 요구합니다. 아직 등록된 키는 없습니다. [릴리스 승인](../operations.md#approving-a-release)을 참고하세요.
 
 `attest::verify`(와 두 명령 모두)는 다음을 모두 만족하지 않으면 문서를 거부합니다.
 
@@ -491,6 +507,8 @@ curl -s "http://127.0.0.1:8700/attestation?nonce=$(head -c 32 /dev/urandom | bas
 
 재시작한 enclave는 새 노드이지만, 새 릴리스가 나왔다고 노드가 소유자를 잃을 필요는 없습니다.
 노드는 상태를 더 새로운 릴리스의 노드에 넘겨줍니다(`docs/design.md` 10절).
+노드를 멈추고, 바꾸고, 복구하는 순서는 [docs/operations.md](../operations.md)(영문)에 있습니다.
+같은 릴리스의 노드로는 statement 없이, 다른 인스턴스로도 넘겨줄 수 있습니다.
 
 ```sh
 nitro-cli run-enclave --eif-path enclave-v1.1.0.eif --cpu-count 2 --memory 1024 --enclave-cid 17
@@ -587,9 +605,9 @@ PKCS#1 v1.5 서명을 하지 못하므로 `rsa_sign_pkcs1("sha1", …)`만 RustC
   그 메모리를 읽을 수 있습니다. Nitro 노드에는 봉인 저장소가 없으므로 재시작하면 새 노드가 되고, 소유자는
   grant를 다시 줍니다.
 - **반사 검색은 알려진 인코딩만 찾습니다**: 원본(raw), base64(두 알파벳 모두, 더 긴
-  base64 값 안에 있어도), 퍼센트(대소문자 무관, 공백의 `+` 포함), JSON, hex(대소문자 무관), 그리고
-  이스케이프된 JSON 문자열. 서버가 되돌려 보내는 비밀 값을 쪼개거나, 자기 방식으로 압축하거나,
-  암호화하면 잡아내지 못합니다. 4~7바이트인 비밀 필드는 원본 형태로만 검색하며, 그 바이트가 우연히
+  base64 값 안에 있어도), hex(대소문자 무관), 그리고 이것들에 퍼센트 인코딩, JSON 문자열 이스케이프,
+  HTML·XML 문자 참조를 순서와 관계없이 세 겹까지 씌운 형태. 서버가 되돌려 보내는 비밀 값을 쪼개거나, 자기 방식으로 압축하거나,
+  암호화하면 잡아내지 못합니다. 4~7바이트인 비밀 필드는 base64와 hex로는 검색하지 않으며, 그 바이트가 우연히
   나타나면 응답을 버립니다.
 - **TLS 읽기는 판단에 시간이 걸립니다.** 호출자의 구분자는 되돌려 보낸 비밀 값 안에서 읽기를 끝내지
   않지만, 그 옆에서는 판단이 더 오래 걸리고 호출자는 호출 시간을 봅니다([위협 모델](../threat-model.md)).
@@ -632,6 +650,7 @@ PKCS#1 v1.5 서명을 하지 못하므로 `rsa_sign_pkcs1("sha1", …)`만 RustC
 | [`engine`](../../crates/engine) | 비밀 값, 정책, 템플릿, 레코드, grant, 호출자, 로그, 응답, 노드 |
 | [`transport`](../../crates/transport) | TCP 또는 임의의 `Connector` 위의 TLS transport (rustls), 그리고 엔드투엔드 예제 |
 | [`server`](../../crates/server) | 노드의 HTTP 서버, 그리고 JSONL 파일에 두는 그 로그 |
+| [`lockedlog`](../../crates/lockedlog) | Object Lock이 걸린 Amazon S3에 저장하는 enclave 노드의 로그: 서명된 쓰기, 항목 묶음 |
 | [`relay`](../../crates/relay) | enclave와 그 host 사이의 vsock 연결: 포트, egress `CONNECT` 터널, 로그 프로토콜 |
 | [`enclave`](../../crates/enclave) | AWS Nitro Enclave 안에서 실행되는 노드 프로그램 (NSM 증명) |
 | [`host`](../../crates/host) | enclave의 부모 인스턴스에서 실행되는 프로그램, `credentials host`로 실행 |

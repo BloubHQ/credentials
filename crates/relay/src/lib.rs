@@ -29,6 +29,8 @@ use engine::log::{KeyRecord, LogSink, SignedEntry, SignedHead};
 use serde::{Deserialize, Serialize};
 use transport::{Connector, Socket};
 
+use engine::grant::LogBucket;
+use lockedlog::Credentials;
 use server::Sink;
 
 /// The vsock CID of the parent instance, as seen from an enclave.
@@ -237,6 +239,8 @@ pub enum LogMessage {
     Key(KeyRecord),
     /// A checkpoint to keep next to the log.
     Head(SignedHead),
+    /// Asks for credentials for the log bucket. Answered with [`LogReply::Credentials`].
+    Credentials,
 }
 
 /// An answer of the log writer.
@@ -247,7 +251,15 @@ pub enum LogReply {
     Ready {
         /// The last entry the host holds.
         last: Option<Box<SignedEntry>>,
+        /// The bucket the node must store its log in, if the operator has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bucket: Option<LogBucket>,
+        /// The enclave starts as a standby, not as a node.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        standby: bool,
     },
+    /// Credentials for the log bucket.
+    Credentials(Credentials),
     /// The entry or checkpoint is stored and synced.
     Confirmed,
     /// It was not stored.
@@ -327,6 +339,8 @@ pub struct LogLink {
     dial: Box<Dial>,
     node: NodePublicKey,
     open: Option<(Box<dyn Socket>, LineReader)>,
+    bucket: Option<LogBucket>,
+    standby: bool,
 }
 
 impl LogLink {
@@ -339,6 +353,8 @@ impl LogLink {
             dial: Box::new(dial),
             node,
             open: None,
+            bucket: None,
+            standby: false,
         };
         let last = link.reopen()?;
         Ok((link, last))
@@ -352,7 +368,13 @@ impl LogLink {
         let mut reader = LineReader::new(MAX_LOG_LINE);
         write_json(&mut socket, &LogMessage::Hello { node: self.node })?;
         match reader.read_json(&mut socket)? {
-            Some(LogReply::Ready { last }) => {
+            Some(LogReply::Ready {
+                last,
+                bucket,
+                standby,
+            }) => {
+                self.bucket = bucket;
+                self.standby = standby;
                 self.open = Some((socket, reader));
                 Ok(last.map(|last| *last))
             }
@@ -367,6 +389,42 @@ impl LogLink {
     /// Sends an entry or a checkpoint and waits for the host to confirm it. A failed link is
     /// dropped; the next message opens a new one.
     pub fn send(&mut self, message: &LogMessage) -> Result<(), RelayError> {
+        match self.ask(message)? {
+            LogReply::Confirmed => Ok(()),
+            other => {
+                self.open = None;
+                Err(RelayError::Malformed(format!(
+                    "expected confirmed, got {other:?}"
+                )))
+            }
+        }
+    }
+
+    /// The bucket the host named when the link was opened. A node reads it once, at its start.
+    pub fn bucket(&self) -> Option<&LogBucket> {
+        self.bucket.as_ref()
+    }
+
+    /// Whether the host wants this enclave to start as a standby.
+    pub fn standby(&self) -> bool {
+        self.standby
+    }
+
+    /// Asks the host for credentials for the log bucket.
+    pub fn credentials(&mut self) -> Result<Credentials, RelayError> {
+        match self.ask(&LogMessage::Credentials)? {
+            LogReply::Credentials(credentials) => Ok(credentials),
+            other => {
+                self.open = None;
+                Err(RelayError::Malformed(format!(
+                    "expected credentials, got {other:?}"
+                )))
+            }
+        }
+    }
+
+    /// Sends a message and returns the answer that is not a refusal.
+    fn ask(&mut self, message: &LogMessage) -> Result<LogReply, RelayError> {
         if self.open.is_none() {
             self.reopen()?;
         }
@@ -375,13 +433,11 @@ impl LogLink {
         };
         let reply = write_json(socket, message).and_then(|()| reader.read_json(socket));
         match reply {
-            Ok(Some(LogReply::Confirmed)) => Ok(()),
             Ok(Some(LogReply::Refused(reason))) => Err(RelayError::Refused(reason)),
-            Ok(other) => {
+            Ok(Some(reply)) => Ok(reply),
+            Ok(None) => {
                 self.open = None;
-                Err(RelayError::Malformed(format!(
-                    "expected confirmed, got {other:?}"
-                )))
+                Err(RelayError::Refused("the log writer closed the link".into()))
             }
             Err(e) => {
                 self.open = None;
@@ -493,6 +549,22 @@ pub trait LogStore: Send + Sync {
 
     /// Keeps a checkpoint of the log of `node`.
     fn checkpoint(&self, node: &NodePublicKey, head: &SignedHead) -> Result<(), String>;
+
+    /// The bucket nodes must store their log in under Object Lock. The default: none, and the
+    /// log is only with this writer.
+    fn bucket(&self) -> Option<LogBucket> {
+        None
+    }
+
+    /// Whether the enclave starts as a standby.
+    fn standby(&self) -> bool {
+        false
+    }
+
+    /// Credentials for [`LogStore::bucket`].
+    fn credentials(&self) -> Result<Credentials, String> {
+        Err("this host has no log bucket".into())
+    }
 }
 
 /// The host side of one log link: answers its messages until it ends.
@@ -509,6 +581,8 @@ pub fn serve_log<S: Read + Write, L: LogStore + ?Sized>(
                     node = Some(hello);
                     LogReply::Ready {
                         last: last.map(Box::new),
+                        bucket: store.bucket(),
+                        standby: store.standby(),
                     }
                 }
                 Err(e) => LogReply::Refused(e),
@@ -524,6 +598,10 @@ pub fn serve_log<S: Read + Write, L: LogStore + ?Sized>(
             },
             (LogMessage::Head(head), Some(node)) => match store.checkpoint(node, &head) {
                 Ok(()) => LogReply::Confirmed,
+                Err(e) => LogReply::Refused(e),
+            },
+            (LogMessage::Credentials, Some(_)) => match store.credentials() {
+                Ok(credentials) => LogReply::Credentials(credentials),
                 Err(e) => LogReply::Refused(e),
             },
             (_, None) => LogReply::Refused("the first message must be hello".into()),

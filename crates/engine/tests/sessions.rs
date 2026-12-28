@@ -650,7 +650,12 @@ fn every_use_of_a_card_waits_for_the_owners_approval() {
     assert_eq!(summary.destination.as_deref(), Some("pay.example:443"));
     assert_eq!(summary.caller, "agent");
     // The owner sees the masked card, never its secrets.
-    let text = serde_json::to_string(&summary).unwrap();
+    // The random and dated parts of the summary may hold the three digits by chance.
+    let mut shown = serde_json::to_value(&summary).unwrap();
+    for chance in ["id", "node", "created_ms", "expires_ms"] {
+        assert!(shown.as_object_mut().unwrap().remove(chance).is_some());
+    }
+    let text = shown.to_string();
     assert!(text.contains("4242"), "the masked number is shown");
     for secret in ["4242424242424242", "737", "12/40"] {
         assert!(!text.contains(secret), "a secret value is in the summary");
@@ -1038,4 +1043,24 @@ fn the_node_caps_all_waiting_operations_across_owners() {
     }
     assert_eq!(node.waiting(), MAX_PARKED);
     assert_eq!(t.sent.len(), MAX_PARKED);
+}
+
+#[test]
+fn a_closed_node_starts_nothing_new_and_finishes_what_waits() {
+    let w = bank_world();
+    let mut t = Script::default();
+    let (id, _) = challenge_of(w.run("login", Body::http_fixed(), &mut t));
+    w.node.close(true);
+    assert_eq!(w.node.unfinished(), 1);
+    let sent = t.sent.len();
+    let new = w.run("login", Body::http_fixed(), &mut t);
+    assert_eq!(new.err(), Some(engine::Error::Closing));
+    assert_eq!(t.sent.len(), sent, "refused before anything was sent");
+    // The owner still answers, and the operation goes on to its end.
+    answer(&w, id, CODE).unwrap();
+    assert_eq!(status_of(w.resume("login", id, &mut t)), 200);
+    assert_eq!(w.node.unfinished(), 0);
+    // The stop was called off.
+    w.node.close(false);
+    challenge_of(w.run("login", Body::http_fixed(), &mut t));
 }

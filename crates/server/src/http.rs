@@ -43,6 +43,9 @@ pub const MAX_HEAD: usize = 16 * 1024;
 /// How long a single read or write may block.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a client has to send the head of its request.
+pub const HEAD_DEADLINE: Duration = Duration::from_secs(2);
+
 /// How long a client has to send its whole request (head and body).
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -226,7 +229,8 @@ impl Drop for Held<'_> {
 }
 
 /// Reads one request: the head (at most [`MAX_HEAD`] bytes), then a body of at most
-/// `max_body` bytes announced by `Content-Length`, all within [`REQUEST_DEADLINE`]. A body
+/// `max_body` bytes announced by `Content-Length`, the head within [`HEAD_DEADLINE`] and all of
+/// it within [`REQUEST_DEADLINE`]. A body
 /// too large is refused before it is read. The budget is charged as the body's buffer grows,
 /// so a client holds only what it sent; a body the budget has no room for is read to its end
 /// and refused (503). What the body holds stays taken until the [`Held`] is dropped.
@@ -235,7 +239,8 @@ pub fn read_request<'b, C: Connection>(
     max_body: usize,
     budget: &'b BodyBudget,
 ) -> Result<(Request, Held<'b>), ReadError> {
-    let deadline = Instant::now() + REQUEST_DEADLINE;
+    let start = Instant::now();
+    let deadline = start + REQUEST_DEADLINE;
     let mut buf = Vec::new();
     let end = loop {
         if let Some(end) = find(&buf, b"\r\n\r\n") {
@@ -244,7 +249,7 @@ pub fn read_request<'b, C: Connection>(
         if buf.len() > MAX_HEAD {
             return Err(ReadError::Reply(431, "request head too large".into()));
         }
-        if !read_more(stream, &mut buf, deadline)? {
+        if !read_more(stream, &mut buf, start + HEAD_DEADLINE)? {
             return Err(ReadError::Gone);
         }
     };
@@ -330,6 +335,24 @@ fn drain<C: Connection>(
     Ok(())
 }
 
+/// How long [`is_gone`] looks at the connection.
+const GONE_WAIT: Duration = Duration::from_millis(1);
+
+/// True when the client closed the connection (or its sending side) after its request: it no
+/// longer waits for the answer. Bytes after the request are dropped, as they always are.
+pub fn is_gone<C: Connection>(stream: &mut C) -> bool {
+    if stream.set_read_timeout(Some(GONE_WAIT)).is_err() {
+        return true;
+    }
+    match stream.read(&mut [0u8; 64]) {
+        Ok(read) => read == 0,
+        Err(e) => !matches!(
+            e.kind(),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+        ),
+    }
+}
+
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -338,6 +361,8 @@ fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
+        421 => "Misdirected Request",
         411 => "Length Required",
         413 => "Content Too Large",
         429 => "Too Many Requests",
@@ -393,6 +418,53 @@ mod tests {
                 _ => panic!("{bad:?} was taken as a length"),
             }
         }
+    }
+
+    /// A client and the server's end of its connection.
+    fn connected() -> (TcpStream, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (client, listener.accept().unwrap().0)
+    }
+
+    #[test]
+    fn a_client_that_waits_is_told_from_one_that_left() {
+        let (mut client, mut server) = connected();
+        assert!(!is_gone(&mut server));
+        client.write_all(b"more than its request").unwrap();
+        assert!(!is_gone(&mut server));
+        drop(client);
+        let start = Instant::now();
+        while !is_gone(&mut server) {
+            assert!(start.elapsed() < Duration::from_secs(5), "never noticed");
+        }
+    }
+
+    #[test]
+    fn a_head_has_less_time_than_a_body() {
+        let budget = BodyBudget::new(1024);
+        // The head never ends: over after its deadline, not after the one of the request.
+        let (mut client, mut server) = connected();
+        client.write_all(b"POST /call HTTP/1.1\r\n").unwrap();
+        let start = Instant::now();
+        let read = read_request(&mut server, 1024, &budget);
+        assert!(matches!(read, Err(ReadError::Reply(408, _))));
+        assert!(start.elapsed() >= HEAD_DEADLINE);
+        assert!(start.elapsed() < REQUEST_DEADLINE);
+        // A body may take longer than a head.
+        let (mut client, mut server) = connected();
+        client
+            .write_all(b"POST /call HTTP/1.1\r\nContent-Length: 2\r\n\r\na")
+            .unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(HEAD_DEADLINE + Duration::from_millis(200));
+                client.write_all(b"b").unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+            });
+            let (request, _held) = read_request(&mut server, 1024, &budget).ok().unwrap();
+            assert_eq!(request.body, b"ab");
+        });
     }
 
     /// A connection that reads from bytes in memory.

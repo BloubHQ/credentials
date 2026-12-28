@@ -392,6 +392,13 @@ flowchart LR
 - **日志。** 条目发往主机，主机将每个条目追加到 `<log-dir>/<node log key>.jsonl`，并在确认之前对其执行
   `sync_data`；节点只有在收到该确认后才把条目视为已存储，否则停止，并与主机报告的内容进行核对。
   检查点写入 `<node log key>.jsonl.head.json`。照常用 `credentials verify` 检查日志。
+- **运营者无法删除的日志。** 使用 `--log-bucket <region>/<account>/<bucket>` 时，节点先把条目以 Object Lock
+  （compliance 模式，365 天，AWS root 用户也无法删除）写入该 Amazon S3 存储桶，只有在 S3 返回 200 之后才执行操作。
+  TLS 在 enclave 内终止；存储桶包含在经证明的身份（`NodeIdentity::log_bucket`）中，所有者可在授权前核对。此时主机上的
+  文件只是副本。设置方法见[英文 README](../../README.md#the-log-bucket)。
+- **接替故障节点的备用节点。** 另一台实例上使用同一存储桶、同一镜像的 enclave 持续读取节点的日志，节点消失后以相同的
+  密钥接替它。所有者和调用方无需任何操作，限额、撤销和幂等键继续有效。两者中始终只有一个能够执行操作。设置方法见
+  [运维文档（英文）](../operations.md#a-standby)。
 - **时钟。** 节点使用 NSM 的时间（证明文档中写明的时间）来判断授权、调用和服务器证书，每分钟校正一次，
   不读取 enclave 的系统时钟（见[威胁模型](../threat-model.md)）。
 
@@ -406,8 +413,14 @@ flowchart LR
 credentials attest --document doc.cbor --nonce <base64url> --measurements measurements.json \
     --identity identity.json
 credentials grant ... --node identity.json \
-    --attestation doc.cbor --nonce <base64url> --measurements measurements.json
+    --attestation doc.cbor --nonce <base64url> --measurements measurements.json \
+    --measurements-bundle measurements.sigstore.json --minimum-release v1.2.0
 ```
+
+使用最后两个选项（应用中为 `client::verify_release`）时，所有者无需自己维护可信列表：只有本仓库的发布工作流在
+对应标签上签名、且签名已记录在 Rekor 中的测量值才有效。文件可以由运营者提供，可接受的最旧版本由所有者决定。
+发布还可以附带第二个签名（`--approval measurements.approval`），由保存在 GitHub 之外的密钥生成；内置了发布密钥的构建在授权和
+节点交接时都会要求它。目前还没有登记密钥，参见[批准发布](../operations.md#approving-a-release)。
 
 `attest::verify`（以及这两个命令）会拒绝文档，除非：
 
@@ -459,7 +472,9 @@ curl -s "http://127.0.0.1:8700/attestation?nonce=$(head -c 32 /dev/urandom | bas
 ### 移交给新版本
 
 重启的 enclave 是一个新节点，但新版本发布时节点不必失去它的所有者：它把状态移交给更新版本的
-节点（`docs/design.md` 第 10 节）。
+节点（`docs/design.md` 第 10 节）。停止、更换和恢复节点的步骤见
+[docs/operations.md](../operations.md)（英文）。移交给同一版本的节点（也可以在另一个实例上）不需要
+statement。
 
 ```sh
 nitro-cli run-enclave --eif-path enclave-v1.1.0.eif --cpu-count 2 --memory 1024 --enclave-cid 17
@@ -540,9 +555,9 @@ credentials verify old.jsonl <旧节点密钥> --next new.jsonl --head new.jsonl
   在其他环境中，节点是一个普通进程，运行它的人就能读取其内存。Nitro 节点没有封装存储：重启即成为
   新节点，所有者需要重新授权。
 - **回显搜索只能发现已知编码**：原始、base64（两种字母表，也包括位于更长的
-  base64 值之中）、百分号编码（不分大小写，含表示空格的 `+`）、JSON 和十六进制（不分大小写），
-  以及转义的 JSON 字符串。服务器若对回显的密钥进行拆分、以自有方式压缩或加密，则无法被发现。
-  4 到 7 字节的秘密字段只按原始形式搜索，其字节偶然出现时也会丢弃响应。
+  base64 值之中）、十六进制（不分大小写），以及在它们之上以任意顺序叠加至多三层的百分号编码、
+  JSON 字符串转义和 HTML/XML 字符引用。服务器若对回显的密钥进行拆分、以自有方式压缩或加密，则无法被发现。
+  4 到 7 字节的秘密字段不按 base64 和十六进制搜索，其字节偶然出现时也会丢弃响应。
 - **TLS 读取的判定需要时间。** 调用方的分隔符不会在回显的密钥内部结束读取，但在其旁边判定更久，
   而调用方能看到调用的耗时（[威胁模型](../threat-model.md)）。
 - **响应会被缓冲**（最多 16 MiB），因为搜索需要完整的响应。
@@ -579,6 +594,7 @@ credentials verify old.jsonl <旧节点密钥> --next new.jsonl --head new.jsonl
 | [`engine`](../../crates/engine) | 密钥、策略、模板、记录、授权、调用方、日志、响应、节点 |
 | [`transport`](../../crates/transport) | 基于 TCP 或任意 `Connector` 的 TLS 传输（rustls），以及一个端到端示例 |
 | [`server`](../../crates/server) | 节点的 HTTP 服务器，以及保存在 JSONL 文件中的节点日志 |
+| [`lockedlog`](../../crates/lockedlog) | enclave 节点存放在带 Object Lock 的 Amazon S3 中的日志：签名写入、条目合并写入 |
 | [`relay`](../../crates/relay) | enclave 与其主机之间的 vsock 线路：端口、出站 `CONNECT` 隧道、日志协议 |
 | [`enclave`](../../crates/enclave) | 在 AWS Nitro Enclave 中运行的节点程序（NSM 远程证明） |
 | [`host`](../../crates/host) | 在 enclave 的父实例上运行的程序，以 `credentials host` 运行 |

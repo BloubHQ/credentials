@@ -25,7 +25,8 @@ impl From<ClientError> for JsValue {
         // Setting a property of a fresh Error object does not fail.
         let _ = js_sys::Reflect::set(&js, &"code".into(), &error.code().into());
         if let ClientError::AttestationRefused { reason, .. }
-        | ClientError::SuccessorRefused { reason, .. } = &error
+        | ClientError::SuccessorRefused { reason, .. }
+        | ClientError::ReleaseRefused { reason, .. } = &error
         {
             let _ = js_sys::Reflect::set(&js, &"reason".into(), &reason.as_str().into());
         }
@@ -102,6 +103,13 @@ impl JsVerifiedNode {
     #[wasm_bindgen(getter, js_name = identityJson)]
     pub fn identity_json(&self) -> String {
         self.0.identity_json()
+    }
+
+    /// True when the node stores its log in this bucket under Object Lock (see
+    /// [`crate::VerifiedNode::keeps_log_in`]).
+    #[wasm_bindgen(js_name = keepsLogIn)]
+    pub fn keeps_log_in(&self, region: String, bucket: String, account: String) -> bool {
+        self.0.keeps_log_in(region, bucket, account)
     }
 
     /// For a node verified as a successor: the release it succeeds.
@@ -191,6 +199,29 @@ pub fn grant(
     )?)
 }
 
+/// [`crate::grant_as_one_of`]: a grant by an owner that grants to `nodes` nodes, each with its
+/// part of the limits.
+#[wasm_bindgen(js_name = grantAsOneOf)]
+pub fn grant_as_one_of(
+    device_key: String,
+    user_key: String,
+    node: &JsVerifiedNode,
+    owner: String,
+    valid_for_secs: u32,
+    pins_json: Vec<String>,
+    nodes: u32,
+) -> Result<String> {
+    Ok(crate::grant_as_one_of(
+        device_key,
+        user_key,
+        Arc::clone(&node.0),
+        owner,
+        u64::from(valid_for_secs),
+        pins_json,
+        nodes,
+    )?)
+}
+
 /// [`crate::grant_without_successor`]: a grant the node never hands over to a successor.
 #[wasm_bindgen(js_name = grantWithoutSuccessor)]
 pub fn grant_without_successor(
@@ -211,14 +242,42 @@ pub fn grant_without_successor(
     )?)
 }
 
+/// [`crate::verify_release`]: a node of a signed release (`measurements.json`,
+/// `measurements.sigstore.json`) that is not older than `minimumRelease`.
+#[wasm_bindgen(js_name = verifyRelease)]
+#[allow(clippy::too_many_arguments)]
+pub fn verify_release(
+    document: Vec<u8>,
+    nonce: &JsNonce,
+    measurements: Vec<u8>,
+    bundle: Vec<u8>,
+    approval: Option<String>,
+    minimum_release: String,
+    identity_json: String,
+    trusted_root_json: Option<String>,
+) -> Result<JsVerifiedNode> {
+    Ok(JsVerifiedNode(crate::verify_release(
+        document,
+        Arc::clone(&nonce.0),
+        measurements,
+        bundle,
+        approval,
+        minimum_release,
+        identity_json,
+        trusted_root_json,
+    )?))
+}
+
 /// [`crate::verify_successor`]: a node of a newer release, checked against the signed
 /// successor statement of `previousRelease` (`successor.json`, `successor.sigstore.json`).
 #[wasm_bindgen(js_name = verifySuccessor)]
+#[allow(clippy::too_many_arguments)]
 pub fn verify_successor(
     document: Vec<u8>,
     nonce: &JsNonce,
     statement: Vec<u8>,
     bundle: Vec<u8>,
+    approval: Option<String>,
     previous_release: String,
     identity_json: String,
     trusted_root_json: Option<String>,
@@ -228,6 +287,7 @@ pub fn verify_successor(
         Arc::clone(&nonce.0),
         statement,
         bundle,
+        approval,
         previous_release,
         identity_json,
         trusted_root_json,
@@ -246,6 +306,7 @@ pub fn regrant(
     pins_json: Vec<String>,
     policy: crate::SuccessorPolicy,
     owner_approved: bool,
+    nodes: u32,
 ) -> Result<String> {
     Ok(crate::regrant(
         device_key,
@@ -256,6 +317,7 @@ pub fn regrant(
         pins_json,
         policy,
         owner_approved,
+        nodes,
     )?)
 }
 
@@ -497,6 +559,31 @@ pub fn sign_call(
         record_json,
         operation,
         body_json,
+    )?)
+}
+
+/// See [`crate::sign_idempotent_call`].
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen(js_name = signIdempotentCall)]
+pub fn sign_idempotent_call(
+    caller_key: String,
+    caller: String,
+    identity_json: String,
+    record_json: String,
+    operation: String,
+    body_json: String,
+    idempotency_key: String,
+    delegation_id: Option<String>,
+) -> Result<String> {
+    Ok(crate::sign_idempotent_call(
+        caller_key,
+        caller,
+        identity_json,
+        record_json,
+        operation,
+        body_json,
+        idempotency_key,
+        delegation_id,
     )?)
 }
 

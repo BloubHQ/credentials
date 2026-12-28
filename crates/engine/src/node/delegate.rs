@@ -261,6 +261,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             return Err(invalid("the delegation has ended"));
         }
         let owner = delegation.owner.as_str();
+        self.heed_devices(owner, now)?;
         let devices = self.lock()?.devices(owner);
         if !devices.contains(&delegation.device) {
             return Err(Error::GrantDenied);
@@ -336,6 +337,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             return Err(invalid("issued too long ago or in the future"));
         }
         let owner = change.owner.as_str();
+        self.heed_devices(owner, now)?;
         let mut state = self.lock()?;
         if !state.devices(owner).contains(&change.device) {
             return Err(Error::GrantDenied);

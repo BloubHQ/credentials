@@ -5,12 +5,17 @@
 //!   replaced with [`REDACTED`] wherever it appears raw, JSON-escaped (also with `\/`), or
 //!   inside a JSON string written with any other escapes (`a`); a JSON string that holds
 //!   it is replaced whole.
-//! - A response that then still holds any captured secret (one shorter than
-//!   [`MIN_NEEDLE`] counts wherever it appears), a secret field raw (from [`MIN_NEEDLE`]
-//!   bytes), a secret field in a known encoding (from [`MIN_ENCODED`] bytes: base64 in both
-//!   alphabets, percent encoding, JSON escaping, hex), or a rendered value that holds a secret
-//!   in reversible form, fails with [`Error::Reflection`]. JSON strings are searched decoded as
-//!   well.
+//! - A response that then still holds a secret fails with [`Error::Reflection`]: any captured
+//!   one (one shorter than [`MIN_NEEDLE`] counts wherever it appears), a rendered value that
+//!   holds a secret in reversible form, and a secret field from [`MIN_NEEDLE`] bytes. A field
+//!   of [`MIN_ENCODED`] bytes or more is also searched in base64 (both alphabets, inside a
+//!   longer value too), in hex, and, when it is not ASCII, as a reader of ISO 8859-1 writes
+//!   it.
+//!
+//! The bytes are searched as they came and with up to three layers of escapes decoded: percent
+//! escapes, JSON string escapes and character references of HTML and XML, in any order
+//! (module `view`). So a secret, and its base64 or hex, is found under them whatever it holds and
+//! whichever bytes an encoder chose to escape.
 //!
 //! A server that echoes a value in another form (split, compressed in the body, encrypted) is
 //! not caught; see the README.
@@ -26,14 +31,18 @@ use crate::response::find;
 use crate::{Error, Result};
 
 mod delimit;
+mod view;
 
 pub use crate::response::REDACTED;
 pub(crate) use delimit::Delimited;
+use view::View;
 
 /// Shortest secret searched raw.
 pub const MIN_NEEDLE: usize = 4;
 /// Shortest secret searched in its encoded forms.
 pub const MIN_ENCODED: usize = 8;
+/// The most bytes a stream search reads at a time: it holds what they read as several times.
+const PIECE: usize = 16 * 1024;
 /// Longest secret searched in percent, JSON and hex forms.
 const ENCODED_LIMIT: usize = 1024 * 1024;
 
@@ -189,15 +198,15 @@ fn b64_aligned<E: Engine>(engine: &E, secret: &[u8], offset: usize) -> Result<By
     ))
 }
 
-/// The needles of a search, by the view of the bytes each is searched in.
+/// The needles of a search. Each is searched in every [`View`] of the bytes.
 #[derive(Default)]
 pub(crate) struct Search {
-    /// Searched in the bytes as they are and with JSON escapes decoded.
+    /// Searched as they are.
     exact: Vec<Bytes>,
-    /// Secrets searched in the bytes with percent encoding decoded: `%XX` in either case,
-    /// `+` read once as a space and once as itself, any other byte as itself.
-    decoded: Vec<Bytes>,
-    /// Lowercase hex, searched in the bytes with ASCII letters lowercased.
+    /// Secrets with a space, written with `+` for it, as a form body does: searched with every
+    /// space read as `+`.
+    spaced: Vec<Bytes>,
+    /// Lowercase hex, searched with ASCII letters lowercased.
     folded: Vec<Bytes>,
 }
 
@@ -207,28 +216,55 @@ fn push_new(list: &mut Vec<Bytes>, needle: Bytes) {
     }
 }
 
-/// How many bytes before the end of a window a secret's form could still start: the longest
-/// needle read as JSON escapes (six bytes for one), less one.
-fn hold_for(longest: usize) -> usize {
-    if longest == 0 {
-        0
-    } else {
-        longest
-            .saturating_mul(ESCAPE_RATIO)
-            .max(LONGEST_ESCAPE)
-            .saturating_sub(1)
+/// `bytes` with every space as `+`.
+fn plus(bytes: &[u8]) -> Bytes {
+    let mut out = Zeroizing::new(bytes.to_vec());
+    for b in out.iter_mut().filter(|b| **b == b' ') {
+        *b = b'+';
     }
+    out
+}
+
+/// `value` without the white space and control characters around it, which a server that reads
+/// a header or a parameter often strips; `value` itself when little is left.
+fn trimmed(value: &[u8]) -> &[u8] {
+    let inner = |b: &u8| *b > b' ' && *b != 0x7f;
+    let start = value.iter().position(inner).unwrap_or(0);
+    let end = value.iter().rposition(inner).map_or(0, |at| at + 1);
+    value
+        .get(start..end)
+        .filter(|left| left.len() >= MIN_NEEDLE)
+        .unwrap_or(value)
+}
+
+/// `value` as a reader of ISO 8859-1 writes it in UTF-8: a character for each byte.
+fn latin1(value: &[u8]) -> Bytes {
+    let mut out = Zeroizing::new(Vec::with_capacity(value.len().saturating_mul(2)));
+    let mut utf8 = [0u8; 4];
+    for &b in value {
+        out.extend_from_slice(char::from(b).encode_utf8(&mut utf8).as_bytes());
+    }
+    utf8.zeroize();
+    out
 }
 
 impl Search {
-    /// Searches for a secret field: raw from [`MIN_NEEDLE`] bytes; from [`MIN_ENCODED`]
-    /// bytes in base64 (both alphabets, at the three alignments, inside a longer value too),
-    /// and up to 1 MiB JSON-escaped, percent-encoded and in hex.
+    /// Searches for `value` as it is, wherever it stands.
+    fn add(&mut self, value: &[u8]) {
+        push_new(&mut self.exact, Zeroizing::new(value.to_vec()));
+    }
+
+    /// Searches for a secret field: raw from [`MIN_NEEDLE`] bytes, in its encoded forms from
+    /// [`MIN_ENCODED`] bytes.
     pub(crate) fn add_field(&mut self, value: &[u8]) -> Result<()> {
         if value.len() < MIN_NEEDLE {
             return Ok(());
         }
-        push_new(&mut self.exact, Zeroizing::new(value.to_vec()));
+        let value = trimmed(value);
+        self.add(value);
+        if value.contains(&b' ') {
+            push_new(&mut self.spaced, plus(value));
+        }
         if value.len() < MIN_ENCODED {
             return Ok(());
         }
@@ -243,126 +279,107 @@ impl Search {
             );
         }
         if value.len() <= ENCODED_LIMIT {
-            let escaped = json_escape(value);
-            if escaped.as_slice() != value {
-                push_new(&mut self.exact, escaped);
-            }
-            push_new(&mut self.decoded, Zeroizing::new(value.to_vec()));
             push_new(&mut self.folded, hex(value));
+            if !value.is_ascii() {
+                self.add(&latin1(value));
+            }
         }
         Ok(())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.exact.is_empty() && self.decoded.is_empty() && self.folded.is_empty()
+        self.exact.is_empty() && self.spaced.is_empty() && self.folded.is_empty()
     }
 
-    fn longest(&self) -> usize {
+    /// The length of the longest needle.
+    pub(crate) fn longest(&self) -> usize {
         self.exact
             .iter()
-            .chain(&self.decoded)
+            .chain(&self.spaced)
             .chain(&self.folded)
             .map(|n| n.len())
             .max()
             .unwrap_or(0)
     }
 
-    /// See [`Scrubber::hold`].
-    pub(crate) fn hold(&self) -> usize {
-        hold_for(self.longest())
+    /// `text` as each set of needles is searched in it.
+    fn readings<T>(
+        &self,
+        text: &[u8],
+        mut each: impl FnMut(&[u8], &[Bytes]) -> Option<T>,
+    ) -> Option<T> {
+        if let Some(found) = each(text, &self.exact) {
+            return Some(found);
+        }
+        if !self.spaced.is_empty()
+            && let Some(found) = each(&plus(text), &self.spaced)
+        {
+            return Some(found);
+        }
+        if self.folded.is_empty() {
+            return None;
+        }
+        each(&Zeroizing::new(text.to_ascii_lowercase()), &self.folded)
     }
 
-    fn found_exact(&self, bytes: &[u8]) -> bool {
-        self.exact.iter().any(|n| contains(bytes, n))
+    fn found_in(&self, text: &[u8]) -> bool {
+        self.readings(text, |text, needles| {
+            needles.iter().any(|n| contains(text, n)).then_some(())
+        })
+        .is_some()
     }
 
-    /// Whether `bytes` hold a secret percent-encoded or in hex of any case.
-    fn found_encoded(&self, bytes: &[u8]) -> bool {
-        if !self.decoded.is_empty() && bytes.iter().any(|b| *b == b'%' || *b == b'+') {
-            for plus in [true, false] {
-                let view = percent(bytes, plus, None);
-                if self.decoded.iter().any(|n| contains(&view, n)) {
-                    return true;
-                }
-            }
-        }
-        if !self.folded.is_empty() {
-            let lower = Zeroizing::new(bytes.to_ascii_lowercase());
-            if self.folded.iter().any(|n| contains(&lower, n)) {
-                return true;
-            }
-        }
-        false
+    /// Whether `bytes` hold a secret: as they are, or under layers of escapes.
+    pub(crate) fn found(&self, bytes: &[u8]) -> bool {
+        !self.is_empty() && view::any(bytes, &|text| self.found_in(text))
     }
 
-    /// The search of a stream window: the bytes as they are, with every JSON escape
-    /// decoded, percent-decoded and lowercased.
-    pub(crate) fn found_stream(&self, bytes: &[u8]) -> bool {
-        if self.found_exact(bytes) {
-            return true;
-        }
-        let unescaped = unescape(bytes);
-        self.found_exact(&unescaped.bytes) || self.found_encoded(bytes)
-    }
-
-    /// The views of `window` with the needles searched in each.
-    fn views(&self, window: &[u8]) -> Vec<(View, &[Bytes])> {
-        let mut out = Vec::new();
-        if !self.exact.is_empty() {
-            out.push((
-                View::identity(Zeroizing::new(window.to_vec())),
-                &self.exact[..],
-            ));
-            out.push((unescape(window), &self.exact[..]));
-        }
-        if !self.decoded.is_empty() && window.iter().any(|b| *b == b'%' || *b == b'+') {
-            out.push((View::percent(window, true), &self.decoded[..]));
-            if window.contains(&b'+') {
-                out.push((View::percent(window, false), &self.decoded[..]));
-            }
-        }
-        if !self.folded.is_empty() {
-            out.push((
-                View::identity(Zeroizing::new(window.to_ascii_lowercase())),
-                &self.folded[..],
-            ));
-        }
-        out
-    }
-
-    /// Whether an occurrence of a secret in `window`, in any view, covers a byte of
+    /// Whether an occurrence of a secret, in any of `views`, covers a byte of the raw bytes
     /// `start..end`.
-    pub(crate) fn overlaps(&self, window: &[u8], start: usize, end: usize) -> bool {
-        for (view, needles) in self.views(window) {
-            for needle in needles {
-                let mut at = 0;
-                while let Some(i) = view.bytes.get(at..).and_then(|rest| find(rest, needle)) {
-                    let q = at + i;
-                    let (from, to) = view.raw_span(q, needle.len());
-                    if from < end && to > start {
-                        return true;
+    pub(crate) fn overlaps(&self, views: &[View], start: usize, end: usize) -> bool {
+        let reach = self.longest().saturating_sub(1);
+        views.iter().any(|view| {
+            let from = view.first_past(start).saturating_sub(reach);
+            // The byte that holds the last raw byte of the range, and what may follow it.
+            let to = view
+                .first_past(end)
+                .saturating_add(reach.saturating_add(1))
+                .min(view.bytes.len());
+            let near = view.bytes.get(from..to).unwrap_or_default();
+            self.readings(near, |text, needles| {
+                needles.iter().find_map(|needle| {
+                    let mut at = 0;
+                    while let Some(i) = text.get(at..).and_then(|rest| find(rest, needle)) {
+                        let (first, last) = view.raw_span(from + at + i, needle.len());
+                        if first < end && last > start {
+                            return Some(());
+                        }
+                        at += i + 1;
                     }
-                    at = q + 1;
-                }
-            }
-        }
-        false
+                    None
+                })
+            })
+            .is_some()
+        })
     }
 
-    /// Whether bytes after `window` could complete an occurrence of a secret that starts
-    /// before `end`: the end of some view, from a byte before `end`, is the start of a needle,
-    /// or a token that more bytes could change starts before `end`.
-    pub(crate) fn open(&self, window: &[u8], end: usize) -> bool {
-        for (view, needles) in self.views(window) {
-            let text = view.bytes.get(..view.settled).unwrap_or_default();
-            for needle in needles {
-                let k = border(needle, text);
-                if view.raw_at(view.settled - k) < end {
-                    return true;
-                }
-            }
-        }
-        false
+    /// Whether bytes after the raw bytes of `views` could complete an occurrence of a secret
+    /// that starts before `end`: the end of some view, from a byte before `end`, is the start
+    /// of a needle, or an escape that more bytes could change starts before `end`.
+    pub(crate) fn open(&self, views: &[View], end: usize) -> bool {
+        let longest = self.longest();
+        views.iter().any(|view| {
+            let settled = view.settled();
+            let from = settled.len().saturating_sub(longest);
+            let text = settled.get(from..).unwrap_or_default();
+            self.readings(text, |text, needles| {
+                needles
+                    .iter()
+                    .any(|needle| view.raw_at(settled.len() - border(needle, text)) < end)
+                    .then_some(())
+            })
+            .is_some()
+        })
     }
 }
 
@@ -409,10 +426,10 @@ fn border(needle: &[u8], text: &[u8]) -> usize {
 fn needles(s: &Secrets<'_>) -> Result<Search> {
     let mut out = Search::default();
     for value in s.captured {
-        push_new(&mut out.exact, value.clone());
+        out.add(value);
     }
     for value in s.rendered.iter().filter(|r| r.len() >= MIN_NEEDLE) {
-        push_new(&mut out.exact, value.clone());
+        out.add(value);
     }
     for (name, value) in s.fields.values() {
         if s.policy.is_secret(name) {
@@ -424,14 +441,8 @@ fn needles(s: &Secrets<'_>) -> Result<Search> {
 
 /// Fails with [`Error::Reflection`] when `bytes` holds a secret in a known form.
 pub(crate) fn check(bytes: &[u8], s: &Secrets<'_>) -> Result<()> {
-    let search = needles(s)?;
-    if search.found_exact(bytes) || search.found_encoded(bytes) {
+    if needles(s)?.found(bytes) {
         return Err(Error::Reflection);
-    }
-    for (_, _, text) in escaped_strings(bytes) {
-        if search.found_exact(&text) {
-            return Err(Error::Reflection);
-        }
     }
     Ok(())
 }
@@ -446,223 +457,18 @@ pub(crate) fn release(mut bytes: Vec<u8>, s: &Secrets<'_>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The longest raw run one decoded byte of a JSON escape comes from (`A` is six bytes
-/// for one).
-const ESCAPE_RATIO: usize = 6;
-/// The longest JSON escape: a surrogate pair, `😀`.
-const LONGEST_ESCAPE: usize = 12;
-
-/// Bytes as one decoding reads them, with where each came from in the raw window.
-struct View {
-    bytes: Bytes,
-    /// The raw offset of each token, then the length of the window; empty when each byte is
-    /// a token of its own.
-    starts: Vec<usize>,
-    /// The token each byte of `bytes` comes from; empty when byte `j` is token `j`.
-    owner: Vec<usize>,
-    /// How many bytes of `bytes` come from tokens that more bytes cannot change.
-    settled: usize,
-    /// The raw offset of the first token that more bytes could change (the window length
-    /// when there is none).
-    settled_raw: usize,
-    raw_len: usize,
-}
-
-impl View {
-    /// One token per byte (the bytes as they are, or lowercased).
-    fn identity(bytes: Bytes) -> Self {
-        let len = bytes.len();
-        Self {
-            bytes,
-            starts: Vec::new(),
-            owner: Vec::new(),
-            settled: len,
-            settled_raw: len,
-            raw_len: len,
-        }
-    }
-
-    /// The window percent-decoded. A `%` or `%X` at the very end could still become an
-    /// escape.
-    fn percent(window: &[u8], plus: bool) -> Self {
-        let mut starts = Vec::with_capacity(window.len() + 1);
-        let bytes = percent(window, plus, Some(&mut starts));
-        let len = window.len();
-        let tail = match window {
-            [.., b'%'] => len - 1,
-            [.., b'%', x] if x.is_ascii_hexdigit() => len - 2,
-            _ => len,
-        };
-        let settled = starts.partition_point(|s| *s < tail).min(bytes.len());
-        starts.push(len);
-        Self {
-            bytes,
-            starts,
-            owner: Vec::new(),
-            settled,
-            settled_raw: tail,
-            raw_len: len,
-        }
-    }
-
-    fn token_start(&self, token: usize) -> usize {
-        if self.starts.is_empty() {
-            token.min(self.raw_len)
-        } else {
-            self.starts.get(token).copied().unwrap_or(self.raw_len)
-        }
-    }
-
-    fn token_of(&self, byte: usize) -> usize {
-        if self.owner.is_empty() {
-            byte
-        } else {
-            self.owner.get(byte).copied().unwrap_or(usize::MAX)
-        }
-    }
-
-    /// The raw bytes `len` bytes of the view from `q` come from.
-    fn raw_span(&self, q: usize, len: usize) -> (usize, usize) {
-        let first = self.token_of(q);
-        let last = self.token_of(q + len.saturating_sub(1));
-        (
-            self.token_start(first),
-            self.token_start(last.saturating_add(1)),
-        )
-    }
-
-    /// The raw offset byte `q` of the view comes from; at or past the settled bytes, where
-    /// the unsettled tokens start.
-    fn raw_at(&self, q: usize) -> usize {
-        if q >= self.settled {
-            self.settled_raw
-        } else {
-            self.token_start(self.token_of(q))
-        }
-    }
-}
-
-/// `window` percent-decoded: `%XX` (either case) is the byte, `+` a space when `plus`, any
-/// other byte itself. Pushes the raw offset of each token to `starts`, when given.
-fn percent(window: &[u8], plus: bool, mut starts: Option<&mut Vec<usize>>) -> Bytes {
-    let mut out = Zeroizing::new(Vec::with_capacity(window.len()));
-    let mut i = 0;
-    let digit = |b: Option<&u8>| -> Option<u8> {
-        let c = char::from(*b?);
-        c.to_digit(16).and_then(|d| u8::try_from(d).ok())
-    };
-    while let Some(&byte) = window.get(i) {
-        if let Some(starts) = starts.as_deref_mut() {
-            starts.push(i);
-        }
-        if byte == b'%'
-            && let (Some(hi), Some(lo)) = (digit(window.get(i + 1)), digit(window.get(i + 2)))
-        {
-            out.push(hi * 16 + lo);
-            i += 3;
-            continue;
-        }
-        out.push(if plus && byte == b'+' { b' ' } else { byte });
-        i += 1;
-    }
-    out
-}
-
-/// The bytes of `window` with every JSON escape decoded (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`,
-/// `\r`, `\t`, `\uXXXX` and surrogate pairs), wherever it stands, with the offsets in
-/// `window` where each token (a byte or an escape) starts. A backslash that starts no valid
-/// escape is a byte of its own. A backslash in the last bytes, where an escape could still be
-/// cut, starts the unsettled tokens.
-fn unescape(window: &[u8]) -> View {
-    let mut out = Zeroizing::new(Vec::with_capacity(window.len()));
-    let mut starts = Vec::with_capacity(window.len() + 1);
-    let mut owner = Vec::with_capacity(window.len());
-    let mut i = 0;
-    let hex4 = |at: usize| -> Option<u32> {
-        let digits = window.get(at..at + 4)?;
-        let text = core::str::from_utf8(digits).ok()?;
-        u32::from_str_radix(text, 16).ok()
-    };
-    let unicode = |at: usize| -> Option<(char, usize)> {
-        let high = hex4(at + 2)?;
-        let pair = (0xd800..0xdc00).contains(&high)
-            && window.get(at + 6) == Some(&b'\\')
-            && window.get(at + 7) == Some(&b'u');
-        let low = if pair { hex4(at + 8) } else { None };
-        let (code, used) = match low {
-            Some(low) if (0xdc00..0xe000).contains(&low) => {
-                (0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00), 12)
-            }
-            _ => (high, 6),
-        };
-        char::from_u32(code).map(|c| (c, used))
-    };
-    let cut_from = window.len().saturating_sub(LONGEST_ESCAPE - 1);
-    let mut tail = window.len();
-    let mut settled = None;
-    while let Some(&byte) = window.get(i) {
-        let token = starts.len();
-        starts.push(i);
-        if byte == b'\\' && i >= cut_from && settled.is_none() {
-            tail = i;
-            settled = Some(out.len());
-        }
-        let before = out.len();
-        let next = window.get(i + 1).copied();
-        let simple = match (byte, next) {
-            (b'\\', Some(b'"')) => Some(b'"'),
-            (b'\\', Some(b'\\')) => Some(b'\\'),
-            (b'\\', Some(b'/')) => Some(b'/'),
-            (b'\\', Some(b'b')) => Some(0x08),
-            (b'\\', Some(b'f')) => Some(0x0c),
-            (b'\\', Some(b'n')) => Some(b'\n'),
-            (b'\\', Some(b'r')) => Some(b'\r'),
-            (b'\\', Some(b't')) => Some(b'\t'),
-            _ => None,
-        };
-        let mut len = 1;
-        if let Some(decoded) = simple {
-            out.push(decoded);
-            len = 2;
-        } else if byte == b'\\'
-            && next == Some(b'u')
-            && let Some((c, used)) = unicode(i)
-        {
-            let mut utf8 = [0u8; 4];
-            out.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
-            len = used;
-        } else {
-            out.push(byte);
-        }
-        owner.resize(owner.len() + (out.len() - before), token);
-        i += len;
-    }
-    starts.push(window.len());
-    let settled = settled.unwrap_or(out.len());
-    View {
-        bytes: out,
-        starts,
-        owner,
-        settled,
-        settled_raw: tail,
-        raw_len: window.len(),
-    }
-}
-
 /// The reflection search over a response that arrives in parts (a streamed body, the
-/// messages of a WebSocket): each part is searched together with the last `n - 1` bytes
-/// before it, where `n` is the longest form of any secret the search knows (its encodings,
-/// and its JSON-escaped form at six bytes per byte), and those bytes are held back until the
-/// next part or the end. A secret split across parts is therefore found before any byte of
-/// it is released.
+/// messages of a WebSocket): the search of a whole response, of each part together with the
+/// end of the bytes before it. A secret split across parts is found before any byte of it is
+/// released.
 ///
-/// The search finds every needle of the whole-response check (secret fields raw and in
-/// base64, percent, JSON and hex forms; rendered values; captured secrets) in the bytes as
-/// they are, with JSON escapes decoded, percent-decoded and (hex) in any case. Captured
-/// secrets are not redacted in a stream: one stops it.
+/// What is held back is as much as a secret could need that more bytes complete: the bytes the
+/// last `n - 1` bytes of each view come from, where `n` is the length of the longest form of a
+/// secret. So it depends on the escapes in the response and on how long the secrets are, never
+/// on what they are: a caller who has a guess echoed learns nothing from what is held back.
+/// Captured secrets are not redacted in a stream: one stops it.
 pub struct Scrubber {
     search: Search,
-    hold: usize,
     tail: Bytes,
 }
 
@@ -672,20 +478,17 @@ impl Scrubber {
     }
 
     fn with_search(search: Search) -> Self {
-        let hold = search.hold();
         Self {
             search,
-            hold,
             tail: Zeroizing::new(Vec::new()),
         }
     }
 
-    /// A scrubber that searches for these byte strings (as they are and with JSON escapes
-    /// decoded).
+    /// A scrubber that searches for these byte strings.
     pub fn with_needles(needles: Vec<Zeroizing<Vec<u8>>>) -> Self {
         let mut search = Search::default();
         for needle in needles {
-            push_new(&mut search.exact, needle);
+            search.add(&needle);
         }
         Self::with_search(search)
     }
@@ -698,44 +501,32 @@ impl Scrubber {
         Ok(Self::with_search(search))
     }
 
-    /// How many bytes are held back at most (`n - 1`), less one escape.
+    /// How many bytes of a text without escapes are held back.
     pub fn hold(&self) -> usize {
-        self.hold
+        self.search.longest().saturating_sub(1)
     }
 
     /// Searches `chunk` with the bytes held back before it, and releases what can no longer
     /// be part of a secret. Fails with [`Error::Reflection`] when a secret is found; nothing
     /// of the window is released then.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        let mut window = Zeroizing::new(Vec::with_capacity(self.tail.len() + chunk.len()));
-        window.extend_from_slice(&self.tail);
-        window.extend_from_slice(chunk);
-        self.tail.zeroize();
         if self.search.is_empty() {
-            return Ok(window);
+            return Ok(Zeroizing::new(chunk.to_vec()));
         }
-        let decoded = unescape(&window);
-        let found = self.search.found_exact(&window)
-            || self.search.found_exact(&decoded.bytes)
-            || self.search.found_encoded(&window);
-        if found {
-            window.zeroize();
-            return Err(Error::Reflection);
+        let mut released = Zeroizing::new(Vec::with_capacity(self.tail.len() + chunk.len()));
+        for piece in chunk.chunks(PIECE) {
+            let mut window = Zeroizing::new(Vec::with_capacity(self.tail.len() + piece.len()));
+            window.extend_from_slice(&self.tail);
+            window.extend_from_slice(piece);
+            self.tail = Zeroizing::new(Vec::new());
+            let views = View::all(&window);
+            if views.iter().any(|view| self.search.found_in(&view.bytes)) {
+                return Err(Error::Reflection);
+            }
+            let cut = view::cut_before(&views, None, self.search.longest());
+            released.extend_from_slice(window.get(..cut).unwrap_or_default());
+            self.tail = Zeroizing::new(window.get(cut..).unwrap_or_default().to_vec());
         }
-        let target = window.len().saturating_sub(self.hold);
-        // The cut is at the start of a token, so the bytes held back start where the decoding
-        // of the next window is in step with this one. (A percent escape cut there only ever
-        // precedes a form that starts after the cut, which the next window reads whole.)
-        let cut = decoded
-            .starts
-            .iter()
-            .rev()
-            .find(|s| **s <= target)
-            .copied()
-            .unwrap_or(0);
-        drop(decoded);
-        let released = Zeroizing::new(window.get(..cut).unwrap_or_default().to_vec());
-        self.tail = Zeroizing::new(window.get(cut..).unwrap_or_default().to_vec());
         Ok(released)
     }
 
@@ -754,11 +545,7 @@ impl Scrubber {
 
     /// Searches for one more value from now on (a frame template rendered a secret).
     pub(crate) fn add(&mut self, needle: Zeroizing<Vec<u8>>) {
-        if needle.is_empty() || self.search.exact.contains(&needle) {
-            return;
-        }
-        self.hold = self.hold.max(hold_for(needle.len()));
-        self.search.exact.push(needle);
+        self.search.add(&needle);
     }
 }
 
@@ -867,7 +654,7 @@ mod tests {
         }
         out.extend_from_slice(&s.finish());
         assert_eq!(out, text);
-        assert_eq!(s.hold(), 6 * 32 - 1);
+        assert_eq!(s.hold(), 32 - 1);
     }
 
     #[test]
@@ -1052,5 +839,323 @@ mod tests {
         let found = escaped_strings(text.as_bytes());
         let texts: Vec<&[u8]> = found.iter().map(|(_, _, t)| t.as_slice()).collect();
         assert_eq!(texts, [&b"b\"c"[..], b"A"]);
+    }
+
+    fn percent_all(text: &[u8]) -> Vec<u8> {
+        text.iter()
+            .flat_map(|b| format!("%{b:02X}").into_bytes())
+            .collect()
+    }
+
+    /// Escaped as an HTML writer does, with `reference` for the characters it must escape.
+    fn html(text: &[u8], reference: fn(u8) -> String) -> Vec<u8> {
+        text.iter()
+            .flat_map(|&b| match b {
+                b'&' | b'<' | b'>' | b'"' | b'\'' | b'=' | b'/' => reference(b).into_bytes(),
+                b => vec![b],
+            })
+            .collect()
+    }
+
+    fn named(b: u8) -> String {
+        match b {
+            b'&' => "&amp;".into(),
+            b'<' => "&lt;".into(),
+            b'>' => "&gt;".into(),
+            b'"' => "&quot;".into(),
+            b'\'' => "&apos;".into(),
+            b => format!("&#{b};"),
+        }
+    }
+
+    fn numbered(b: u8) -> String {
+        format!("&#x{b:02X};")
+    }
+
+    /// A field with a character of every kind an encoder escapes, spaces at its ends and a
+    /// character outside ASCII.
+    const LAYERED: &[u8] = b" s3cr3t&T0K'EN/+=\"\\v\xc3\xa9 x<y ";
+
+    /// What a server may make of [`LAYERED`] with more than one encoder, or with one the
+    /// single forms leave out.
+    fn layered_forms() -> Vec<(&'static str, Vec<u8>)> {
+        use base64::engine::general_purpose::STANDARD;
+        let json = |text: &[u8]| json_escape(text).to_vec();
+        let once = |text: &[u8]| pct(text).to_vec();
+        let core = trimmed(LAYERED);
+        let blob = STANDARD.encode([b"user:", LAYERED].concat()).into_bytes();
+        vec![
+            ("percent twice", once(&once(LAYERED))),
+            ("percent three times", once(&once(&once(LAYERED)))),
+            ("JSON in JSON", json(&json(LAYERED))),
+            ("JSON in JSON in JSON", json(&json(&json(LAYERED)))),
+            ("HTML, named", html(LAYERED, named)),
+            ("HTML, numbered", html(LAYERED, numbered)),
+            ("HTML twice", html(&html(LAYERED, named), named)),
+            ("HTML in JSON", json(&html(LAYERED, numbered))),
+            ("a URL in HTML in JSON", json(&html(&once(LAYERED), named))),
+            ("JSON in a URL", percent_all(&json(LAYERED))),
+            ("base64 in a URL", percent_all(&blob)),
+            ("base64 with \\/", slashed(&blob).to_vec()),
+            ("hex in a URL", percent_all(&hex(LAYERED))),
+            ("without the spaces around it", core.to_vec()),
+            (
+                "base64 without the spaces",
+                STANDARD.encode(core).into_bytes(),
+            ),
+            ("read as ISO 8859-1", latin1(LAYERED).to_vec()),
+            ("read as ISO 8859-1, in JSON", json(&latin1(LAYERED))),
+        ]
+    }
+
+    #[test]
+    fn a_secret_under_layers_of_escapes_is_found_whole_and_split() {
+        let mut missed = Vec::new();
+        for (name, written) in layered_forms() {
+            let mut stream = b"data: {\"a\":\"".to_vec();
+            let start = stream.len();
+            stream.extend_from_slice(&written);
+            stream.extend_from_slice(b"\"}\n\n");
+            let policy = Policy {
+                item: None,
+                fields: vec![crate::policy::FieldSpec::secret("key")],
+                callers: vec![],
+                operations: vec![],
+            };
+            let mut fields = Fields::new();
+            fields.insert("key", LAYERED.to_vec()).unwrap();
+            let secrets = Secrets {
+                policy: &policy,
+                fields: &fields,
+                captured: &[],
+                rendered: &[],
+            };
+            if check(&stream, &secrets) != Err(Error::Reflection) {
+                missed.push(name.to_string());
+                continue;
+            }
+            for split in 1..written.len() {
+                let mut s = Scrubber::for_secret(LAYERED).unwrap();
+                let caught = match s.push(&stream[..start + split]) {
+                    Err(_) => true,
+                    Ok(released) => {
+                        assert!(
+                            released.len() <= start,
+                            "{name}: released into it at {split}"
+                        );
+                        s.push(&stream[start + split..]).is_err()
+                    }
+                };
+                if !caught {
+                    missed.push(format!("{name}, split at {split}"));
+                    break;
+                }
+            }
+        }
+        assert!(missed.is_empty(), "not found: {missed:#?}");
+    }
+
+    /// Numbers that look random, the same in each run.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize % n
+        }
+    }
+
+    /// `text` after an encoder that escapes what it must and, at random, more.
+    fn encoded_at_random(text: &[u8], numbers: &mut Numbers) -> Vec<u8> {
+        let kind = view::Kind::ALL[numbers.below(3)];
+        let more = numbers.below(4);
+        let mut out = Vec::new();
+        for c in String::from_utf8(text.to_vec()).unwrap().chars() {
+            let must = match kind {
+                view::Kind::Percent => c == '%' || c == ' ' || !c.is_ascii(),
+                view::Kind::Json => c == '"' || c == '\\' || c.is_control(),
+                view::Kind::Reference => c == '&' || c == '<' || c == '"',
+            };
+            let mut utf8 = [0; 4];
+            let raw = c.encode_utf8(&mut utf8).as_bytes();
+            if !must && numbers.below(4) >= more {
+                out.extend_from_slice(raw);
+                continue;
+            }
+            match kind {
+                view::Kind::Percent => out.extend_from_slice(&percent_all(raw)),
+                view::Kind::Json => {
+                    for unit in c.encode_utf16(&mut [0; 2]) {
+                        out.extend_from_slice(format!("\\u{unit:04x}").as_bytes());
+                    }
+                }
+                view::Kind::Reference => {
+                    out.extend_from_slice(format!("&#{};", u32::from(c)).as_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_secret_under_any_three_encoders_is_found_in_any_pieces() {
+        const PARTS: [&str; 16] = [
+            "a",
+            "Z",
+            "0",
+            "f",
+            "%",
+            "4",
+            "1",
+            "\\",
+            "n",
+            "u",
+            "&",
+            "#",
+            ";",
+            " ",
+            "\u{e9}",
+            "\u{1f600}",
+        ];
+        let mut numbers = Numbers(0x9e37_79b9_7f4a_7c15);
+        for round in 0..4_000 {
+            let len = 4 + numbers.below(20);
+            // Its ends are plain: what stands around it cannot join them into an escape.
+            let inner: String = (0..len)
+                .map(|_| PARTS[numbers.below(PARTS.len())])
+                .collect();
+            let secret = format!("K-{inner}-K").into_bytes();
+            let mut written = secret.clone();
+            for _ in 0..numbers.below(4) {
+                written = encoded_at_random(&written, &mut numbers);
+            }
+            let mut stream = b"x %5C\\\\ &amp; ".to_vec();
+            let start = stream.len();
+            stream.extend_from_slice(&written);
+            stream.extend_from_slice(b" y");
+            let step = 1 + numbers.below(stream.len());
+            let mut s = Scrubber::for_secret(&secret).unwrap();
+            let mut released = 0;
+            let mut caught = false;
+            for piece in stream.chunks(step) {
+                match s.push(piece) {
+                    Ok(out) => released += out.len(),
+                    Err(_) => {
+                        caught = true;
+                        break;
+                    }
+                }
+            }
+            let shown = String::from_utf8_lossy(&stream);
+            assert!(caught, "round {round}, in steps of {step}: {shown}");
+            assert!(released <= start, "round {round}: released into {shown}");
+        }
+    }
+
+    #[test]
+    fn what_a_stream_holds_back_tells_nothing_of_the_secret() {
+        // The caller has a guess echoed: the right one and a wrong one look alike.
+        let secret = b"0123456789abcdef";
+        type Encoder = fn(&[u8]) -> Vec<u8>;
+        let encoders: [Encoder; 5] = [
+            <[u8]>::to_vec,
+            percent_all,
+            u_escaped,
+            |t| hex(t).to_vec(),
+            |t| percent_all(&u_escaped(t)),
+        ];
+        for encode in encoders {
+            for len in 1..secret.len() {
+                let released = |guess: &[u8]| {
+                    let mut s = Scrubber::for_secret(secret).unwrap();
+                    let mut text = vec![b'.'; 2000];
+                    text.extend_from_slice(&encode(guess));
+                    s.push(&text).unwrap().len()
+                };
+                let right = &secret[..len];
+                let mut wrong = right.to_vec();
+                wrong[len - 1] = b'!';
+                // The same kinds of bytes, so the same number of escapes.
+                assert_eq!(released(right), released(&wrong));
+            }
+        }
+    }
+
+    #[test]
+    fn streams_full_of_escapes_come_out_whole() {
+        let mut text = Vec::new();
+        for i in 0..400u32 {
+            text.extend_from_slice(
+                format!(
+                    "{i} %25%2{} \\\\\\\\u00e9 &amp;#x4{};&#60 %C3%A9\\",
+                    i % 10,
+                    i % 10
+                )
+                .as_bytes(),
+            );
+        }
+        for step in [1, 2, 3, 7, 64, 1000] {
+            let mut s = Scrubber::for_secret(LAYERED).unwrap();
+            let mut out = Vec::new();
+            for chunk in text.chunks(step) {
+                out.extend_from_slice(&s.push(chunk).unwrap());
+            }
+            out.extend_from_slice(&s.finish());
+            assert_eq!(out, text, "in steps of {step}");
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement: cargo test --release -p engine --lib reflection -- --ignored --nocapture"]
+    fn how_fast_a_response_is_searched() {
+        let plain: Vec<u8> = (0..60_000u32)
+            .flat_map(|i| format!("{{\"id\":{i},\"n\":\"x y\"}}\n").into_bytes())
+            .collect();
+        let escaped: Vec<u8> = (0..60_000u32)
+            .flat_map(|i| format!("{{\\\"id\\\":{i},%22n%22}}\n").into_bytes())
+            .collect();
+        let secret: Vec<u8> = (0..40u8).map(|i| b'A' + i % 26).collect();
+        // Every kind of escape in every order: what a server that wants to cost time sends.
+        let mut worst = Vec::new();
+        for a in ["%25", "\\\\", "&amp;"] {
+            for b in ["%25", "\\\\", "&amp;"] {
+                worst.extend_from_slice(format!("{a}5c{b}23{a}amp;").as_bytes());
+            }
+        }
+        let worst = worst.repeat(2_000_000 / worst.len());
+        for (name, text) in [("plain", &plain), ("escaped", &escaped), ("worst", &worst)] {
+            let rate =
+                |start: std::time::Instant| text.len() as f64 / 1e6 / start.elapsed().as_secs_f64();
+            let policy = Policy {
+                item: None,
+                fields: vec![crate::policy::FieldSpec::secret("key")],
+                callers: vec![],
+                operations: vec![],
+            };
+            let mut fields = Fields::new();
+            fields.insert("key", secret.clone()).unwrap();
+            let secrets = Secrets {
+                policy: &policy,
+                fields: &fields,
+                captured: &[],
+                rendered: &[],
+            };
+            let start = std::time::Instant::now();
+            for _ in 0..20 {
+                check(text, &secrets).unwrap();
+            }
+            let whole = rate(start) * 20.0;
+            for step in [100, 4096] {
+                let mut s = Scrubber::for_secret(&secret).unwrap();
+                let start = std::time::Instant::now();
+                for chunk in text.chunks(step) {
+                    s.push(chunk).unwrap();
+                }
+                println!("{name}: stream in {step}: {:.0} MB/s", rate(start));
+            }
+            println!("{name}: whole {whole:.0} MB/s");
+        }
     }
 }

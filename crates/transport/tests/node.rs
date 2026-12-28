@@ -119,6 +119,7 @@ fn a_node_sends_through_tls_and_hands_back_the_response() {
                     record_id: "github".into(),
                     generation: record.generation,
                 }],
+                nodes: 1,
             },
         )
         .unwrap();

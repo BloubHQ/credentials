@@ -221,6 +221,37 @@ pub struct Authorization {
         with = "crate::encoding::b64_option_array"
     )]
     pub delegation: Option<[u8; 16]>,
+    /// Names the call for its caller: a node that ran a call of this caller on this owner
+    /// with this key does not run another, but answers it as it answered the first. Absent
+    /// when each call the node takes is to run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+/// What a caller may add to a call.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CallTerms<'a> {
+    /// [`Authorization::delegation`].
+    pub delegation: Option<[u8; 16]>,
+    /// [`Authorization::idempotency_key`]: 1 to [`MAX_IDEMPOTENCY_KEY`] visible ASCII
+    /// characters.
+    pub idempotency_key: Option<&'a str>,
+}
+
+/// The longest idempotency key, in characters.
+pub const MAX_IDEMPOTENCY_KEY: usize = 128;
+
+/// Checks the form of an idempotency key.
+pub(crate) fn check_idempotency_key(key: &str) -> Result<()> {
+    if key.is_empty()
+        || key.len() > MAX_IDEMPOTENCY_KEY
+        || !key.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(Error::CallerInvalid {
+            rule: "an idempotency key is 1 to 128 visible ASCII characters",
+        });
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -241,6 +272,8 @@ struct Body<'a> {
         with = "crate::encoding::b64_option_array"
     )]
     delegation: Option<[u8; 16]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idempotency_key: Option<&'a str>,
 }
 
 /// What an authorization is about.
@@ -266,6 +299,7 @@ impl Authorization {
                 time_ms: self.time_ms,
                 nonce: self.nonce,
                 delegation: self.delegation,
+                idempotency_key: self.idempotency_key.as_deref(),
             },
         )
     }
@@ -301,13 +335,14 @@ impl CallerKey {
         payload: &Payload<'_>,
         time_ms: u64,
     ) -> Result<Authorization> {
-        self.authorize_as(caller, node, record, operation, payload, time_ms, None)
+        let terms = CallTerms::default();
+        self.authorize_with(caller, node, record, operation, payload, time_ms, terms)
     }
 
-    /// [`CallerKey::authorize`] for a caller of a delegated policy: the call runs under the
-    /// delegation `delegation` of the record's owner, and the signature covers its id.
+    /// [`CallerKey::authorize`] with `terms`, which the signature covers: the delegation the
+    /// call runs under, and its idempotency key.
     #[allow(clippy::too_many_arguments)]
-    pub fn authorize_as(
+    pub fn authorize_with(
         &self,
         caller: &str,
         node: &NodePublicKey,
@@ -315,8 +350,11 @@ impl CallerKey {
         operation: &str,
         payload: &Payload<'_>,
         time_ms: u64,
-        delegation: Option<[u8; 16]>,
+        terms: CallTerms<'_>,
     ) -> Result<Authorization> {
+        if let Some(key) = terms.idempotency_key {
+            check_idempotency_key(key)?;
+        }
         let mut nonce = [0u8; 16];
         UnwrapErr(SysRng).fill_bytes(&mut nonce);
         let mut auth = Authorization {
@@ -324,7 +362,8 @@ impl CallerKey {
             time_ms,
             nonce,
             signature: [0; 64],
-            delegation,
+            delegation: terms.delegation,
+            idempotency_key: terms.idempotency_key.map(str::to_string),
         };
         let call = Call {
             node,

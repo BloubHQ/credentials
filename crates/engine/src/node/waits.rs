@@ -4,8 +4,8 @@
 
 use super::park::{Given, LIMITS, Parked, SPEND, Saved, Wait};
 use super::{
-    Captured, Clock, Error, Event, Fields, Flow, MAX_FUTURE_MS, MAX_SKEW_MS, Node, Output, Payload,
-    Record, Result, Run, State, Step, Transport,
+    Captured, CheckedCall, Claim, Clock, Error, Event, Fields, Flow, MAX_FUTURE_MS, MAX_SKEW_MS,
+    Node, Output, Payload, Record, Result, Run, State, Step, Transport,
 };
 use crate::approval::{Amount, Approval, ApprovalSummary, MAX_APPROVAL_MS, MAX_LINE, MAX_LINES};
 use crate::item::Origin;
@@ -242,6 +242,15 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         self.lock().map_or(0, |mut state| state.parked.len(now))
     }
 
+    /// [`Node::waiting`] and the operations that run now and may come to wait: what a node that
+    /// is [closed](Node::close) still has to finish. An operation that just began to wait may
+    /// count twice for a moment.
+    pub fn unfinished(&self) -> usize {
+        // The running ones first: one that begins to wait meanwhile is then seen there.
+        let running = self.holds.held();
+        running.saturating_add(self.waiting())
+    }
+
     /// The owner's approval and the spending limits, before the operation sends anything. A
     /// payment within the limits is counted here, under the same lock as the check, so
     /// payments made at once cannot each fit a limit they exceed together.
@@ -290,11 +299,12 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         };
         if let Some(spend) = &spend {
             let mut state = self.lock()?;
+            let nodes = state.nodes(&run.record.owner);
             let verdict = state
                 .limits
                 .entry((run.record.owner.clone(), run.record.id.clone()))
                 .or_default()
-                .verdict(spend, now);
+                .verdict(spend, nodes, now);
             match verdict {
                 Verdict::Within if !approval => {
                     count(
@@ -461,6 +471,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
 
     /// Goes on with the operation that waits under `id`, for the caller that started it, on
     /// the record it was left with. While it still waits, the caller is told again.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resume<T: Transport>(
         &self,
         record: &Record,
@@ -469,17 +480,25 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         id: &[u8; 16],
         transport: &mut T,
         updated: &mut Option<Record>,
+        claimed: &mut Option<Claim>,
     ) -> Result<Output> {
         let now = self.now()?;
         let delegated = self.delegation_of(record, auth, name, &Payload::Resume(id))?;
-        let (policy, operation, checked) = self.check_call(
+        let checked = self.check_call(
             record,
             delegated.as_deref(),
             name,
             auth,
             &Payload::Resume(id),
             now,
+            updated,
+            claimed,
         )?;
+        let (policy, operation, checked) = match checked {
+            CheckedCall::Runs(policy, operation, checked) => (policy, operation, checked),
+            CheckedCall::Repeats(output) => return Ok(output),
+        };
+        let _running = self.calls.take(&record.owner)?;
         // A protocol connection or a browser is open for the whole call: the call that goes
         // on takes one of the bounded slots, as the one that started it did. Taken before the
         // waiting operation is, so a full node leaves it waiting.
@@ -552,6 +571,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 last: saved.last,
                 log_seqs: saved.log_seqs,
                 reserved: Some(reserved),
+                claim: checked.claim,
             },
             None => {
                 let fields = self.open(record, &user_key)?;
@@ -572,6 +592,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                     last: None,
                     log_seqs: Vec::new(),
                     reserved: Some(reserved),
+                    claim: checked.claim,
                 }
             }
         };
@@ -752,6 +773,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 last: None,
                 log_seqs: Vec::new(),
                 reserved: None,
+                claim: run.claim.clone(),
             };
             let flow = self.run_https(&mut nested, None, transport, updated);
             run.fields = core::mem::replace(&mut nested.fields, Fields::new());
@@ -772,6 +794,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     pub fn answer(&self, sealed: &SealedAnswer) -> Result<()> {
         let opened = sealed.open(&self.seal, &self.public)?;
         let now = self.now()?;
+        self.heed_devices(&opened.owner, now)?;
         let mut state = self.lock()?;
         if !state.devices(&opened.owner).contains(&opened.device) {
             return Err(Error::GrantDenied);
@@ -833,6 +856,14 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     /// device of the owner over exactly the summary this node built, while it is open.
     pub fn approve(&self, approval: &Approval) -> Result<()> {
         let now = self.now()?;
+        let owner = self
+            .lock()?
+            .parked
+            .get_mut(&approval.id, now)
+            .map(|p| p.owner.clone());
+        if let Some(owner) = owner {
+            self.heed_devices(&owner, now)?;
+        }
         let mut state = self.lock()?;
         let summary = match state.parked.get_mut(&approval.id, now).map(|p| &p.wait) {
             Some(Wait::Approval {
@@ -878,6 +909,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         limits.validate()?;
         let now = self.now()?;
         let (owner, record_id) = (limits.owner.as_str(), limits.record_id.as_str());
+        self.heed_devices(owner, now)?;
         let mut state = self.lock()?;
         state.grant_of(owner, now)?;
         if !state.devices(owner).contains(&limits.device) {

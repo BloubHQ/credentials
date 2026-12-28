@@ -5,7 +5,130 @@ before 1.0, minor versions may break formats and APIs.
 
 ## Unreleased
 
+### Added
+
+- Calls that run at most once (#69): `Authorization::idempotency_key`, signed with the call
+  (`CallerKey::sign_call_with`, `sign_idempotent_call` in the client, `credentials call
+  --idempotency-key`). A repeat under the same key gets the answer of the first run, and the
+  record it sealed, without running again; `call_in_progress` while the first runs;
+  `call_repeated` when it ran and its answer is gone; `idempotency_mismatch` when it asks for
+  something else. The key is in the `use`, `stream` and `derive` entries, so a restored node
+  refuses a repeat, and moves to a successor. Kept one hour, 10,000 per owner. Calls without a
+  key, and their entries, keep their bytes.
+- A log the operator cannot delete: `credentials host --log-bucket <region>/<account>/<bucket>`
+  has the enclave store every entry in Amazon S3 under Object Lock (compliance mode, 365 days)
+  before the act (new crate `lockedlog`). TLS ends in the enclave; the bucket is part of the
+  attested identity (`NodeIdentity::log_bucket`, absent without a bucket, so identities and
+  report data of other nodes do not change); owners check it with `credentials grant
+  --log-bucket`, `credentials attest --log-bucket` or `VerifiedNode::keeps_log_in`; a node does
+  not hand over to one that logs elsewhere. Not run against S3 or on Nitro hardware yet.
+- Owners read their entries without the node: `log::OwnerCopy`, the owner's log key sealed to
+  its user key (`LogSink::put_owner_copy`), and `credentials verify --user-key --owner-copy`.
+
+- A standby (`docs/operations.md`, "A standby"): an enclave of the same image on another
+  instance that takes the place of a node that died, with its keys, so owners grant nothing
+  again and callers sign as before. Limits, revocations, floors and idempotency keys go on.
+  `credentials host --standby-of HOST:PORT` (`--standby-after`, 15 s by default),
+  `credentials standby admit` and `credentials standby take-place`. Needs a log bucket: a node
+  writes an entry only where there is none, and once it has a standby it confirms nothing after
+  another node began a term (`terms/`, locked). `engine::node::{Seat, MAX_STANDBYS}`,
+  `Node::{admit_standby, take_seat, follow, take_place}`, `lockedlog::{Follower, TERM_WAIT}`,
+  `continuity::wire::{Standby, admit, take_place}`; log entries `standby` and `took_place`. The
+  role of the instance now also needs `s3:GetObjectVersion` on `nodes/*`. Not run against S3 or
+  on Nitro hardware yet.
+- One revocation for every node: nodes that share a log bucket share revocations and withdrawn
+  devices (`engine::stops`, `Node::with_stops`, `lockedlog::Stops`). A node asks the bucket
+  before each use of a key and before it takes the word of a device, and does neither while
+  the bucket cannot be read. New error `owner_changed` (409): send the call again. `grant`,
+  `retire` and `revoke` entries say how (`stops`, `by`, `stop`). The role of the instance now
+  also needs `s3:ListBucketVersions`, and to write under `stops/`.
+- A first grant by a signed release: releases publish `measurements.sigstore.json`, and
+  `client::verify_release` (`verifyRelease`), `credentials attest` and `credentials grant`
+  (`--measurements-bundle`, `--minimum-release`) accept only measurements the release workflow
+  signed at their tag and Rekor logged, of a release that is not older than the owner says.
+  Before, only a hand-over was checked so. New client error `release_refused`.
+- `credentials serve --log-bucket` (with `--log-credentials`): the log goes to S3 under Object
+  Lock before each act, as for `credentials host`, and an older copy of the log file no longer
+  makes a restarted node forget revocations, floors and limits (#147): at start it adds the
+  entries only the bucket holds, and does not start when the bucket cannot be read or
+  disagrees. `lockedlog::resume`, `ObjectHistory`.
+- Limits over several nodes (#74): `GrantTerms::one_of` (`credentials grant --nodes`,
+  `client::grant_as_one_of`, `grantAsOneOf`) says to how many nodes the owner grants, and each
+  enforces its part of the limits of callers and of the spending per day and 30 days.
+  `client::regrant` takes `nodes`. Grants to one node are signed as before.
+- An address per node (#74): the server answers under `/node/<its key>/` too, and 421
+  (`other_node`) under the key of another, so a proxy can choose the node by the path. Routing
+  and the two shapes of a deployment are in `docs/operations.md`.
+- A node hands over to a node of its own image without a successor statement, and to one on
+  another instance (#71): `credentials hand-over --to HOST:PORT`, `--listen` on the other
+  side; `--statement` and `--bundle` are optional. `continuity`: the statement arguments are
+  `Option`, `protocol::same_image_statement`; `host::hand_over` takes a `To`;
+  `attest::stated_measurement`; `Node::may_take_over`. A successor that is not new is refused
+  before the predecessor stops, no longer after. The log format is unchanged.
+- Stopping without cutting a call (#71): on SIGTERM or SIGINT `credentials serve` and
+  `credentials host` take no new request (503, `draining`), answer those that run and exit, 0
+  when nothing was cut; `--drain-timeout`, 130 s by default. `Server::drain`,
+  `host::clients::Drain`; `host::run` takes what waits for the stop. A second signal ends them
+  at once. Unix only. The runbook is `docs/operations.md`.
+- Limits of the host by client address (#69): `credentials host --max-per-client`, and
+  `--proxy-protocol` to read the address a load balancer states (versions 1 and 2).
+
+- A second signature for releases, by a key kept away from GitHub: `credentials release approve`
+  has `ssh-keygen` sign the measurements of a release that its workflow signed. When a public key
+  is in `crates/continuity/trust/release_keys`, nodes, `client::verify_release`,
+  `client::verify_successor`, `credentials grant`, `attest` and `hand-over` (`--approval`) refuse
+  a release without it (`not_approved`), and the workflow leaves the release a draft. There is no
+  key yet, so nothing asks for it. **Breaking:** the two functions of the client take `approval`
+  after `bundle`. How to use it: `docs/operations.md`.
+
+### Fixed
+
+- A write of log entries whose answer was lost is read back with a listing every S3 server
+  takes. MinIO refused the one before (501), so the node took no act until it was started again.
+  Found by the first run against an S3 server: `crates/lockedlog/tests/minio.rs`, with MinIO on
+  one machine. Amazon S3 itself is still not tested.
+
 ### Changed
+
+- One owner makes at most 200 calls and log entries per second in the long run, five minutes of
+  it at once (`credentials serve --owner-entries`, `Shares::entries`); past it a new call is
+  answered 429 (`rate_limited`). What a device signs is never refused for it. Before, an owner
+  with ten callers could fill the cache of recent calls and so stop every owner of the node.
+- A planned stop no longer cuts an owner who is at a code or an approval: the node starts
+  nothing new (503, `draining`) and finishes what waits. `credentials serve` does so on
+  SIGTERM; `credentials drain --cid` for an enclave, before a hand-over or its end.
+  `Node::close`, `Node::unfinished`, `Error::Closing`, `continuity::wire::close`.
+- A call waits for a free transport only when a caller of the owner signed it, and the calls of
+  one owner that wait hold at most half of `--max-buffered` (429, `calls_full`). Before, calls
+  nobody had checked could fill that memory. `Node::wait`, `Shares::waiting`; `server::half`
+  takes the bytes too.
+- The search for secrets in a response decodes up to three layers of percent escapes, JSON
+  string escapes and HTML or XML character references, in any order, and finds a secret (or its
+  base64 or hex) under them; also a secret stripped of the spaces around it or read as ISO
+  8859-1. Of 17 such forms the search before missed 14. A stream holds back fewer bytes: one
+  less than the longest form, not six times that, where the response has no escapes.
+  `Scrubber::hold` says that number.
+- The clock of a node in an enclave takes three readings of the NSM for a correction and
+  refuses one that no other agrees with. Ten minutes after its last correction it tells no time,
+  and the node takes no act (`clock_before_epoch`); before, it ran on without end.
+- One owner no longer stops the others (#69): it runs at most half of the calls and keeps at
+  most half of the streams open (`Node::with_shares`, `server::Options::shares`, `credentials
+  serve --owner-threads --owner-streams`), past that `calls_full` or `streams_full` (429).
+  Before, four slow calls of one owner held every place. Browser fills, which may take
+  minutes, run in places of their own (`Options::fills`, 4).
+- Server: a call whose client closed the connection while the call waited for a place is not
+  run. The head of a request has 2 seconds (`http::HEAD_DEADLINE`) instead of 10.
+- **Breaking (API):** `CallerKey::authorize_as` is `authorize_with` and takes `CallTerms` (the
+  delegation and the idempotency key).
+- Engine: an act waits for the storage of its entry with the node's state unlocked
+  (`LogSink::write` returns a `Receipt`), so a sink can store the entries of acts that run
+  side by side together. Sinks that implement `append` only behave as before. Measured with
+  the locked log against a store that takes 40 ms per write: 64 acts side by side in 84 ms
+  with 2 writes; one write per act would take at least 2.56 s.
+- Server: one checkpoint covers every act that ended before it was signed; calls that wait for
+  the checkpoint of another no longer each store their own.
+  Measured with a checkpoint that takes 20 ms: 32 grants side by side, 32 checkpoints in
+  655 ms before, 2 in 42 ms now.
 
 - Enclave: the node's time comes from the NSM, not from the system clock of the enclave
   (`enclave::clock::TrustedClock`): read from an attestation document at boot, where a failure
