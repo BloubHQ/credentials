@@ -100,6 +100,7 @@ pub fn serve(config: &Config) -> Res<()> {
             max_body: config.max_body,
             max_buffered: config.max_buffered,
             streams: server::DEFAULT_STREAMS,
+            ..Options::default()
         },
         HeadFile(head_path(&config.log)),
     );

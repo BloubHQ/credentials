@@ -27,8 +27,8 @@ pub mod stream;
 
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use engine::Error;
 use engine::approval::Approval;
@@ -59,8 +59,12 @@ pub const DEFAULT_MAX_BUFFERED: usize = 8 * DEFAULT_MAX_BODY;
 /// Most connections open at once by default; beyond it the server answers 503.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 
-/// Acts that run at once by default.
+/// Calls (`/call`) that run at once by default.
 pub const DEFAULT_THREADS: usize = 4;
+
+/// How long a call waits for a free transport by default. Past it the call is answered 503
+/// and was not run: it does not start long after its caller gave up and sent another.
+pub const DEFAULT_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Streaming calls (`/stream`) that run at once by default, each with its own transport.
 pub const DEFAULT_STREAMS: usize = 16;
@@ -102,8 +106,11 @@ impl Hooks for NoHooks {}
 /// Limits of the server.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
-    /// Acts that run at once, each with its own transport.
+    /// Calls that run at once, each with its own transport. The other acts (`/revoke`,
+    /// `/approve`, ...) send nothing, take no transport and never wait for one.
     pub threads: usize,
+    /// How long a call waits for a free transport before it is answered 503, not run.
+    pub queue_timeout: Duration,
     /// Most connections open at once; beyond it the server answers 503.
     pub max_connections: usize,
     /// Largest request body, in bytes.
@@ -120,6 +127,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             threads: DEFAULT_THREADS,
+            queue_timeout: DEFAULT_QUEUE_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_body: DEFAULT_MAX_BODY,
             max_buffered: DEFAULT_MAX_BUFFERED,
@@ -229,6 +237,7 @@ where
     ) -> Self {
         let options = Options {
             threads: options.threads.max(1),
+            queue_timeout: options.queue_timeout,
             max_connections: options.max_connections.max(1),
             max_body: options.max_body,
             max_buffered: options.max_buffered,
@@ -315,34 +324,29 @@ impl Drop for Slot {
     }
 }
 
-/// The transports of the acts in flight: an act takes one and gives it back, so at most
-/// `threads` acts run at once whatever the number of connections.
+/// The transports of the calls in flight: a call takes one and gives it back, so at most
+/// `threads` calls run at once whatever the number of connections.
 struct Pool<T> {
-    give: SyncSender<T>,
-    take: Mutex<Receiver<T>>,
+    free: Mutex<Vec<T>>,
+    given_back: Condvar,
 }
 
 impl<T> Pool<T> {
     fn new(transports: Vec<T>) -> Self {
-        let (give, take) = sync_channel(transports.len());
-        for transport in transports {
-            // The channel holds exactly as many, so this does not block.
-            let _ = give.try_send(transport);
-        }
         Self {
-            give,
-            take: Mutex::new(take),
+            free: Mutex::new(transports),
+            given_back: Condvar::new(),
         }
     }
 
-    /// The receiving end of the pool, or `None` once a panic poisoned its lock. Nothing is
-    /// recovered from a poisoned lock: the server refuses the act rather than reason about
-    /// what a panic left behind.
-    fn receiver(&self) -> Option<MutexGuard<'_, Receiver<T>>> {
-        match self.take.lock() {
+    /// The free transports, or `None` once a panic poisoned their lock. Nothing is recovered
+    /// from a poisoned lock: the server refuses the call rather than reason about what a
+    /// panic left behind.
+    fn free(&self) -> Option<MutexGuard<'_, Vec<T>>> {
+        match self.free.lock() {
             Ok(guard) => Some(guard),
             Err(_) => {
-                eprintln!("error: the transport pool was poisoned by a panic; acts are refused");
+                eprintln!("error: the transport pool was poisoned by a panic; calls are refused");
                 None
             }
         }
@@ -350,20 +354,26 @@ impl<T> Pool<T> {
 
     /// A free transport, without waiting.
     fn try_lease(&self) -> Option<Lease<'_, T>> {
-        let transport = self.receiver()?.try_recv().ok()?;
-        Some(Lease {
-            pool: self,
-            transport: Some(transport),
-        })
+        self.lease(Duration::ZERO)
     }
 
-    /// Waits for a free transport.
-    fn lease(&self) -> Option<Lease<'_, T>> {
-        let transport = self.receiver()?.recv().ok()?;
-        Some(Lease {
-            pool: self,
-            transport: Some(transport),
-        })
+    /// A free transport, waiting at most `wait` for one. The lock is not held while waiting.
+    fn lease(&self, wait: Duration) -> Option<Lease<'_, T>> {
+        let start = Instant::now();
+        let mut free = self.free()?;
+        loop {
+            if let Some(transport) = free.pop() {
+                return Some(Lease {
+                    pool: self,
+                    transport: Some(transport),
+                });
+            }
+            let left = wait.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return None;
+            }
+            free = self.given_back.wait_timeout(free, left).ok()?.0;
+        }
     }
 }
 
@@ -375,8 +385,11 @@ struct Lease<'a, T> {
 
 impl<T> Drop for Lease<'_, T> {
     fn drop(&mut self) {
-        if let Some(transport) = self.transport.take() {
-            let _ = self.pool.give.try_send(transport);
+        if let Some(transport) = self.transport.take()
+            && let Some(mut free) = self.pool.free()
+        {
+            free.push(transport);
+            self.pool.given_back.notify_one();
         }
     }
 }
@@ -547,36 +560,32 @@ impl<S: Sink, T: Transport> Shared<S, T> {
                 },
                 Err(e) => error_reply(500, e.to_string()),
             },
-            (
-                "POST",
-                "/grant" | "/revoke" | "/pin" | "/device/add" | "/device/retire" | "/call"
-                | "/answer" | "/approve" | "/limits" | "/delegate" | "/delegation/change",
-            ) => {
-                // Acts run on at most `threads` transports at once; reads of the identity and
-                // the checkpoint above never wait for them.
-                let Some(mut lease) = self.pool.lease() else {
-                    return error_reply(503, "the node is shutting down".into());
+            // What an owner's device signs takes no transport: a revocation runs at once while
+            // slow calls hold every transport.
+            ("POST", "/grant") => self.act(body, |n, g: &SealedGrant| n.grant(g)),
+            ("POST", "/revoke") => self.act(body, |n, r: &Revocation| n.revoke(r)),
+            ("POST", "/pin") => self.act(body, |n, p: &Pin| n.pin(p)),
+            ("POST", "/device/add") => self.act(body, |n, e: &Endorsement| n.add_device(e)),
+            ("POST", "/device/retire") => self.act(body, |n, r: &Retirement| n.retire_device(r)),
+            ("POST", "/answer") => self.act(body, |n, a: &SealedAnswer| n.answer(a)),
+            ("POST", "/approve") => self.act(body, |n, a: &Approval| n.approve(a)),
+            ("POST", "/limits") => self.act(body, |n, l: &SpendingLimits| n.set_limits(l)),
+            ("POST", "/delegate") => self.act(body, |n, d: &DelegationRequest| {
+                n.delegate(&d.delegation, &d.record)
+            }),
+            ("POST", "/delegation/change") => {
+                self.act(body, |n, c: &DelegationChange| n.change_delegation(c))
+            }
+            ("POST", "/call") => {
+                let mut lease = self.pool.lease(self.options.queue_timeout);
+                let Some(transport) = lease.as_mut().and_then(|l| l.transport.as_mut()) else {
+                    let reply = error_reply(
+                        503,
+                        "every transport is busy; the call was not run, try again later".into(),
+                    );
+                    return (reply.0, with(reply.1, "record", Value::Null));
                 };
-                let Some(transport) = lease.transport.as_mut() else {
-                    return error_reply(503, "no transport free".into());
-                };
-                match path {
-                    "/grant" => self.act(body, |n, g: &SealedGrant| n.grant(g)),
-                    "/revoke" => self.act(body, |n, r: &Revocation| n.revoke(r)),
-                    "/pin" => self.act(body, |n, p: &Pin| n.pin(p)),
-                    "/device/add" => self.act(body, |n, e: &Endorsement| n.add_device(e)),
-                    "/device/retire" => self.act(body, |n, r: &Retirement| n.retire_device(r)),
-                    "/answer" => self.act(body, |n, a: &SealedAnswer| n.answer(a)),
-                    "/approve" => self.act(body, |n, a: &Approval| n.approve(a)),
-                    "/limits" => self.act(body, |n, l: &SpendingLimits| n.set_limits(l)),
-                    "/delegate" => self.act(body, |n, d: &DelegationRequest| {
-                        n.delegate(&d.delegation, &d.record)
-                    }),
-                    "/delegation/change" => {
-                        self.act(body, |n, c: &DelegationChange| n.change_delegation(c))
-                    }
-                    _ => self.call(transport, body),
-                }
+                self.call(transport, body)
             }
             (
                 method,
@@ -880,12 +889,12 @@ mod tests {
     fn a_poisoned_pool_lends_no_transport() {
         let pool = Pool::new(vec![1u8, 2]);
         let poisoned = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = pool.take.lock().unwrap();
+            let _guard = pool.free.lock().unwrap();
             panic!("a panic while the pool is locked");
         }));
         assert!(poisoned.is_err());
         assert!(pool.try_lease().is_none());
-        assert!(pool.lease().is_none());
+        assert!(pool.lease(Duration::from_secs(1)).is_none());
     }
 
     #[test]
@@ -917,5 +926,90 @@ mod tests {
         assert!(body.to_string().contains("lost to a panic"));
         // No checkpoint of the lost state is signed either.
         assert_ne!(server.shared.route(&get("/checkpoint")).0, 200);
+    }
+
+    /// A slow `/call` holds every transport; what an owner sends to stop or steer the node
+    /// must not wait for it.
+    #[test]
+    fn owner_acts_do_not_wait_for_the_transports_of_calls() {
+        let server = server(NoHooks);
+        let shared = &server.shared;
+        let held: Vec<_> = (0..DEFAULT_THREADS)
+            .map(|_| shared.pool.try_lease().unwrap())
+            .collect();
+        assert!(shared.pool.try_lease().is_none());
+        for path in [
+            "/grant",
+            "/revoke",
+            "/pin",
+            "/device/add",
+            "/device/retire",
+            "/answer",
+            "/approve",
+            "/limits",
+            "/delegate",
+            "/delegation/change",
+        ] {
+            let (done, answer) = std::sync::mpsc::channel();
+            let shared = Arc::clone(shared);
+            std::thread::spawn(move || {
+                let request = Request {
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    body: b"{}".to_vec(),
+                };
+                let _ = done.send(shared.route(&request).0);
+            });
+            // `{}` is none of these acts: 400 shows the act was reached.
+            let status = answer.recv_timeout(std::time::Duration::from_secs(2));
+            assert_eq!(status, Ok(400), "{path} waited for a transport");
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn a_call_waits_for_a_transport_only_until_the_queue_timeout() {
+        let node = Node::new(NodeKey::generate(), TestSink::default(), SystemClock);
+        let options = Options {
+            threads: 1,
+            queue_timeout: Duration::from_millis(50),
+            ..Options::default()
+        };
+        let server = Server::new(node, || NoTransport, options, NoHooks);
+        let call = Request {
+            method: "POST".into(),
+            path: "/call".into(),
+            query: String::new(),
+            body: b"{}".to_vec(),
+        };
+        let held = server.shared.pool.try_lease().unwrap();
+        let (status, body) = server.shared.route(&call);
+        assert_eq!(status, 503);
+        assert!(body.to_string().contains("was not run"));
+        assert_eq!(body.get("record"), Some(&Value::Null));
+        // With the transport back the call is read (and `{}` is not one).
+        drop(held);
+        assert_eq!(server.shared.route(&call).0, 400);
+    }
+
+    #[test]
+    fn a_waiting_lease_gets_the_transport_given_back_and_does_not_block_others() {
+        let pool = Arc::new(Pool::new(vec![7u8]));
+        let held = pool.try_lease().unwrap();
+        let waiting = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                pool.lease(Duration::from_secs(30))
+                    .and_then(|mut lease| lease.transport.take())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        // A second taker is answered at once while the first still waits.
+        let start = Instant::now();
+        assert!(pool.try_lease().is_none());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(held);
+        assert_eq!(waiting.join().unwrap(), Some(7));
     }
 }
