@@ -1,0 +1,58 @@
+name: retry
+
+# Runs ci again when GitHub had no runner for a job: such a job ends as cancelled before its
+# first step, and nothing inside ci can start it again. A run with any other failure is left
+# as it is, so a test that fails now and then is not hidden.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    # At most three attempts in all.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # To start the jobs again.
+      actions: write
+      # To read why a job ended.
+      checks: read
+    steps:
+      # No checkout: this job can write, and must not run code of a pull request.
+      - name: Run the jobs without a runner again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EVENT: ${{ github.event.workflow_run.event }}
+        shell: bash
+        run: |
+          failed=$(gh api --paginate "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | "\(.id) \(.steps | length) \(.name)"')
+          if [ -z "$failed" ]; then
+            echo "No job failed."
+            exit 0
+          fi
+          while read -r id steps name; do
+            why=$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message')
+            if [ "$steps" -ne 0 ] || ! grep -q "was not acquired by Runner" <<<"$why"; then
+              echo "Not run again: $name failed for another reason."
+              exit 0
+            fi
+            echo "No runner: $name"
+          done <<<"$failed"
+          # ci cancels the older run of a pull request: an old one run again would end the new.
+          newest=$(gh api --method GET "repos/$REPO/actions/workflows/$WORKFLOW/runs" \
+            -f branch="$BRANCH" -f event="$EVENT" -f per_page=1 --jq '.workflow_runs[0].id')
+          if [ "$newest" != "$RUN" ]; then
+            echo "Not run again: there is a newer run."
+            exit 0
+          fi
+          gh run rerun "$RUN" --failed --repo "$REPO"
