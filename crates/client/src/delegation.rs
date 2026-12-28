@@ -13,17 +13,19 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use engine::call::Body;
+use engine::caller::CallTerms;
 use engine::delegation::{Change, DelegationRequest, DelegationTerms};
 use engine::policy::Policy;
 use engine::record::Record;
 
 use crate::attestation::{MAX_AGE_MS, VerifiedNode, identity};
+use crate::caller::sign;
 use crate::error::{ClientError, Result};
 use crate::keys;
 use crate::owner::to_json;
 use crate::time::now_ms;
 
-fn delegation_id(text: &str) -> Result<[u8; 16]> {
+pub(crate) fn delegation_id(text: &str) -> Result<[u8; 16]> {
     URL_SAFE_NO_PAD
         .decode(text.trim())
         .ok()
@@ -123,20 +125,18 @@ pub fn sign_delegated_call(
     body_json: String,
     delegation_id_b64: String,
 ) -> Result<String> {
-    let key = keys::caller_key(caller_key)?;
-    let node = identity(&identity_json)?;
-    let record: Record = serde_json::from_str(&record_json).map_err(ClientError::json("record"))?;
     let body: Body = serde_json::from_str(&body_json).map_err(ClientError::json("call body"))?;
-    let call = key
-        .sign_delegated_call_at(
-            &caller,
-            &node.log_key,
-            record,
-            &operation,
-            body,
-            now_ms(),
-            Some(delegation_id(&delegation_id_b64)?),
-        )
-        .map_err(ClientError::engine("cannot sign the call"))?;
-    to_json(&call)
+    let terms = CallTerms {
+        delegation: Some(delegation_id(&delegation_id_b64)?),
+        ..CallTerms::default()
+    };
+    sign(
+        caller_key,
+        &caller,
+        &identity_json,
+        &record_json,
+        &operation,
+        body,
+        terms,
+    )
 }

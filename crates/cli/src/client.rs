@@ -25,7 +25,7 @@ impl Reply {
     }
 
     /// `Ok` for a 2xx status, else the failure with the exit code of the status: refused
-    /// (400, 403, 404), rate limited (429), transport or log failure of the node (502, 503).
+    /// (400, 403, 404, 409), rate limited (429), transport or log failure of the node (502, 503).
     pub fn check(&self, url: &str) -> Res<()> {
         if self.is_success() {
             return Ok(());
@@ -36,7 +36,7 @@ impl Reply {
             .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
         let detail = error.map(|e| format!(": {e}")).unwrap_or_default();
         let (code, what) = match status {
-            400 | 403 | 404 => (exit::REFUSED, "refused by the node"),
+            400 | 403 | 404 | 409 => (exit::REFUSED, "refused by the node"),
             429 => (exit::RATE_LIMITED, "rate limited by the node"),
             502 | 503 => (exit::IO, "the node failed (transport or log)"),
             _ => (exit::OTHER, "the node answered with an error"),

@@ -13,7 +13,8 @@
 //! - The owner's device: [`grant`] (to a [`VerifiedNode`] only), [`revoke`],
 //!   [`endorse_device`], [`retire_device`], [`sign_policy`], [`seal_record`],
 //!   [`rewrap_record`], [`pin_record`].
-//! - An app that uses a record: [`sign_call`], [`sign_derive_call`], [`sign_describe_call`].
+//! - An app that uses a record: [`sign_call`], [`sign_idempotent_call`],
+//!   [`sign_derive_call`], [`sign_describe_call`].
 //! - Review: [`summarize`] a policy (and what a new version widens), [`policy_json_schema`],
 //!   [`item_kinds`]; the owner's device also signs custom kinds ([`sign_kind`]) and approves
 //!   summaries the node built ([`approval_lines`] to show, [`approve`], [`approval_hash`]).
@@ -82,7 +83,7 @@ pub use attestation::{
 pub use backup::{
     BACKUP_FORMAT, BackedUpKey, MAX_BACKUP_KEYS, generate_backup_key, unwrap_keys, wrap_keys,
 };
-pub use caller::{sign_call, sign_derive_call, sign_describe_call};
+pub use caller::{sign_call, sign_derive_call, sign_describe_call, sign_idempotent_call};
 pub use continuity::{SuccessorPolicy, regrant, verify_successor};
 pub use delegation::{change_delegation, delegate, sign_delegated_call};
 pub use error::{ClientError, Result};

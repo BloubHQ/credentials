@@ -220,6 +220,10 @@ and `--send` writes it over the `--record` file: keep it, or the next call fails
 Without `--send`, `--out call.json` writes the signed call for any other transport; a node
 accepts it within five minutes, once.
 
+With `--idempotency-key order-1042` the call runs at most once: when no answer came, run the
+same command again and the node answers it as it answered the first
+([Idempotency keys](../../docs/policy.md#idempotency-keys)).
+
 ### 7. Devices and revocation
 
 ```sh
@@ -330,7 +334,7 @@ for `env:VAR` is set with `$env:HMAC_KEY = "..."`.
 | 0 | Success. |
 | 1 | Any other failure: an invalid document, a value the engine refuses. |
 | 2 | Usage error (a wrong option, a missing argument, a literal secret). |
-| 3 | Refused by the node (HTTP 400, 403 or 404), or the node's attestation document refused (`attest`, `grant --attestation`). |
+| 3 | Refused by the node (HTTP 400, 403, 404 or 409), or the node's attestation document refused (`attest`, `grant --attestation`). |
 | 4 | Rate limited by the node (HTTP 429). |
 | 5 | Connection, transport, log or file I/O failure (including HTTP 502 or 503 from the node, and `serve` failing to start). |
 | 6 | The operation waits for the owner (a challenge or an approval); the reply is printed. Answer or approve it, then `call resume`. |
@@ -361,7 +365,7 @@ The output of a call is `{"kind": "http", "response": <Response>}`,
 `{"kind": "stream", "reads": [<base64url>...], "error": <string or null>}` or
 `{"kind": "derive", "output": <base64url>, "utf8": <string or null>}`. Bytes are base64url
 throughout. Errors map to 400 (the caller's request), 403 (refused by grant, record or
-policy), 429 (rate limit), 502 (transport) and 503 (log). Failures before the caller is
+policy), 409 (a repeat of a call that still runs, or whose answer is gone), 429 (rate limit), 502 (transport) and 503 (log). Failures before the caller is
 authenticated (no grant, expired grant, unpinned or stale record, bad policy signature) all
 answer 403, so the status tells a stranger nothing more.
 

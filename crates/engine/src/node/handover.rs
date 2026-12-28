@@ -36,7 +36,7 @@ use crate::encoding::{b64_array, b64_vec, canonical};
 use crate::grant::{NodeIdentity, RecordPin};
 use crate::keys::{DevicePublicKey, NodePublicKey, UserKey};
 use crate::limits::{Ledger, LedgerState, StateKey};
-use crate::log::{CarriedLimits, Event, LogSink, SignedEntry};
+use crate::log::{CarriedCall, CarriedLimits, Event, LogSink, SignedEntry};
 use crate::record::check_name;
 use crate::{Error, Result};
 
@@ -168,6 +168,8 @@ struct CarriedOwner {
     head: [u8; 32],
     grant: Option<CarriedGrant>,
     limits: Vec<CarriedLedger>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    calls: Vec<CarriedCall>,
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -201,6 +203,7 @@ fn gather<S: LogSink>(state: &State<S>, now: u64) -> Result<(Vec<CarriedOwner>, 
             ledger: ledger.snapshot(),
         });
     }
+    let mut calls = state.repeats.carry(now);
     let names: BTreeSet<&str> = state
         .owners
         .keys()
@@ -208,6 +211,7 @@ fn gather<S: LogSink>(state: &State<S>, now: u64) -> Result<(Vec<CarriedOwner>, 
         .chain(state.grants.keys().map(String::as_str))
         .chain(floors.keys().copied())
         .chain(limits.keys().copied())
+        .chain(calls.keys().copied())
         .collect();
     let mut grants = 0u64;
     let mut carried = Vec::with_capacity(names.len());
@@ -237,6 +241,7 @@ fn gather<S: LogSink>(state: &State<S>, now: u64) -> Result<(Vec<CarriedOwner>, 
             head: state.log.owner_head(name).unwrap_or([0; 32]),
             grant,
             limits: ledgers,
+            calls: calls.remove(name).unwrap_or_default(),
         });
     }
     Ok((carried, grants))
@@ -369,6 +374,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         state.grants.clear();
         for owner in owners {
             state.parked.drop_owner(&owner);
+            state.repeats.drop_answers(&owner);
         }
         // The entry ends the chain from the moment the sink took it, so the node stops even if
         // it is not confirmed yet: the same successor asks again.
@@ -505,6 +511,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                     pins: carried.floors.clone(),
                     grant_expires_ms: carried.grant.as_ref().map(|g| g.expires_ms),
                     limits: sealed.clone(),
+                    calls: carried.calls.clone(),
                 })),
             )?;
             take.push(sealed);
@@ -520,6 +527,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 &carried.floors,
                 &sealed,
             )?;
+            state.repeats.take(&carried.owner, &carried.calls);
             if let Some(grant) = &carried.grant {
                 let mut bytes = grant.user_key;
                 state.grants.insert(

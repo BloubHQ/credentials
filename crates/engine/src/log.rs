@@ -35,7 +35,7 @@ use zeroize::Zeroizing;
 
 use crate::encoding::{b64_array, b64_vec, canonical};
 use crate::grant::{NodeIdentity, RecordPin};
-use crate::keys::{DevicePublicKey, NodeKey, NodePublicKey, UserKey};
+use crate::keys::{CallerPublicKey, DevicePublicKey, NodeKey, NodePublicKey, UserKey};
 use crate::policy::Method;
 use crate::secret::Secret;
 use crate::{Error, Result};
@@ -103,6 +103,10 @@ pub enum Event {
         generation: u64,
         /// [`Detail::Use`], sealed to the owner.
         detail: SealedDetail,
+        /// The idempotency key of the call, when it has one: a repeat of the call writes no
+        /// entry, a second run would write another with the same key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency: Option<Box<Idempotency>>,
     },
     /// The node opened one connection for a stream operation.
     Stream {
@@ -112,6 +116,10 @@ pub enum Event {
         generation: u64,
         /// [`Detail::Stream`], sealed to the owner.
         detail: SealedDetail,
+        /// The idempotency key of the call, when it has one: a repeat of the call writes no
+        /// entry, a second run would write another with the same key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency: Option<Box<Idempotency>>,
     },
     /// The node rendered a derivation and handed the output back.
     Derive {
@@ -121,6 +129,10 @@ pub enum Event {
         generation: u64,
         /// [`Detail::Derive`], sealed to the owner.
         detail: SealedDetail,
+        /// The idempotency key of the call, when it has one: a repeat of the call writes no
+        /// entry, a second run would write another with the same key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency: Option<Box<Idempotency>>,
     },
     /// The node told a caller the public fields and masked projections of a typed item.
     Describe {
@@ -305,6 +317,16 @@ pub enum Event {
     },
 }
 
+/// The idempotency key a caller signed with its call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Idempotency {
+    /// The key, as the caller chose it.
+    pub key: String,
+    /// The caller; another caller's call with the same key is another call.
+    pub caller: CallerPublicKey,
+}
+
 /// What a successor took over for one owner: the content of [`Event::Carry`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -322,6 +344,27 @@ pub struct Carried {
     /// The spending limits and counted payments of each record, sealed under this node's own
     /// state key.
     pub limits: Vec<CarriedLimits>,
+    /// The recent calls with an idempotency key: a repeat of one does not run here either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<CarriedCall>,
+}
+
+/// A call with an idempotency key that ran on the predecessor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CarriedCall {
+    /// SHA-256 of the owner, the caller's public key and the idempotency key.
+    #[serde(with = "b64_array")]
+    pub call_sha256: [u8; 32],
+    /// SHA-256 of what the call asked for, if the predecessor knew it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::encoding::b64_option_array"
+    )]
+    pub asked_sha256: Option<[u8; 32]>,
+    /// Until when it is remembered, Unix milliseconds.
+    pub until_ms: u64,
 }
 
 /// The spending limits of one record a successor took over, sealed so only it reads them.

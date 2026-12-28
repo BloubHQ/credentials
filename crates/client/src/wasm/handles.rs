@@ -297,6 +297,31 @@ impl JsCallerKey {
         )
     }
 
+    /// See `signIdempotentCall`.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = signIdempotentCall)]
+    pub fn sign_idempotent_call(
+        &self,
+        caller: String,
+        identity_json: String,
+        record_json: String,
+        operation: String,
+        body_json: String,
+        idempotency_key: String,
+        delegation_id: Option<String>,
+    ) -> Result<String> {
+        super::sign_idempotent_call(
+            self.text(),
+            caller,
+            identity_json,
+            record_json,
+            operation,
+            body_json,
+            idempotency_key,
+            delegation_id,
+        )
+    }
+
     /// See `signDeriveCall`.
     #[wasm_bindgen(js_name = signDeriveCall)]
     pub fn sign_derive_call(

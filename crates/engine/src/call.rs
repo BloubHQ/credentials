@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
-use crate::caller::{Authorization, CallerCommand, CallerExchange, CallerMail, Payload};
+use crate::caller::{Authorization, CallTerms, CallerCommand, CallerExchange, CallerMail, Payload};
 use crate::item::Description;
 use crate::keys::{CallerKey, NodePublicKey};
 use crate::node::{Clock, Response, SessionOutput, StreamOutput, SystemClock};
@@ -143,7 +143,7 @@ pub struct SignedCall {
 }
 
 /// What an operation handed back.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output {
     /// The last response of an HTTP operation.
     Http(Response),
@@ -260,14 +260,33 @@ impl CallerKey {
         time_ms: u64,
         delegation: Option<[u8; 16]>,
     ) -> Result<SignedCall> {
-        let auth = self.authorize_as(
+        let terms = CallTerms {
+            delegation,
+            ..CallTerms::default()
+        };
+        self.sign_call_with(caller, node, record, operation, body, time_ms, terms)
+    }
+
+    /// [`CallerKey::sign_call_at`] with `terms`: a delegation, an idempotency key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_call_with(
+        &self,
+        caller: &str,
+        node: &NodePublicKey,
+        record: Record,
+        operation: &str,
+        body: Body,
+        time_ms: u64,
+        terms: CallTerms<'_>,
+    ) -> Result<SignedCall> {
+        let auth = self.authorize_with(
             caller,
             node,
             &record,
             operation,
             &body.payload(),
             time_ms,
-            delegation,
+            terms,
         )?;
         Ok(SignedCall {
             record,

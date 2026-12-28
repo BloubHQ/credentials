@@ -4,8 +4,8 @@
 
 use super::park::{Given, LIMITS, Parked, SPEND, Saved, Wait};
 use super::{
-    Captured, Clock, Error, Event, Fields, Flow, MAX_FUTURE_MS, MAX_SKEW_MS, Node, Output, Payload,
-    Record, Result, Run, State, Step, Transport,
+    Captured, CheckedCall, Claim, Clock, Error, Event, Fields, Flow, MAX_FUTURE_MS, MAX_SKEW_MS,
+    Node, Output, Payload, Record, Result, Run, State, Step, Transport,
 };
 use crate::approval::{Amount, Approval, ApprovalSummary, MAX_APPROVAL_MS, MAX_LINE, MAX_LINES};
 use crate::item::Origin;
@@ -461,6 +461,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
 
     /// Goes on with the operation that waits under `id`, for the caller that started it, on
     /// the record it was left with. While it still waits, the caller is told again.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resume<T: Transport>(
         &self,
         record: &Record,
@@ -469,17 +470,24 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         id: &[u8; 16],
         transport: &mut T,
         updated: &mut Option<Record>,
+        claimed: &mut Option<Claim>,
     ) -> Result<Output> {
         let now = self.now()?;
         let delegated = self.delegation_of(record, auth, name, &Payload::Resume(id))?;
-        let (policy, operation, checked) = self.check_call(
+        let checked = self.check_call(
             record,
             delegated.as_deref(),
             name,
             auth,
             &Payload::Resume(id),
             now,
+            updated,
+            claimed,
         )?;
+        let (policy, operation, checked) = match checked {
+            CheckedCall::Runs(policy, operation, checked) => (policy, operation, checked),
+            CheckedCall::Repeats(output) => return Ok(output),
+        };
         // A protocol connection or a browser is open for the whole call: the call that goes
         // on takes one of the bounded slots, as the one that started it did. Taken before the
         // waiting operation is, so a full node leaves it waiting.
@@ -552,6 +560,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 last: saved.last,
                 log_seqs: saved.log_seqs,
                 reserved: Some(reserved),
+                claim: checked.claim,
             },
             None => {
                 let fields = self.open(record, &user_key)?;
@@ -572,6 +581,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                     last: None,
                     log_seqs: Vec::new(),
                     reserved: Some(reserved),
+                    claim: checked.claim,
                 }
             }
         };
@@ -752,6 +762,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 last: None,
                 log_seqs: Vec::new(),
                 reserved: None,
+                claim: run.claim.clone(),
             };
             let flow = self.run_https(&mut nested, None, transport, updated);
             run.fields = core::mem::replace(&mut nested.fields, Fields::new());

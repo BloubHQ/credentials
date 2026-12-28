@@ -507,6 +507,31 @@ pub fn sign_call(
     )?)
 }
 
+/// See [`crate::sign_idempotent_call`].
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen(js_name = signIdempotentCall)]
+pub fn sign_idempotent_call(
+    caller_key: String,
+    caller: String,
+    identity_json: String,
+    record_json: String,
+    operation: String,
+    body_json: String,
+    idempotency_key: String,
+    delegation_id: Option<String>,
+) -> Result<String> {
+    Ok(crate::sign_idempotent_call(
+        caller_key,
+        caller,
+        identity_json,
+        record_json,
+        operation,
+        body_json,
+        idempotency_key,
+        delegation_id,
+    )?)
+}
+
 /// See [`crate::sign_derive_call`].
 #[wasm_bindgen(js_name = signDeriveCall)]
 pub fn sign_derive_call(

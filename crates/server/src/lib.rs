@@ -693,7 +693,10 @@ fn status_of(error: &Error) -> u16 {
         | Error::PolicySignature => 403,
         Error::LogUnconfirmed | Error::LogHalted | Error::StateLost { .. } => 503,
         Error::Transport(_) | Error::ServerUntrusted { .. } | Error::AuthRefused { .. } => 502,
-        Error::RateLimited | Error::ParkedFull | Error::StreamsFull { .. } => 429,
+        Error::CallInProgress | Error::CallRepeated => 409,
+        Error::RateLimited | Error::ParkedFull | Error::RepeatsFull | Error::StreamsFull { .. } => {
+            429
+        }
         e if e.is_caller_error() => 400,
         _ => 403,
     }
@@ -834,6 +837,19 @@ mod tests {
         assert!(Slot::take(&open, 1).is_none());
         drop(first);
         assert!(Slot::take(&open, 1).is_some());
+    }
+
+    #[test]
+    fn a_repeated_call_is_told_apart_by_its_status_and_code() {
+        for (error, status, code) in [
+            (Error::CallInProgress, 409, "call_in_progress"),
+            (Error::CallRepeated, 409, "call_repeated"),
+            (Error::IdempotencyMismatch, 400, "idempotency_mismatch"),
+            (Error::RepeatsFull, 429, "repeats_full"),
+        ] {
+            assert_eq!(status_of(&error), status);
+            assert_eq!(error_json(&error).get("code"), Some(&json!(code)));
+        }
     }
 
     use std::panic::{AssertUnwindSafe, catch_unwind};

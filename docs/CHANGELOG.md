@@ -7,6 +7,14 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Added
 
+- Calls that run at most once (#69): `Authorization::idempotency_key`, signed with the call
+  (`CallerKey::sign_call_with`, `sign_idempotent_call` in the client, `credentials call
+  --idempotency-key`). A repeat under the same key gets the answer of the first run, and the
+  record it sealed, without running again; `call_in_progress` while the first runs;
+  `call_repeated` when it ran and its answer is gone; `idempotency_mismatch` when it asks for
+  something else. The key is in the `use`, `stream` and `derive` entries, so a restored node
+  refuses a repeat, and moves to a successor. Kept one hour, 10,000 per owner. Calls without a
+  key, and their entries, keep their bytes.
 - A log the operator cannot delete: `credentials host --log-bucket <region>/<account>/<bucket>`
   has the enclave store every entry in Amazon S3 under Object Lock (compliance mode, 365 days)
   before the act (new crate `lockedlog`). TLS ends in the enclave; the bucket is part of the
@@ -19,6 +27,8 @@ before 1.0, minor versions may break formats and APIs.
 
 ### Changed
 
+- **Breaking (API):** `CallerKey::authorize_as` is `authorize_with` and takes `CallTerms` (the
+  delegation and the idempotency key).
 - Engine: an act waits for the storage of its entry with the node's state unlocked
   (`LogSink::write` returns a `Receipt`), so a sink can store the entries of acts that run
   side by side together. Sinks that implement `append` only behave as before. Measured with

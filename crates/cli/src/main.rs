@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use engine::call::Body;
+use engine::caller::CallTerms;
 use engine::fields::Fields;
 use engine::grant::{GrantTerms, LogBucket, NodeIdentity};
 use engine::keys::{CallerKey, DeviceKey, DevicePublicKey, NodeKey, UserKey};
@@ -49,7 +50,7 @@ Exit codes:
   0  success
   1  any other failure (an invalid document, a value the engine refuses)
   2  usage error
-  3  refused by the node (HTTP 400, 403, 404), or its attestation document refused
+  3  refused by the node (HTTP 400, 403, 404, 409), or its attestation document refused
   4  rate limited by the node (HTTP 429)
   5  connection, transport, log or file I/O failure (HTTP 502, 503 from the node)
   6  the operation waits for the owner (a challenge or an approval); the reply is printed:
@@ -388,6 +389,10 @@ struct CallCommon {
     /// The record to use. With --send, a new record the node hands back replaces this file.
     #[arg(long)]
     record: PathBuf,
+    /// Names this call (1 to 128 visible characters): sent again under the same key, it is
+    /// answered as the first time and does not run again.
+    #[arg(long)]
+    idempotency_key: Option<String>,
     #[command(flatten)]
     deliver: Deliver,
 }
@@ -1111,7 +1116,18 @@ fn call(common: &CallCommon, operation: &str, body: Body) -> Res<()> {
     let node: NodeIdentity = files::read_json(&common.node)?;
     let record: Record = files::read_json(&common.record)?;
     let call = key
-        .sign_call(&common.caller, &node.log_key, record, operation, body)
+        .sign_call_with(
+            &common.caller,
+            &node.log_key,
+            record,
+            operation,
+            body,
+            now_ms(),
+            CallTerms {
+                idempotency_key: common.idempotency_key.as_deref(),
+                ..CallTerms::default()
+            },
+        )
         .map_err(engine("cannot sign the call"))?;
     if let Some(out) = &common.deliver.out {
         files::write_json(out, &call)?;

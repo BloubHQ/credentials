@@ -51,6 +51,7 @@ Rust names; Swift and Kotlin use the same names in camel case (`verifyNode`), Ja
 | `rewrap_record(user_key, record_json, signed_policy_json)` | record JSON | The record under a new policy, one generation later |
 | `pin_record(device_key, record_json)` | pin JSON | Nodes refuse older generations of the record |
 | `sign_call(caller_key, caller, identity_json, record_json, operation, body_json)` | signed call JSON | A call of an app on a record; `body_json` as in [Call bodies](#call-bodies) |
+| `sign_idempotent_call(caller_key, caller, identity_json, record_json, operation, body_json, idempotency_key, delegation_id?)` | signed call JSON | A call that runs at most once: sign it again under the same key when no answer came ([docs/policy.md](../../docs/policy.md#idempotency-keys)) |
 | `sign_derive_call(caller_key, caller, identity_json, record_json, operation, input)` | signed call JSON | The same for a derivation of `input` |
 | `sign_describe_call(caller_key, caller, identity_json, record_json)` | signed call JSON | `describe` on a typed record: public fields and masks, never a secret field |
 | `summarize(policy_json, previous_policy_json?)` | summary JSON | Where each secret can go, what comes back, risk flags, and what widens over the previous version |

@@ -23,7 +23,7 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use super::live::{self, End, Live, Meter, frame_bytes, reason_of};
-use super::{Clock, Closed, Node, Run, compute_vars, stream_vars};
+use super::{Claim, Clock, Closed, Node, Run, compute_vars, stream_vars};
 use crate::caller::{CallerCommand, CallerMail, Payload};
 use crate::egress::{ClientIdentity, Opening, Stream, Transport, open_protocol};
 use crate::error::TransportKind;
@@ -51,7 +51,7 @@ const POLL: Duration = Duration::from_millis(10);
 
 /// What a protocol operation handed back: one result per command (or message) that ran, and
 /// the error that stopped the rest, if any.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionOutput {
     /// The results, in order.
     pub results: Vec<CommandResult>,
@@ -60,7 +60,7 @@ pub struct SessionOutput {
 }
 
 /// The result of one command, after redaction and the reflection search.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommandResult {
     /// The command rule, or `mail` for a message.
     pub name: String,
@@ -72,6 +72,15 @@ pub struct CommandResult {
     pub data: Vec<u8>,
     /// The error output of an SSH command.
     pub stderr: Vec<u8>,
+}
+
+impl CommandResult {
+    pub(super) fn size(&self) -> usize {
+        self.name
+            .len()
+            .saturating_add(self.data.len())
+            .saturating_add(self.stderr.len())
+    }
 }
 
 fn refused(rule: &'static str) -> Error {
@@ -980,7 +989,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     ) -> Result<Opened<'t>> {
         let operation = run.operation;
         let open = operation.open().ok_or_else(|| operation.unknown())?;
-        let (now, who) = (run.now, run.who);
+        let now = run.now;
         let client = super::render_identity(
             open.identity.as_ref(),
             &run.fields,
@@ -998,8 +1007,9 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             operation: run.name.to_string(),
             generation: run.record.generation,
             detail: detail.seal(&run.user_key, &run.record.owner, &run.record.id)?,
+            idempotency: run.claim.as_ref().map(Claim::entry),
         };
-        let (seq, confirmed) = self.log_act(now, who, event)?;
+        let (seq, confirmed) = self.log_use(run, event)?;
         run.log_seqs.push(seq);
         let meter = Meter::new(open.limits.as_ref());
         let bounds = bounds_of(open);

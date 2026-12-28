@@ -172,6 +172,21 @@ pub enum Error {
     /// Too many operations wait for the owner, or for all owners of the node.
     #[error("too many operations wait for an answer or an approval")]
     ParkedFull,
+    /// The first call with this idempotency key still runs. This one was not run: ask again
+    /// with the same key.
+    #[error("the first call with this idempotency key is still running")]
+    CallInProgress,
+    /// A call with this idempotency key ran, or may have run, and the node no longer holds its
+    /// answer. This one was not run.
+    #[error("a call with this idempotency key ran before and its answer is no longer held")]
+    CallRepeated,
+    /// This idempotency key was used for another call (another operation, record or body).
+    /// This one was not run.
+    #[error("the idempotency key was used for another call")]
+    IdempotencyMismatch,
+    /// No room to remember one more call with an idempotency key. This one was not run.
+    #[error("too many recent calls with an idempotency key")]
+    RepeatsFull,
     /// A challenge ended without an answer the operation can go on with.
     #[error("challenge failed: {rule}")]
     ChallengeFailed {
@@ -490,6 +505,8 @@ impl Error {
             Error::RateLimited
             | Error::LogUnconfirmed
             | Error::ParkedFull
+            | Error::CallInProgress
+            | Error::RepeatsFull
             | Error::StreamsFull { .. } => true,
             _ => false,
         }
@@ -513,6 +530,10 @@ impl Error {
             Error::Pending => "pending",
             Error::ParkedUnknown => "parked_unknown",
             Error::ParkedFull => "parked_full",
+            Error::CallInProgress => "call_in_progress",
+            Error::CallRepeated => "call_repeated",
+            Error::IdempotencyMismatch => "idempotency_mismatch",
+            Error::RepeatsFull => "repeats_full",
             Error::ChallengeFailed { .. } => "challenge_failed",
             Error::AnswerInvalid { .. } => "answer_invalid",
             Error::SessionExpired { .. } => "session_expired",
@@ -584,6 +605,7 @@ impl Error {
                 | Error::ParkedUnknown
                 | Error::DelegationUnknown
                 | Error::FrameRefused { .. }
+                | Error::IdempotencyMismatch
         )
     }
 }
