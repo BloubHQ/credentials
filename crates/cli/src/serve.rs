@@ -15,8 +15,9 @@ use engine::grant::LogBucket;
 use engine::keys::NodeKey;
 use engine::log::{KeyRecord, LogSink, SignedEntry, SignedHead};
 use engine::node::{Node, Shares, SystemClock, now_ms};
+use engine::stops::StopStore;
 use host::credentials::Source;
-use lockedlog::{Bucket, LockedSink};
+use lockedlog::{Bucket, LockedSink, Stops};
 use server::logfile::{FileSink, HeadFile, head_path};
 use server::{Options, Server, Sink};
 use transport::TlsTransport;
@@ -98,7 +99,7 @@ fn in_bucket(
     key: &NodeKey,
     file: FileSink,
     entries: &mut Vec<SignedEntry>,
-) -> Res<LockedSink<FileSink>> {
+) -> Res<(LockedSink<FileSink>, Arc<dyn StopStore>)> {
     let failed = |e: String| Failure::io(format!("log bucket {}: {e}", bucket.bucket));
     let source = source.clone();
     let store = Bucket::new(
@@ -108,15 +109,17 @@ fn in_bucket(
         move || source.fetch(),
     )
     .map_err(|e| failed(e.to_string()))?;
-    let (sink, added) = lockedlog::resume(Arc::new(store), key.public(), file, entries)
-        .map_err(|e| failed(e.to_string()))?;
+    let store = Arc::new(store);
+    let stops = Stops::new(Arc::clone(&store)).map_err(|e| failed(e.to_string()))?;
+    let (sink, added) =
+        lockedlog::resume(store, key.public(), file, entries).map_err(|e| failed(e.to_string()))?;
     if added > 0 {
         eprintln!(
             "warning: the log lacked {added} entries that the bucket holds, and has them again: \
              it was an older copy, or the server ended while it wrote"
         );
     }
-    Ok(sink)
+    Ok((sink, Arc::new(stops)))
 }
 
 /// Runs the node server until the process ends.
@@ -125,12 +128,13 @@ pub fn serve(config: &Config) -> Res<()> {
     let key = node_key(&config.key)?;
     let (sink, stored) = FileSink::open(&config.log).map_err(|e| Failure::io(e.to_string()))?;
     let (mut entries, keys) = (stored.entries, &stored.keys);
-    let mut bucket_id = None;
+    let mut shared = None;
     let sink: Box<dyn Sink> = match &config.log_bucket {
         None => Box::new(sink),
         Some((bucket, source)) => {
-            bucket_id = Some(bucket.id());
-            Box::new(in_bucket(bucket, source, &key, sink, &mut entries)?)
+            let (sink, stops) = in_bucket(bucket, source, &key, sink, &mut entries)?;
+            shared = Some((bucket.id(), stops));
+            Box::new(sink)
         }
     };
     let entries = &entries;
@@ -147,8 +151,8 @@ pub fn serve(config: &Config) -> Res<()> {
             config.log.display()
         ))
     })?;
-    if let Some(id) = bucket_id {
-        node = node.with_log_bucket(id);
+    if let Some((id, stops)) = shared {
+        node = node.with_log_bucket(id).with_stops(stops);
     }
     let server = Arc::new(Server::new(
         node,

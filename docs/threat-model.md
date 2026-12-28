@@ -56,6 +56,7 @@ What the engine protects, against whom, under which assumptions, and what is lef
 | Operator reads a grant in transit | HPKE to the node's seal key; the key is bound to the attested identity | `grant` |
 | Operator replays a stored grant after a revocation | Issue time within ±5 min and newer than the owner's last grant, revocation or device change (restored from the log); after a restart, nothing issued before the node started is accepted | `node` |
 | Operator restarts the node with a cut log to forget revocations, devices and floors | Grants and calls made before the restart are refused, so stored ones cannot be replayed; `Node::restore_anchored` refuses a log shorter than the last checkpoint the platform kept out of the operator's reach; `credentials serve --log-bucket` adds what an older copy of the log lacks from the locked bucket (tested: a retired device stays retired) | `node`, `lockedlog` |
+| Operator keeps a revocation, or the withdrawal of a stolen device, from the other nodes that hold a grant | Nodes that share a log bucket ask it for new stops before each use of a key and before they take the word of a device; a stop is a locked object with a MAC under a key derived from the user key; no answer, no use (tested over several nodes, a restart and a hand-over) | `stops`, `lockedlog` |
 | Operator replays a caller's authorization after a restart (the nonce cache is in memory) | Authorizations dated before the node started are refused | `node` |
 | Operator grants its own key under an owner's name | Once an owner has a device, a grant must come from a device the node knows for the owner; the user key alone does not make a device known | `node` |
 | Operator revokes to deny service | Revocations need a known device's signature | `grant`, `node` |
@@ -393,6 +394,13 @@ These remain by design; each is listed in the README.
   `grant_without_successor`. The compiled Sigstore trust root is the public instance's (from its
   TUF repository on 2026-11-26); a change of Sigstore's roots needs a new release, and only its
   Rekor v1 log is read.
+- **A revocation goes as far as the bucket.** Nodes with different buckets, or without one, are
+  revoked one by one, and so is a node whose owner granted it another user key. The operator
+  can keep the revocation itself from every node: the device then gets no `Ok`, and the grants
+  go on until they end (30 days at most). An operation or connection that already runs when the
+  stop is stored finishes. A device whose clock runs ahead can have signed a grant, withheld by
+  the operator, that is dated after the revocation: the node it was sealed to would take it, if
+  it gets there within five minutes of the date it carries.
 - **Limits are counted by each node.** Nodes do not know of each other, and the operator could
   hide one from another. An owner that grants to several signs their number into each grant
   (`GrantTerms::nodes`) and each node enforces that part only. An owner that grants to N nodes

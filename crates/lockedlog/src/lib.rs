@@ -17,7 +17,10 @@
 //!   files, so an older copy of them does not bring back what was revoked. An enclave never
 //!   does this: it is a new node with a new key at every start.
 //!
-//! What is under `nodes/<log key of the node>/` in the bucket:
+//! - [`Stops`] keeps what owners took back where every node of the bucket finds it.
+//!
+//! `stops/<name of the owner>/...` are the revocations and withdrawn devices, locked
+//! ([`engine::stops`]). What is under `nodes/<log key of the node>/` in the bucket:
 //!
 //! - `node.json`: written at the start, locked. A node that cannot write it does not start.
 //! - `entries/<sequence number of the first entry, 20 digits>.jsonl`: entries, one JSON object
@@ -34,8 +37,10 @@ pub mod aws;
 mod history;
 pub mod s3;
 mod sink;
+mod stops;
 
 pub use aws::Credentials;
 pub use history::{HistoryError, ObjectHistory, Version, resume};
 pub use s3::{Bucket, Error, Lock, ObjectStore, RETENTION_DAYS};
 pub use sink::{LockedSink, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_QUEUED};
+pub use stops::Stops;

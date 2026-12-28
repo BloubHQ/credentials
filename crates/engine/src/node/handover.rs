@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use super::stopped::Watch;
 use super::{Clock, Grant, Node, State};
 use crate::encoding::{b64_array, b64_vec, canonical};
 use crate::grant::{NodeIdentity, RecordPin};
@@ -170,6 +171,9 @@ struct CarriedOwner {
     limits: Vec<CarriedLedger>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     calls: Vec<CarriedCall>,
+    /// How to find what the owner takes back at other nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stops: Option<Watch>,
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -255,6 +259,7 @@ fn gather<S: LogSink>(state: &State<S>, now: u64) -> Result<(Vec<CarriedOwner>, 
             grant,
             limits: ledgers,
             calls: calls.remove(name).unwrap_or_default(),
+            stops: owner.and_then(|o| o.watch.clone()),
         });
     }
     Ok((carried, grants))
@@ -506,6 +511,11 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         // Every owner is written before any state is taken on.
         let mut take = Vec::with_capacity(package.owners.len());
         for carried in &package.owners {
+            let watch = carried.stops.as_ref().and_then(|w| self.take_watch(w));
+            let stops = watch
+                .as_ref()
+                .map(|w| self.seal_watch(&carried.owner, w))
+                .transpose()?;
             let mut sealed = Vec::with_capacity(carried.limits.len());
             for ledger in &carried.limits {
                 Ledger::from_state(ledger.ledger.clone())?;
@@ -534,13 +544,14 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                     grant_expires_ms: carried.grant.as_ref().map(|g| g.expires_ms),
                     limits: sealed.clone(),
                     calls: carried.calls.clone(),
+                    stops,
                 })),
             )?;
-            take.push(sealed);
+            take.push((sealed, watch));
         }
         // The last entry is stored only after all before it.
         written.confirm()?;
-        for (carried, sealed) in package.owners.iter().zip(take) {
+        for (carried, (sealed, watch)) in package.owners.iter().zip(take) {
             restore_carry(
                 state,
                 &self.state_key,
@@ -550,6 +561,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 &sealed,
             )?;
             state.repeats.take(&carried.owner, &carried.calls);
+            state.owners.entry(carried.owner.clone()).or_default().watch = watch;
             if let Some(grant) = &carried.grant {
                 let mut bytes = grant.user_key;
                 state.grants.insert(

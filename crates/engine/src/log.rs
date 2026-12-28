@@ -67,6 +67,10 @@ pub enum Event {
         issued_ms: u64,
         /// The record generations the grant pinned.
         pins: Vec<RecordPin>,
+        /// How the node finds what the owner takes back at other nodes, sealed under the
+        /// node's own state key; absent on a node that shares no store.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stops: Option<Box<SealedDetail>>,
     },
     /// A known device endorsed another device.
     Device {
@@ -81,6 +85,12 @@ pub enum Event {
         device: DevicePublicKey,
         /// When the retirement was made.
         issued_ms: u64,
+        /// The device that signed it; absent in entries of nodes that did not say so.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<DevicePublicKey>,
+        /// The number of the [stop](crate::stops) that told every node of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop: Option<u64>,
     },
     /// The node erased the user key of the owner, as a device of the owner signed.
     Revoke {
@@ -88,6 +98,10 @@ pub enum Event {
         issued_ms: u64,
         /// The device that signed it.
         device: DevicePublicKey,
+        /// The number of the [stop](crate::stops) that told every node of it. The device may
+        /// have signed it for another node.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop: Option<u64>,
     },
     /// The owner pinned the lowest generation of a record.
     Pin {
@@ -347,6 +361,9 @@ pub struct Carried {
     /// The recent calls with an idempotency key: a repeat of one does not run here either.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<CarriedCall>,
+    /// How the node finds what the owner takes back at other nodes, sealed as in a grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stops: Option<Box<SealedDetail>>,
 }
 
 /// A call with an idempotency key that ran on the predecessor.

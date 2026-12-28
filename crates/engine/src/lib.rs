@@ -111,6 +111,7 @@ pub mod request;
 pub mod response;
 pub mod secret;
 pub mod session;
+pub mod stops;
 pub mod template;
 mod totp;
 #[cfg(test)]

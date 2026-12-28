@@ -141,6 +141,9 @@ server {
 - **One node per owner.** Each owner grants to one node, chosen by the service (for example by
   a hash of the owner, kept in a table so it does not move when nodes are added). Limits are
   exact. When the node stops without a hand-over, its owners wait until they grant again.
+- **One bucket for all.** Give the nodes of one service the same `--log-bucket`: then a
+  revocation, or a withdrawn device, sent to any one of them holds at all of them once it was
+  answered with success. Otherwise send it to each.
 - **Several nodes per owner.** The owner grants to N nodes and says so in each grant
   (`credentials grant --nodes N`, `grant_as_one_of`). Each node lets a caller make, and an item
   pay in a day or 30 days without approval, 1/N of the limit, rounded down: a limit of 5 calls
@@ -151,8 +154,9 @@ server {
 
 Some state is of one node whatever the shape. What waits for a code or an approval is
 continued on the node where it waits. An idempotency key is known to the node that ran the
-call: repeat a call there, not on another node, or it may run twice. An approval, a revocation
-and new spending limits are signed for one node: send one to each.
+call: repeat a call there, not on another node, or it may run twice. An approval and new
+spending limits are signed for one node: send one to each. So is a revocation, unless the nodes
+share a bucket.
 
 ## Restoring `credentials serve` from a backup
 

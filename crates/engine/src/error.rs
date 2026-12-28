@@ -361,6 +361,10 @@ pub enum Error {
         /// Which rule.
         rule: &'static str,
     },
+    /// The owner withdrew a device at another node while the call ran. Nothing was sent; the
+    /// same call, signed again, is checked against the devices that are left.
+    #[error("the owner withdrew a device while the call ran; send it again")]
+    OwnerChanged,
     /// The log sink did not confirm the entry. The act did not happen.
     #[error("log sink did not confirm the entry")]
     LogUnconfirmed,
@@ -507,6 +511,7 @@ impl Error {
             Error::Transport(fault) => !fault.sent,
             Error::RateLimited
             | Error::LogUnconfirmed
+            | Error::OwnerChanged
             | Error::ParkedFull
             | Error::CallInProgress
             | Error::RepeatsFull
@@ -570,6 +575,7 @@ impl Error {
             Error::OperationUnknown { .. } => "operation_unknown",
             Error::CaptureMissing => "capture_missing",
             Error::ResponseInvalid { .. } => "response_invalid",
+            Error::OwnerChanged => "owner_changed",
             Error::LogUnconfirmed => "log_unconfirmed",
             Error::LogHalted => "log_halted",
             Error::LogMismatch => "log_mismatch",

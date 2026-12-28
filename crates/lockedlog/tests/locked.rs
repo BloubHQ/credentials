@@ -25,7 +25,7 @@ use engine::policy::{Caller, Destination, FieldSpec, Input, Operation, Policy, R
 use engine::record::Record;
 use lockedlog::{
     Bucket, Credentials, Error, HistoryError, Lock, LockedSink, MAX_BATCH_ENTRIES, ObjectHistory,
-    ObjectStore, Version, resume,
+    ObjectStore, Stops, Version, resume,
 };
 use server::Sink;
 
@@ -796,4 +796,40 @@ fn a_listing_is_read_to_its_last_page() {
         store.versions("nodes/b/", ""),
         Err(Error::Answer(_))
     ));
+}
+
+#[test]
+fn a_revocation_reaches_the_other_nodes_of_the_bucket_as_a_locked_object() {
+    let objects = Arc::new(Objects::default());
+    let shared = || {
+        let stops = Stops::new(Arc::clone(&objects)).unwrap();
+        node(&objects, HostCopy::default()).with_stops(Arc::new(stops))
+    };
+    let (a, b) = (shared(), shared());
+    let alice = owner("alice");
+    for node in [&a, &b] {
+        grant(node, &alice).unwrap();
+        mac(node, &alice).unwrap();
+    }
+    thread::sleep(Duration::from_millis(5));
+    let now = engine::node::now_ms();
+    let revocation = alice.device.revoke("alice", &a.public_key(), now);
+    a.revoke(&revocation.unwrap()).unwrap();
+    assert_eq!(mac(&b, &alice), Err(engine::Error::NoGrant));
+    let held = objects.held.lock().unwrap();
+    let stops: Vec<_> = held
+        .iter()
+        .filter(|(k, _)| k.starts_with("stops/"))
+        .collect();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].1.1, Lock::Compliance);
+    assert!(!stops[0].0.contains("alice"));
+    // S3 takes names of at most 1024 bytes, and the listing is read without escapes.
+    assert!(stops[0].0.len() <= 1024);
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/-_".contains(&b);
+    assert!(stops[0].0.bytes().all(plain));
+    drop(held);
+    // A bucket that cannot be listed is found out at the start.
+    objects.down.store(true, Ordering::SeqCst);
+    assert!(Stops::new(Arc::clone(&objects)).is_err());
 }

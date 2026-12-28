@@ -25,6 +25,12 @@ before 1.0, minor versions may break formats and APIs.
 - Owners read their entries without the node: `log::OwnerCopy`, the owner's log key sealed to
   its user key (`LogSink::put_owner_copy`), and `credentials verify --user-key --owner-copy`.
 
+- One revocation for every node: nodes that share a log bucket share revocations and withdrawn
+  devices (`engine::stops`, `Node::with_stops`, `lockedlog::Stops`). A node asks the bucket
+  before each use of a key and before it takes the word of a device, and does neither while
+  the bucket cannot be read. New error `owner_changed` (409): send the call again. `grant`,
+  `retire` and `revoke` entries say how (`stops`, `by`, `stop`). The role of the instance now
+  also needs `s3:ListBucketVersions`, and to write under `stops/`.
 - `credentials serve --log-bucket` (with `--log-credentials`): the log goes to S3 under Object
   Lock before each act, as for `credentials host`, and an older copy of the log file no longer
   makes a restarted node forget revocations, floors and limits (#147): at start it adds the

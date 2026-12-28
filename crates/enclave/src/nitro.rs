@@ -14,7 +14,7 @@ use aws_nitro_enclaves_nsm_api::driver::{nsm_exit, nsm_init, nsm_process_request
 use continuity::wire::{HANDOVER_PORT, Service};
 use engine::keys::NodeKey;
 use engine::node::{Clock, Node};
-use lockedlog::{Bucket, LockedSink};
+use lockedlog::{Bucket, LockedSink, Stops};
 use relay::datagram::RelayDatagramConnector;
 use relay::vsock::{self, Vsock};
 use relay::{
@@ -157,7 +157,7 @@ pub fn run() -> Result<(), NitroError> {
         .unwrap_or_else(PoisonError::into_inner)
         .bucket()
         .cloned();
-    let (sink, bucket): (Box<dyn Sink>, _) = match bucket {
+    let (sink, shared): (Box<dyn Sink>, _) = match bucket {
         None => (Box::new(copy), None),
         Some(bucket) => {
             let id = bucket.id();
@@ -181,13 +181,15 @@ pub fn run() -> Result<(), NitroError> {
                         .map_err(|e| e.to_string())
                 },
             )?;
-            let sink = LockedSink::start(Arc::new(store), key.public(), copy)?;
-            (Box::new(sink), Some(id))
+            let store = Arc::new(store);
+            let stops = Stops::new(Arc::clone(&store))?;
+            let sink = LockedSink::start(store, key.public(), copy)?;
+            (Box::new(sink), Some((id, stops)))
         }
     };
     let mut node = Node::new(key, sink, Arc::clone(&clock));
-    if let Some(bucket) = bucket {
-        node = node.with_log_bucket(bucket);
+    if let Some((bucket, stops)) = shared {
+        node = node.with_log_bucket(bucket).with_stops(Arc::new(stops));
     }
     let tls_clock = Arc::clone(&clock);
     let server = Server::new(

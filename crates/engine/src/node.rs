@@ -58,6 +58,7 @@ mod live;
 mod park;
 mod proto;
 mod repeats;
+mod stopped;
 mod waits;
 
 pub use browser::{Filled, MAX_CDP_COMMANDS, MAX_CDP_EVENTS};
@@ -323,6 +324,8 @@ struct Owner {
     /// Devices withdrawn: they cannot come back by granting, only by a new endorsement.
     retired: Vec<DevicePublicKey>,
     issued_ms: u64,
+    /// How the node finds what the owner takes back at other nodes.
+    watch: Option<stopped::Watch>,
 }
 
 type RecordKey = (String, String);
@@ -582,6 +585,8 @@ pub struct Node<S: LogSink, C: Clock> {
     holds: park::Holds,
     /// Policies verified before, by their signed bytes.
     policies: crate::policy::VerifiedPolicies,
+    /// Where the nodes tell each other what owners took back.
+    stops: Option<Arc<dyn crate::stops::StopStore>>,
 }
 
 impl<S: LogSink, C: Clock> Node<S, C> {
@@ -785,6 +790,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             handed_over: AtomicBool::new(false),
             holds: park::Holds::default(),
             policies: crate::policy::VerifiedPolicies::default(),
+            stops: None,
             state: Mutex::new(State {
                 log,
                 sink,
@@ -895,9 +901,14 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                         device,
                         issued_ms,
                         pins,
+                        stops,
                         ..
                     } => {
                         state.know_device(&e.owner, *device);
+                        if let Some(sealed) = stops {
+                            let watch = node.open_watch(&e.owner, sealed)?;
+                            state.owners.entry(e.owner.clone()).or_default().watch = Some(watch);
+                        }
                         state.issued(&e.owner, *issued_ms);
                         for pin in pins {
                             state.raise(&e.owner, &pin.record_id, pin.generation);
@@ -907,12 +918,21 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                         state.know_device(&e.owner, *device);
                         state.issued(&e.owner, *issued_ms);
                     }
-                    Event::Retire { device, issued_ms } => {
-                        state.forget_device(&e.owner, device);
+                    Event::Retire {
+                        device,
+                        issued_ms,
+                        by,
+                        stop,
+                    } => {
+                        state.withdraw(&e.owner, device, *by);
                         state.issued(&e.owner, *issued_ms);
+                        state.stop_seen(&e.owner, stop.unwrap_or(0));
                     }
-                    Event::Revoke { issued_ms, .. } => {
+                    Event::Revoke {
+                        issued_ms, stop, ..
+                    } => {
                         state.issued(&e.owner, *issued_ms);
+                        state.stop_seen(&e.owner, stop.unwrap_or(0));
                         delegate::bury_owner(&mut state, &e.owner, e.time_ms);
                     }
                     Event::Delegate {
@@ -962,6 +982,10 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                             &carried.limits,
                         )?;
                         state.repeats.take(&e.owner, &carried.calls);
+                        if let Some(sealed) = &carried.stops {
+                            let watch = node.open_watch(&e.owner, sealed)?;
+                            state.owners.entry(e.owner.clone()).or_default().watch = Some(watch);
+                        }
                     }
                     Event::Done { .. } | Event::Closed { .. } => {}
                 }
@@ -1158,6 +1182,9 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             return Err(Error::GrantExpired);
         }
         let owner = terms.owner.as_str();
+        // Asked before the state is locked. What the owner takes back after this has a higher
+        // number than the node remembers, and ends the grant at its first use.
+        let found = self.find_stops(&user_key)?;
         let mut state = self.lock()?;
         state.check_issued(owner, terms.issued_ms, now)?;
         // Once an owner has devices, a new one joins only through an endorsement by a known
@@ -1173,6 +1200,14 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             return Err(Error::GrantDenied);
         }
         state.copy_log_key(owner, &user_key)?;
+        if let Some(found) = &found {
+            state.stops_before_grant(owner, found, (&device, terms.issued_ms), now)?;
+        }
+        let watch = found.map(|found| self.watch_from(found));
+        let stops = watch
+            .as_ref()
+            .map(|watch| self.seal_watch(owner, watch))
+            .transpose()?;
         state.commit(
             now,
             (owner, "", ""),
@@ -1181,9 +1216,11 @@ impl<S: LogSink, C: Clock> Node<S, C> {
                 device,
                 issued_ms: terms.issued_ms,
                 pins: terms.pins.clone(),
+                stops,
             },
         )?;
         state.know_device(owner, device);
+        state.owners.entry(owner.to_string()).or_default().watch = watch;
         state.issued(owner, terms.issued_ms);
         for pin in &terms.pins {
             state.raise(owner, &pin.record_id, pin.generation);
@@ -1209,6 +1246,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         }
         let now = self.now()?;
         let owner = endorsement.owner.as_str();
+        self.heed_devices(owner, now)?;
         let mut state = self.lock()?;
         state.grant_of(owner, now)?;
         let known = state.devices(owner);
@@ -1234,7 +1272,8 @@ impl<S: LogSink, C: Clock> Node<S, C> {
 
     /// Withdraws a device of the owner, as another known device signed for this node. The
     /// node then takes no policy, pin, grant or revocation that device signs. The last
-    /// device of an owner cannot be withdrawn.
+    /// device of an owner cannot be withdrawn. With [`Node::with_stops`], every node that
+    /// shares the store withdraws it before it next uses a key of the owner.
     pub fn retire_device(&self, retirement: &Retirement) -> Result<()> {
         if retirement.node != self.public {
             return Err(Error::GrantInvalid {
@@ -1243,21 +1282,30 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         }
         let now = self.now()?;
         let owner = retirement.owner.as_str();
-        let mut state = self.lock()?;
+        self.heed_devices(owner, now)?;
+        let state = self.lock()?;
         let devices = state.devices(owner);
-        retirement.verify(&devices)?;
+        let by = retirement.verify(&devices)?;
         if !devices.contains(&retirement.device) {
             return Err(Error::GrantInvalid {
                 rule: "the device is not known for the owner",
             });
         }
         state.check_issued(owner, retirement.issued_ms, now)?;
+        drop(state);
+        let what = crate::stops::What::Device(retirement.device);
+        if self.tell(owner, what, by, retirement.issued_ms, now)? {
+            return Ok(());
+        }
+        let mut state = self.lock()?;
         state.commit(
             now,
             (owner, "", ""),
             Event::Retire {
                 device: retirement.device,
                 issued_ms: retirement.issued_ms,
+                by: Some(by),
+                stop: None,
             },
         )?;
         state.forget_device(owner, &retirement.device);
@@ -1267,6 +1315,10 @@ impl<S: LogSink, C: Clock> Node<S, C> {
 
     /// Erases the user key of the owner, as a known device of the owner signed, then records
     /// the revoke. An operation already running finishes with the key it took.
+    ///
+    /// With [`Node::with_stops`] it takes the key back from every node that shares the store,
+    /// though the device signed it for this one: once this returns `Ok`, none of them starts
+    /// a use of the key. An error leaves open whether the others heard of it: send it again.
     pub fn revoke(&self, revocation: &Revocation) -> Result<()> {
         if revocation.node != self.public {
             return Err(Error::GrantInvalid {
@@ -1276,11 +1328,23 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         revocation.verify()?;
         let now = self.now()?;
         let owner = revocation.owner.as_str();
-        let mut state = self.lock()?;
+        let state = self.lock()?;
         if !state.devices(owner).contains(&revocation.device) {
             return Err(Error::GrantDenied);
         }
         state.check_issued(owner, revocation.issued_ms, now)?;
+        drop(state);
+        let everything = crate::stops::What::Everything;
+        if self.tell(
+            owner,
+            everything,
+            revocation.device,
+            revocation.issued_ms,
+            now,
+        )? {
+            return Ok(());
+        }
+        let mut state = self.lock()?;
         // Logged first, like every act: a revocation the sink did not take changes nothing,
         // and the owner sends it again.
         state.commit(
@@ -1289,14 +1353,10 @@ impl<S: LogSink, C: Clock> Node<S, C> {
             Event::Revoke {
                 issued_ms: revocation.issued_ms,
                 device: revocation.device,
+                stop: None,
             },
         )?;
-        state.grants.remove(owner);
-        // Delegations end with it: a revocation takes back every key of the owner.
-        delegate::bury_owner(&mut state, owner, now);
-        // Operations that wait hold values opened under the key just taken back.
-        state.parked.drop_owner(owner);
-        state.repeats.drop_answers(owner);
+        state.end_grant(owner, now);
         state.issued(owner, revocation.issued_ms);
         Ok(())
     }
@@ -1305,6 +1365,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     /// signed.
     pub fn pin(&self, pin: &Pin) -> Result<()> {
         let now = self.now()?;
+        self.heed_devices(&pin.owner, now)?;
         let mut state = self.lock()?;
         state.grant_of(&pin.owner, now)?;
         pin.verify(&state.devices(&pin.owner))?;
@@ -1610,7 +1671,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         }
         let fields = self.open(record, &checked.keys)?;
         let description = crate::item::describe(policy, &fields)?;
-        self.log_act(
+        self.log_key_use(
             now,
             (&record.owner, &record.id, &checked.caller),
             Event::Describe {
@@ -2615,10 +2676,27 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         Ok((written.seq(), written.confirm()?))
     }
 
-    /// [`Node::log_act`] for an act of a call: from here on the call counts as having run, so
+    /// [`Node::log_act`] for an act that uses a key of the owner. While the entry is being
+    /// stored, the node asks whether the owner took the key back at another node; if so, the
+    /// act does not happen and its entry stays, as after a failed write.
+    fn log_key_use(
+        &self,
+        now: u64,
+        who: (&str, &str, &str),
+        event: Event,
+    ) -> Result<(u64, Confirmed)> {
+        let written = self.lock()?.write(now, who, event)?;
+        let heeded = self.heed_stops(who.0, now);
+        let seq = written.seq();
+        let confirmed = written.confirm()?;
+        heeded?;
+        Ok((seq, confirmed))
+    }
+
+    /// [`Node::log_key_use`] for an act of a call: from here on the call counts as having run, so
     /// a repeat with its idempotency key does not run it again.
     fn log_use(&self, run: &Run<'_>, event: Event) -> Result<(u64, Confirmed)> {
-        let logged = self.log_act(run.now, run.who, event)?;
+        let logged = self.log_key_use(run.now, run.who, event)?;
         if let Some(claim) = &run.claim {
             self.lock()?.repeats.acted(claim);
         }

@@ -785,6 +785,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     pub fn answer(&self, sealed: &SealedAnswer) -> Result<()> {
         let opened = sealed.open(&self.seal, &self.public)?;
         let now = self.now()?;
+        self.heed_devices(&opened.owner, now)?;
         let mut state = self.lock()?;
         if !state.devices(&opened.owner).contains(&opened.device) {
             return Err(Error::GrantDenied);
@@ -846,6 +847,14 @@ impl<S: LogSink, C: Clock> Node<S, C> {
     /// device of the owner over exactly the summary this node built, while it is open.
     pub fn approve(&self, approval: &Approval) -> Result<()> {
         let now = self.now()?;
+        let owner = self
+            .lock()?
+            .parked
+            .get_mut(&approval.id, now)
+            .map(|p| p.owner.clone());
+        if let Some(owner) = owner {
+            self.heed_devices(&owner, now)?;
+        }
         let mut state = self.lock()?;
         let summary = match state.parked.get_mut(&approval.id, now).map(|p| &p.wait) {
             Some(Wait::Approval {
@@ -891,6 +900,7 @@ impl<S: LogSink, C: Clock> Node<S, C> {
         limits.validate()?;
         let now = self.now()?;
         let (owner, record_id) = (limits.owner.as_str(), limits.record_id.as_str());
+        self.heed_devices(owner, now)?;
         let mut state = self.lock()?;
         state.grant_of(owner, now)?;
         if !state.devices(owner).contains(&limits.device) {

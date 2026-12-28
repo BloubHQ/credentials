@@ -811,7 +811,7 @@ fn status_of(error: &Error) -> u16 {
         | Error::PolicySignature => 403,
         Error::LogUnconfirmed | Error::LogHalted | Error::StateLost { .. } => 503,
         Error::Transport(_) | Error::ServerUntrusted { .. } | Error::AuthRefused { .. } => 502,
-        Error::CallInProgress | Error::CallRepeated => 409,
+        Error::CallInProgress | Error::CallRepeated | Error::OwnerChanged => 409,
         Error::RateLimited
         | Error::ParkedFull
         | Error::RepeatsFull
