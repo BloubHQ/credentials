@@ -43,7 +43,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    # macos-latest often finds no free runner; macos-15 does. The matrix keeps the old name
+    # because the ruleset of main requires the check `test (macos-latest)`.
+    runs-on: ${{ matrix.os == 'macos-latest' && 'macos-15' || matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -309,7 +311,7 @@ jobs:
           - platform: android
             os: ubuntu-latest
           - platform: ios
-            os: macos-latest
+            os: macos-15
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
